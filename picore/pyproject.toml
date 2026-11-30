@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "picore"
+version = "0.1.0"
+description = "PiMac 本地桥接守护进程：把 pi --mode rpc 包装成带认证的本地 HTTP/WebSocket 服务"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn>=0.23",
+    "pydantic>=2.5",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "httpx>=0.27",
+    "jsonschema>=4.20",
+]
+
+[project.scripts]
+picore = "picore.__main__:main"
+
+[tool.setuptools]
+packages = ["picore", "picore.rpc", "picore.translate", "picore.api"]
+
+[tool.setuptools.package-data]
+"picore.translate" = ["commands.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --strict-markers"
+filterwarnings = ["ignore::DeprecationWarning"]

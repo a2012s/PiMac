@@ -1,0 +1,435 @@
+"""HTTP 接口：健康检查、配对、项目、会话、文件、git、权限、审计、翻译。
+
+所有执行类接口都在服务端判定只读模式（``PI_WEB_TOKEN=off``）后拒绝，
+而不是只在 UI 上禁用按钮（PRD §7.5）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Body, Depends, Request, Response
+from pydantic import BaseModel, Field
+
+from ..config import PROTOCOL_VERSION, SERVER_VERSION
+from ..errors import ErrorCode, PimacError
+from ..translate import rule_count, translate_command
+from ..workspace import EXCLUDED_DIRS
+from .auth import (
+    AuthContext,
+    authenticate_http,
+    require_local,
+    require_writable,
+)
+
+
+class PairNewBody(BaseModel):
+    deviceName: str | None = Field(default=None, max_length=64)
+
+
+class PairClaimBody(BaseModel):
+    code: str
+    deviceName: str | None = Field(default=None, max_length=64)
+    deviceKind: str = "phone"
+
+
+class PairApproveBody(BaseModel):
+    pairingId: str
+    verifyCode: str
+
+
+class PairDenyBody(BaseModel):
+    pairingId: str
+
+
+class ProjectBody(BaseModel):
+    path: str
+
+
+class PromptBody(BaseModel):
+    text: str
+    images: list[dict[str, Any]] | None = None
+
+
+class PermissionAnswerBody(BaseModel):
+    value: Any = None
+    index: int | None = None
+    text: str | None = None
+
+
+class TranslateBody(BaseModel):
+    command: str
+
+
+class WorktreeRemoveBody(BaseModel):
+    projectId: str
+    path: str
+
+
+def create_http_router(engine) -> APIRouter:
+    router = APIRouter(prefix="/api")
+    settings = engine.settings
+
+    def auth(request: Request) -> AuthContext:
+        return authenticate_http(request, settings, engine.devices)
+
+    # ---- 健康检查（无需 token，便于 curl 冒烟）-------------------------
+    @router.get("/health")
+    def health() -> dict[str, Any]:
+        return engine.health()
+
+    @router.get("/status")
+    def status(context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        payload = engine.health()
+        payload["projects"] = engine.supervisor.list()
+        payload["registries"] = engine.workspace.list()
+        payload["pendingPermissions"] = [item.to_dict() for item in engine.permissions.pending()]
+        payload["auth"] = {
+            "deviceId": context.device_id,
+            "kind": context.device_kind,
+            "readonly": context.readonly,
+            "isLocal": context.is_local,
+        }
+        return payload
+
+    # ---- 配对（评审修正 B1：三段式）------------------------------------
+    @router.post("/pair/new")
+    def pair_new(request: Request, body: PairNewBody | None = None) -> dict[str, Any]:
+        authenticate_http(request, settings, engine.devices)
+        require_local(request, settings)
+        pairing = engine.pairing.new_code()
+        engine.audit.record(
+            actor="mac",
+            action="pair.new",
+            argv=["pair", "new"],
+            project=None,
+            result="ok",
+            detail={"pairingId": pairing.pairing_id, "deviceName": (body.deviceName if body else None)},
+        )
+        return {
+            "pairingId": pairing.pairing_id,
+            "code": pairing.code,
+            "expiresAt": pairing.expires_at,
+            "createdAt": pairing.created_at,
+            "qrPayload": pairing.code,
+        }
+
+    @router.post("/pair/claim")
+    def pair_claim(body: PairClaimBody) -> dict[str, Any]:
+        pairing = engine.pairing.claim(body.code, body.deviceName, body.deviceKind)
+        engine.audit.record(
+            actor="phone",
+            action="pair.claim",
+            argv=["pair", "claim"],
+            project=None,
+            result="ok",
+            detail={"pairingId": pairing.pairing_id, "deviceKind": body.deviceKind},
+        )
+        engine.connections.broadcast(
+            {
+                "type": "pair.pending",
+                "pairingId": pairing.pairing_id,
+                "deviceName": pairing.device_name,
+                "verifyCode": pairing.verify_code,
+                "deadlineAt": pairing.verify_deadline,
+            }
+        )
+        return {
+            "pairingId": pairing.pairing_id,
+            "verifyCode": pairing.verify_code,
+            "deadlineAt": pairing.verify_deadline,
+        }
+
+    @router.get("/pair/status/{pairing_id}")
+    def pair_status(pairing_id: str) -> dict[str, Any]:
+        return engine.pairing.status(pairing_id)
+
+    @router.post("/pair/approve")
+    def pair_approve(request: Request, body: PairApproveBody) -> dict[str, Any]:
+        authenticate_http(request, settings, engine.devices)
+        require_local(request, settings)
+        pairing = engine.pairing.approve(body.pairingId, body.verifyCode)
+        engine.audit.record(
+            actor="mac",
+            action="pair.approve",
+            argv=["pair", "approve"],
+            project=None,
+            result="ok",
+            detail={"pairingId": pairing.pairing_id, "deviceId": pairing.device_id},
+        )
+        engine.connections.broadcast(
+            {"type": "pair.approved", "pairingId": pairing.pairing_id, "deviceId": pairing.device_id}
+        )
+        return {"pairingId": pairing.pairing_id, "state": pairing.state, "deviceId": pairing.device_id}
+
+    @router.post("/pair/deny")
+    def pair_deny(request: Request, body: PairDenyBody) -> dict[str, Any]:
+        authenticate_http(request, settings, engine.devices)
+        require_local(request, settings)
+        pairing = engine.pairing.deny(body.pairingId)
+        engine.audit.record(
+            actor="mac",
+            action="pair.deny",
+            argv=["pair", "deny"],
+            project=None,
+            result="ok",
+            detail={"pairingId": pairing.pairing_id},
+        )
+        return {"pairingId": pairing.pairing_id, "state": pairing.state}
+
+    @router.get("/pair/pending")
+    def pair_pending(request: Request) -> dict[str, Any]:
+        authenticate_http(request, settings, engine.devices)
+        require_local(request, settings)
+        return {"items": engine.pairing.pending()}
+
+    # ---- 设备 -----------------------------------------------------------
+    @router.get("/devices")
+    def devices(context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        return {"items": engine.devices.list()}
+
+    @router.post("/devices/{device_id}/revoke")
+    def revoke_device(device_id: str, context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        require_writable(context)
+        revoke = engine.devices.revoke(device_id)
+        engine.audit.record(
+            actor="mac",
+            action="device.revoke",
+            argv=["devices", "revoke", device_id],
+            project=None,
+            result="ok" if revoke else "error",
+            detail={"deviceId": device_id},
+        )
+        return {"deviceId": device_id, "revoked": revoke}
+
+    # ---- 项目 -----------------------------------------------------------
+    @router.get("/projects")
+    def list_projects(context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        return {"items": engine.workspace.list(), "runtimes": engine.supervisor.list()}
+
+    @router.post("/projects")
+    def create_project(body: ProjectBody, context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        require_writable(context)
+        project = engine.workspace.register(body.path)
+        runtime = engine.supervisor.register(project.path)
+        engine.audit.record(
+            actor=context.device_kind or "mac",
+            action="project.open",
+            argv=["projects", "open", str(project.path)],
+            project=project.project_id,
+            result="ok",
+        )
+        return {"project": project.to_dict() if hasattr(project, "to_dict") else {
+            "projectId": project.project_id,
+            "name": project.name,
+            "path": str(project.path),
+        }, "runtime": runtime.status()}
+
+    # ---- 会话 -----------------------------------------------------------
+    @router.get("/sessions")
+    def list_sessions(keyword: str | None = None, limit: int = 200, context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        sessions = engine.sessions.list_sessions(keyword, limit=limit)
+        return {"items": [session.to_dict() for session in sessions], "root": str(engine.sessions.root)}
+
+    @router.get("/sessions/{session_id}")
+    def session_transcript(session_id: str, limit: int = 500, context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        return engine.sessions.read_transcript(session_id, limit=limit)
+
+    @router.post("/sessions/{session_id}/delete")
+    async def delete_session(session_id: str, context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        require_writable(context)
+        # 当前打开的会话拒绝删除（PRD §7.2）
+        for runtime in engine.supervisor.runtimes():
+            if runtime.session_id == session_id:
+                raise PimacError(
+                    ErrorCode.SESSION_FILE_LOCKED,
+                    "该会话当前处于打开状态，请先切换到其他会话再删除。",
+                    details={"sessionId": session_id},
+                )
+        result = await asyncio.to_thread(engine.sessions.delete, session_id)
+        engine.audit.record(
+            actor=context.device_kind or "mac",
+            action="session.delete",
+            argv=["sessions", "delete", session_id],
+            project=None,
+            result="ok",
+            detail=result,
+        )
+        return result
+
+    @router.get("/sessions-trash")
+    def session_trash(context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        return {"items": engine.sessions.trash_entries()}
+
+    # ---- 文件 -----------------------------------------------------------
+    @router.get("/fs/list")
+    def fs_list(projectId: str, path: str = "", limit: int = 500, context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        return engine.workspace.list_files(projectId, path, limit=limit)
+
+    @router.get("/fs/file")
+    def fs_file(projectId: str, path: str, download: bool = False, context: AuthContext = Depends(auth)) -> Response:
+        payload = engine.workspace.read_file(projectId, path)
+        disposition = "attachment" if download else "inline"
+        return Response(
+            content=payload["data"],
+            media_type=payload["mime"],
+            headers={
+                "Content-Disposition": f'{disposition}; filename="{Path(payload["path"]).name}"',
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @router.get("/fs/excluded")
+    def fs_excluded(context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        return {"items": sorted(EXCLUDED_DIRS)}
+
+    # ---- git ------------------------------------------------------------
+    @router.get("/git/changes")
+    def git_changes(projectId: str, context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        return engine.workspace.git_changes(projectId)
+
+    @router.get("/git/diff")
+    def git_diff(
+        projectId: str,
+        path: str | None = None,
+        staged: bool = False,
+        context: AuthContext = Depends(auth),
+    ) -> dict[str, Any]:
+        return engine.workspace.git_diff(projectId, path, staged=staged)
+
+    @router.get("/git/worktrees")
+    def git_worktrees(projectId: str, context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        return engine.workspace.worktree_list(projectId)
+
+    @router.post("/git/worktrees/remove")
+    def git_worktree_remove(body: WorktreeRemoveBody, context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        require_writable(context)
+        return engine.workspace.worktree_remove(body.projectId, body.path, actor=context.device_kind or "mac")
+
+    # ---- 权限卡片 -------------------------------------------------------
+    @router.get("/permissions")
+    def permissions(projectId: str | None = None, context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        return {"items": [item.to_dict() for item in engine.permissions.pending(projectId)]}
+
+    @router.post("/permissions/{permission_id}/answer")
+    async def answer_permission(
+        permission_id: str,
+        body: PermissionAnswerBody,
+        context: AuthContext = Depends(auth),
+    ) -> dict[str, Any]:
+        require_writable(context)
+        decision: dict[str, Any] = body.model_dump(exclude_none=True)
+        request = engine.permissions.answer(permission_id, decision)
+        runtime = engine.supervisor.find(request.project_id)
+        if runtime is not None:
+            await asyncio.to_thread(runtime.deliver_permission, request)
+        return request.to_dict()
+
+    @router.post("/permissions/{permission_id}/close")
+    def close_permission(permission_id: str, context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        require_writable(context)
+        request = engine.permissions.close(permission_id, reason="user-closed")
+        return request.to_dict()
+
+    # ---- 审计与翻译 -----------------------------------------------------
+    @router.get("/audit")
+    def audit_tail(limit: int = 100, context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        return {"items": engine.audit.tail(limit)}
+
+    @router.get("/translate/rules")
+    def translate_rules(context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        return {"count": rule_count()}
+
+    @router.post("/translate")
+    def translate(body: TranslateBody, context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        return translate_command(body.command)
+
+    return router
+
+
+# --------------------------------------------------------------------------
+# 应用装配
+# --------------------------------------------------------------------------
+SAFE_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+    "Cache-Control": "no-store",
+    "Content-Security-Policy": (
+        "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
+        "script-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; font-src 'self' data:; "
+        "object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    ),
+}
+
+
+def create_app(engine, *, manage_lifecycle: bool = True):
+    """组装 FastAPI 应用。
+
+    ``manage_lifecycle=True`` 时由 uvicorn/test client 触发 ``engine.start()`` /
+    ``engine.stop()``；测试里若需要手工管理可传 False。
+    """
+    from contextlib import asynccontextmanager
+
+    from fastapi import FastAPI
+    from fastapi.exceptions import RequestValidationError
+    from fastapi.responses import JSONResponse
+    from starlette.exceptions import HTTPException as StarletteHTTPException
+
+    from .static import create_static_router
+    from .ws import create_ws_router
+
+    @asynccontextmanager
+    async def lifespan(_: Any):
+        if manage_lifecycle:
+            engine.start()
+        try:
+            yield
+        finally:
+            if manage_lifecycle:
+                engine.stop()
+
+    app = FastAPI(
+        title="PiCore",
+        version=SERVER_VERSION,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        lifespan=lifespan,
+    )
+    app.state.engine = engine
+    app.state.connections = engine.connections
+
+    @app.middleware("http")
+    async def security_headers(request: Request, call_next):
+        response = await call_next(request)
+        for key, value in SAFE_HEADERS.items():
+            response.headers.setdefault(key, value)
+        return response
+
+    @app.exception_handler(PimacError)
+    async def handle_pimac_error(_: Request, exc: PimacError) -> JSONResponse:
+        return JSONResponse(exc.to_http(), status_code=exc.http_status)
+
+    @app.exception_handler(RequestValidationError)
+    async def handle_validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
+        error = PimacError(
+            ErrorCode.BAD_REQUEST,
+            "请求参数不合法。",
+            details={"errors": exc.errors()[:5]},
+        )
+        return JSONResponse(error.to_http(), status_code=error.http_status)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def handle_http_error(_: Request, exc: StarletteHTTPException) -> JSONResponse:
+        code = ErrorCode.NOT_FOUND if exc.status_code == 404 else ErrorCode.BAD_REQUEST
+        error = PimacError(code, str(exc.detail), details={"status": exc.status_code})
+        return JSONResponse(error.to_http(), status_code=exc.status_code)
+
+    app.include_router(create_http_router(engine))
+    app.include_router(create_ws_router(app_state=app.state))
+    app.include_router(create_static_router())
+    return app

@@ -1,0 +1,248 @@
+/**
+ * HTTP 侧接口（读路径 + 配对）：所有请求都带 token，错误统一抛 ``ApiError``。
+ *
+ * 与 WS 的分工：读多写少的东西（会话列表、转录、文件、git diff）走 HTTP，
+ * 执行类与实时流走 WS —— 避免把一次性查询也塞进长连接的消息队列。
+ */
+
+import { httpUrl, type Connection } from './connection';
+import type { ProjectInfo, SessionSummary, TranscriptEntry } from '../protocol';
+
+export class ApiError extends Error {
+  readonly code: string;
+  readonly status: number;
+  readonly details?: unknown;
+
+  constructor(message: string, code: string, status: number, details?: unknown) {
+    super(message);
+    this.name = 'ApiError';
+    this.code = code;
+    this.status = status;
+    this.details = details;
+  }
+}
+
+function authHeaders(connection: Connection): Record<string, string> {
+  return connection.token
+    ? { Authorization: `Bearer ${connection.token}`, 'X-PiMac-Token': connection.token }
+    : {};
+}
+
+async function readError(response: Response): Promise<ApiError> {
+  let body: unknown = null;
+  try {
+    body = await response.json();
+  } catch {
+    try {
+      body = await response.text();
+    } catch {
+      body = null;
+    }
+  }
+  const error = (body as { error?: { code?: string; message?: string; details?: unknown } } | null)?.error;
+  if (error && typeof error === 'object') {
+    return new ApiError(
+      String(error.message ?? '请求失败'),
+      String(error.code ?? `HTTP_${response.status}`),
+      response.status,
+      error.details,
+    );
+  }
+  return new ApiError(`请求失败：HTTP ${response.status}`, `HTTP_${response.status}`, response.status, body);
+}
+
+async function requestJson<T>(
+  connection: Connection,
+  path: string,
+  init: { method?: string; params?: Record<string, string | number | boolean | undefined>; body?: unknown } = {},
+): Promise<T> {
+  const headers: Record<string, string> = { Accept: 'application/json', ...authHeaders(connection) };
+  if (init.body !== undefined) headers['Content-Type'] = 'application/json';
+  let response: Response;
+  try {
+    response = await fetch(httpUrl(connection.baseUrl, path, init.params), {
+      method: init.method ?? 'GET',
+      headers,
+      body: init.body === undefined ? undefined : JSON.stringify(init.body),
+      cache: 'no-store',
+      credentials: 'omit',
+    });
+  } catch (error) {
+    throw new ApiError(
+      `无法连接 ${connection.baseUrl}：${(error as Error).message}`,
+      'NETWORK_ERROR',
+      0,
+    );
+  }
+  if (!response.ok) throw await readError(response);
+  return (await response.json()) as T;
+}
+
+export interface HealthPayload {
+  ok?: boolean;
+  serverVersion?: string;
+  protocolVersion?: string;
+  mode?: string;
+  readonly?: boolean;
+  piVersion?: string | null;
+  [key: string]: unknown;
+}
+
+export async function fetchHealth(connection: Connection): Promise<HealthPayload> {
+  return requestJson<HealthPayload>(connection, '/api/health');
+}
+
+export async function fetchStatus(connection: Connection): Promise<Record<string, unknown>> {
+  return requestJson<Record<string, unknown>>(connection, '/api/status');
+}
+
+export async function fetchProjects(connection: Connection): Promise<ProjectInfo[]> {
+  const payload = await requestJson<{ items?: ProjectInfo[] }>(connection, '/api/projects');
+  return (payload.items ?? []).map((item) => ({
+    projectId: item.projectId,
+    name: item.name ?? item.projectId,
+    path: item.path,
+  }));
+}
+
+export async function fetchSessions(connection: Connection, keyword?: string): Promise<SessionSummary[]> {
+  const payload = await requestJson<{ items?: SessionSummary[] }>(connection, '/api/sessions', {
+    params: keyword ? { keyword } : undefined,
+  });
+  return payload.items ?? [];
+}
+
+export async function fetchTranscript(connection: Connection, sessionId: string): Promise<TranscriptEntry[]> {
+  const payload = await requestJson<{ messages?: TranscriptEntry[] }>(
+    connection,
+    `/api/sessions/${encodeURIComponent(sessionId)}`,
+  );
+  return payload.messages ?? [];
+}
+
+export interface FsEntry {
+  name: string;
+  path: string;
+  type: 'file' | 'directory';
+  size?: number;
+  modifiedAt?: number;
+}
+
+export async function fetchFiles(connection: Connection, projectId: string, path = ''): Promise<{ path: string; entries: FsEntry[] }> {
+  const payload = await requestJson<{ path?: string; entries?: FsEntry[] }>(connection, '/api/fs/list', {
+    params: { projectId, path },
+  });
+  return { path: payload.path ?? path, entries: payload.entries ?? [] };
+}
+
+export interface FileTextPayload {
+  text: string;
+  mime: string;
+  size: number;
+  truncated: boolean;
+}
+
+const TEXTUAL_MIME = /^(text\/|application\/(json|javascript|typescript|xml|x-sh))/i;
+const MAX_PREVIEW_BYTES = 512 * 1024;
+
+export async function fetchFilePreview(connection: Connection, projectId: string, path: string): Promise<FileTextPayload> {
+  const response = await fetch(
+    httpUrl(connection.baseUrl, '/api/fs/file', { projectId, path }),
+    { headers: authHeaders(connection), cache: 'no-store', credentials: 'omit' },
+  );
+  if (!response.ok) throw await readError(response);
+  const mime = response.headers.get('Content-Type') ?? 'application/octet-stream';
+  const buffer = await response.arrayBuffer();
+  if (!TEXTUAL_MIME.test(mime)) {
+    return { text: '', mime, size: buffer.byteLength, truncated: false };
+  }
+  const truncated = buffer.byteLength > MAX_PREVIEW_BYTES;
+  const slice = truncated ? buffer.slice(0, MAX_PREVIEW_BYTES) : buffer;
+  return {
+    text: new TextDecoder('utf-8', { fatal: false }).decode(slice),
+    mime,
+    size: buffer.byteLength,
+    truncated,
+  };
+}
+
+export async function fetchFileBlobUrl(connection: Connection, projectId: string, path: string): Promise<string> {
+  const response = await fetch(
+    httpUrl(connection.baseUrl, '/api/fs/file', { projectId, path }),
+    { headers: authHeaders(connection), cache: 'no-store', credentials: 'omit' },
+  );
+  if (!response.ok) throw await readError(response);
+  return URL.createObjectURL(await response.blob());
+}
+
+export interface GitChange {
+  path: string;
+  status: string;
+  originalPath?: string;
+  additions?: number;
+  deletions?: number;
+  directory?: string;
+}
+
+export async function fetchGitChanges(connection: Connection, projectId: string): Promise<GitChange[]> {
+  const payload = await requestJson<{ files?: GitChange[] }>(connection, '/api/git/changes', { params: { projectId } });
+  return payload.files ?? [];
+}
+
+export interface GitDiff {
+  path: string;
+  staged: boolean;
+  truncated: boolean;
+  lineCount: number;
+  diff: string;
+}
+
+export async function fetchGitDiff(connection: Connection, projectId: string, path?: string): Promise<GitDiff> {
+  return requestJson<GitDiff>(connection, '/api/git/diff', { params: { projectId, path } });
+}
+
+// ---- 配对（评审修正 B1 的三段式：new 仅本机 / claim 免认证 / status 轮询）----
+
+export interface PairNewPayload {
+  pairingId: string;
+  code: string;
+  expiresAt: number;
+  createdAt: number;
+  qrPayload: string;
+}
+
+export async function pairNew(connection: Connection, deviceName?: string): Promise<PairNewPayload> {
+  return requestJson<PairNewPayload>(connection, '/api/pair/new', {
+    method: 'POST',
+    body: { deviceName: deviceName ?? null },
+  });
+}
+
+export interface PairClaimPayload {
+  pairingId: string;
+  state: string;
+  verifyCode: string;
+  deadlineAt: number;
+}
+
+export async function pairClaim(baseUrl: string, code: string, deviceName: string): Promise<PairClaimPayload> {
+  const connection: Connection = { baseUrl, token: '', deviceName };
+  return requestJson<PairClaimPayload>(connection, '/api/pair/claim', {
+    method: 'POST',
+    body: { code, deviceName, deviceKind: 'phone' },
+  });
+}
+
+export interface PairStatusPayload {
+  pairingId: string;
+  state: string;
+  token?: string;
+  deviceId?: string;
+  verifyCode?: string;
+  expiresAt?: number;
+}
+
+export async function pairStatus(baseUrl: string, pairingId: string): Promise<PairStatusPayload> {
+  const connection: Connection = { baseUrl, token: '', deviceName: '' };
+  return requestJson<PairStatusPayload>(connection, `/api/pair/status/${encodeURIComponent(pairingId)}`);
+}

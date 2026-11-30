@@ -1,0 +1,1764 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pimac.local/schemas/bridge.schema.json",
+  "title": "PiMac Bridge Protocol v1",
+  "description": "PiMac 单一真源协议定义（评审修正 B2）。Swift / TypeScript / Python 三端由此生成或校验模型。所有消息均为 JSON 对象，必须携带 type 与 id；服务端按 type 分派。seq 为单条 messageId 内自 1 单调递增的整数，客户端按 seq 排序去重；重连时客户端在 hello 中携带 lastSeq，服务端通过 stream.resend 补发缺失片段。",
+  "x-protocol-version": "1.0",
+  "x-protocol-major": 1,
+  "x-transport": [
+    "websocket",
+    "http"
+  ],
+  "x-message-families": {
+    "handshake": [
+      "hello",
+      "hello.ack",
+      "ping",
+      "pong"
+    ],
+    "stream": [
+      "stream.delta",
+      "stream.resend"
+    ],
+    "turn": [
+      "turn.started",
+      "turn.ended"
+    ],
+    "session": [
+      "session.created",
+      "session.switched",
+      "session.compacted",
+      "session.deleted",
+      "session.list",
+      "messages.result"
+    ],
+    "ui": [
+      "ui.request",
+      "ui.response"
+    ],
+    "event": [
+      "event"
+    ],
+    "fs": [
+      "fs.list.result",
+      "fs.file.result"
+    ],
+    "cfg": [
+      "cfg.updated"
+    ],
+    "sys": [
+      "sys.health",
+      "error"
+    ],
+    "pair": [
+      "pair.approve",
+      "pair.pending",
+      "pair.approved"
+    ],
+    "result": [
+      "result"
+    ]
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/hello"
+    },
+    {
+      "$ref": "#/$defs/helloAck"
+    },
+    {
+      "$ref": "#/$defs/ping"
+    },
+    {
+      "$ref": "#/$defs/pong"
+    },
+    {
+      "$ref": "#/$defs/error"
+    },
+    {
+      "$ref": "#/$defs/prompt"
+    },
+    {
+      "$ref": "#/$defs/steer"
+    },
+    {
+      "$ref": "#/$defs/abort"
+    },
+    {
+      "$ref": "#/$defs/getMessages"
+    },
+    {
+      "$ref": "#/$defs/newSession"
+    },
+    {
+      "$ref": "#/$defs/switchSession"
+    },
+    {
+      "$ref": "#/$defs/compact"
+    },
+    {
+      "$ref": "#/$defs/streamDelta"
+    },
+    {
+      "$ref": "#/$defs/streamResend"
+    },
+    {
+      "$ref": "#/$defs/turnStarted"
+    },
+    {
+      "$ref": "#/$defs/turnEnded"
+    },
+    {
+      "$ref": "#/$defs/sessionCreated"
+    },
+    {
+      "$ref": "#/$defs/sessionSwitched"
+    },
+    {
+      "$ref": "#/$defs/sessionCompacted"
+    },
+    {
+      "$ref": "#/$defs/sessionDeleted"
+    },
+    {
+      "$ref": "#/$defs/sessionList"
+    },
+    {
+      "$ref": "#/$defs/messagesResult"
+    },
+    {
+      "$ref": "#/$defs/uiRequest"
+    },
+    {
+      "$ref": "#/$defs/uiResponse"
+    },
+    {
+      "$ref": "#/$defs/event"
+    },
+    {
+      "$ref": "#/$defs/fsListResult"
+    },
+    {
+      "$ref": "#/$defs/fsFileResult"
+    },
+    {
+      "$ref": "#/$defs/cfgUpdated"
+    },
+    {
+      "$ref": "#/$defs/sysHealth"
+    },
+    {
+      "$ref": "#/$defs/pairApprove"
+    },
+    {
+      "$ref": "#/$defs/result"
+    },
+    {
+      "$ref": "#/$defs/pairPending"
+    },
+    {
+      "$ref": "#/$defs/pairApproved"
+    }
+  ],
+  "$defs": {
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "消息唯一标识，用于请求/响应关联与前端去重。"
+    },
+    "protocolVersion": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+$",
+      "description": "语义化主次版本，主版本不一致即视为不兼容。"
+    },
+    "errorCode": {
+      "type": "string",
+      "enum": [
+        "AGENT_BUSY",
+        "AUTH_BAD_TOKEN",
+        "AUTH_MISSING_TOKEN",
+        "BAD_REQUEST",
+        "EXTENSION_UNSUPPORTED",
+        "FILE_TOO_LARGE",
+        "GIT_NOT_REPO",
+        "GIT_WORKTREE_DIRTY",
+        "INTERNAL_ERROR",
+        "NOT_FOUND",
+        "ORIGIN_REJECTED",
+        "PAIR_BAD_CODE",
+        "PAIR_EXPIRED",
+        "PAIR_NOT_LOCAL",
+        "PAIR_VERIFY_MISMATCH",
+        "PATH_ESCAPE",
+        "PI_CRASHED",
+        "PI_NOT_FOUND",
+        "PI_SPAWN_FAILED",
+        "PI_VERSION_UNSUPPORTED",
+        "PROJECT_NOT_FOUND",
+        "PROTOCOL_VERSION_UNSUPPORTED",
+        "READ_ONLY_MODE",
+        "RPC_BACKPRESSURE",
+        "RPC_PARSE_ERROR",
+        "RPC_TIMEOUT",
+        "SESSION_FILE_LOCKED",
+        "SESSION_NOT_FOUND",
+        "UI_REQUEST_CLOSED",
+        "UI_REQUEST_EXPIRED",
+        "UI_REQUEST_INVALID",
+        "UI_REQUEST_NOT_FOUND",
+        "UI_REQUEST_UNSUPPORTED",
+        "WS_UNAUTHORIZED"
+      ],
+      "description": "统一错误码表（PRD 第 13 章）。"
+    },
+    "errorObject": {
+      "type": "object",
+      "required": [
+        "code",
+        "message"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/errorCode"
+        },
+        "message": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "details": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "retryable": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "envelope": {
+      "type": "object",
+      "required": [
+        "type",
+        "id"
+      ],
+      "properties": {
+        "type": {
+          "type": "string"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "ts": {
+          "type": "number",
+          "description": "Unix 时间戳（秒，float），用于客户端测延迟与排序。"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "replyTo": {
+          "type": "string",
+          "description": "响应关联的请求 id。"
+        }
+      }
+    },
+    "hello": {
+      "title": "握手请求（客户端 → 服务端）",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "protocolVersion",
+        "clientKind"
+      ],
+      "properties": {
+        "type": {
+          "const": "hello"
+        },
+        "protocolVersion": {
+          "$ref": "#/$defs/protocolVersion"
+        },
+        "clientKind": {
+          "type": "string",
+          "enum": [
+            "mac",
+            "phone",
+            "pwa",
+            "test"
+          ]
+        },
+        "deviceId": {
+          "type": "string"
+        },
+        "clientVersion": {
+          "type": "string"
+        },
+        "capabilities": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "boolean"
+          },
+          "description": "客户端能力开关，如 stream / ui / fs。"
+        },
+        "lastSeq": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "description": "断点续传：key 为 messageId，value 为已收到的最大 seq。"
+        }
+      }
+    },
+    "helloAck": {
+      "title": "握手响应（服务端 → 客户端）",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "protocolVersion",
+        "serverVersion",
+        "mode",
+        "capabilities"
+      ],
+      "properties": {
+        "type": {
+          "const": "hello.ack"
+        },
+        "protocolVersion": {
+          "$ref": "#/$defs/protocolVersion"
+        },
+        "serverVersion": {
+          "type": "string"
+        },
+        "piVersion": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "full",
+            "readonly"
+          ],
+          "description": "readonly 表示 PI_WEB_TOKEN=off 降级模式，服务端拒绝 prompt/steer/shell/打开项目。"
+        },
+        "capabilities": {
+          "type": "object",
+          "required": [
+            "session",
+            "turn",
+            "stream",
+            "ui"
+          ],
+          "additionalProperties": {
+            "type": "boolean"
+          },
+          "properties": {
+            "session": {
+              "type": "boolean"
+            },
+            "turn": {
+              "type": "boolean"
+            },
+            "stream": {
+              "type": "boolean"
+            },
+            "ui": {
+              "type": "boolean"
+            },
+            "fs": {
+              "type": "boolean"
+            },
+            "git": {
+              "type": "boolean"
+            }
+          }
+        }
+      }
+    },
+    "ping": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id"
+      ],
+      "properties": {
+        "type": {
+          "const": "ping"
+        }
+      }
+    },
+    "pong": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id"
+      ],
+      "properties": {
+        "type": {
+          "const": "pong"
+        },
+        "serverTime": {
+          "type": "number"
+        }
+      }
+    },
+    "error": {
+      "title": "统一错误响应",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "error"
+      ],
+      "properties": {
+        "type": {
+          "const": "error"
+        },
+        "error": {
+          "$ref": "#/$defs/errorObject"
+        }
+      }
+    },
+    "imageAttachment": {
+      "type": "object",
+      "required": [
+        "mimeType",
+        "data"
+      ],
+      "properties": {
+        "mimeType": {
+          "type": "string",
+          "enum": [
+            "image/png",
+            "image/jpeg",
+            "image/webp",
+            "image/gif"
+          ]
+        },
+        "data": {
+          "type": "string",
+          "description": "base64 编码，单张原始尺寸不得超过 2048px。"
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2048
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2048
+        }
+      }
+    },
+    "prompt": {
+      "title": "发起一轮对话（客户端 → 服务端）",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId",
+        "text"
+      ],
+      "properties": {
+        "type": {
+          "const": "prompt"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 1000000
+        },
+        "images": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "$ref": "#/$defs/imageAttachment"
+          }
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thinking": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "off",
+            "low",
+            "medium",
+            "high",
+            null
+          ]
+        }
+      }
+    },
+    "steer": {
+      "title": "运行中追加指令（不中断当前轮）",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId",
+        "text"
+      ],
+      "properties": {
+        "type": {
+          "const": "steer"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 1000000
+        }
+      }
+    },
+    "abort": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId"
+      ],
+      "properties": {
+        "type": {
+          "const": "abort"
+        },
+        "projectId": {
+          "type": "string"
+        }
+      }
+    },
+    "getMessages": {
+      "title": "转录重建（唯一权威来源）",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId"
+      ],
+      "properties": {
+        "type": {
+          "const": "get_messages"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "newSession": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId"
+      ],
+      "properties": {
+        "type": {
+          "const": "new_session"
+        },
+        "projectId": {
+          "type": "string"
+        }
+      }
+    },
+    "switchSession": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId",
+        "sessionId"
+      ],
+      "properties": {
+        "type": {
+          "const": "switch_session"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "sessionPath": {
+          "type": "string"
+        }
+      }
+    },
+    "compact": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId"
+      ],
+      "properties": {
+        "type": {
+          "const": "compact"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "instructions": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 8192
+        }
+      }
+    },
+    "uiOption": {
+      "type": "object",
+      "required": [
+        "value",
+        "label"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "value": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "label": {
+          "type": "string",
+          "maxLength": 4096,
+          "description": "必须原样呈现给用户，严禁改写或排序。"
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 8192
+        }
+      }
+    },
+    "selectPayload": {
+      "title": "ui.request · select",
+      "type": "object",
+      "required": [
+        "kind",
+        "title",
+        "options"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "select"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 8192
+        },
+        "options": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/uiOption"
+          }
+        },
+        "defaultIndex": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "allowCustom": {
+          "type": "boolean",
+          "default": false
+        },
+        "multiSelect": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "confirmPayload": {
+      "title": "ui.request · confirm",
+      "type": "object",
+      "required": [
+        "kind",
+        "title"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "confirm"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 8192
+        },
+        "default": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "默认值必须是最保守的选项。"
+        },
+        "danger": {
+          "type": "boolean",
+          "default": false
+        },
+        "confirmLabel": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cancelLabel": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "inputPayload": {
+      "title": "ui.request · input",
+      "type": "object",
+      "required": [
+        "kind",
+        "title"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "input"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 8192
+        },
+        "placeholder": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 1024
+        },
+        "secret": {
+          "type": "boolean",
+          "default": false,
+          "description": "为 true 时前端必须使用密码输入控件且不得回显。"
+        },
+        "default": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 8192
+        },
+        "maxLength": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    },
+    "editorPayload": {
+      "title": "ui.request · editor",
+      "type": "object",
+      "required": [
+        "kind",
+        "title"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "editor"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 8192
+        },
+        "initialText": {
+          "type": "string",
+          "maxLength": 1000000,
+          "default": ""
+        },
+        "language": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "plaintext",
+            "markdown",
+            "json",
+            "python",
+            "shell",
+            "diff",
+            null
+          ]
+        },
+        "maxBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        }
+      }
+    },
+    "uiRequest": {
+      "title": "权限/交互请求（服务端 → 客户端）",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId",
+        "permissionId",
+        "createdAt",
+        "deadlineAt",
+        "payload"
+      ],
+      "properties": {
+        "type": {
+          "const": "ui.request"
+        },
+        "permissionId": {
+          "type": "string"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "messageId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "deadlineAt": {
+          "type": "number"
+        },
+        "payload": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/selectPayload"
+            },
+            {
+              "$ref": "#/$defs/confirmPayload"
+            },
+            {
+              "$ref": "#/$defs/inputPayload"
+            },
+            {
+              "$ref": "#/$defs/editorPayload"
+            }
+          ]
+        },
+        "explain": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "select 对话框本身不带命令内容，翻译结果在此附加，供客户端展示一句人话。",
+          "additionalProperties": true,
+          "properties": {
+            "command": {
+              "type": "string"
+            },
+            "recognized": {
+              "type": "boolean"
+            },
+            "risk": {
+              "type": "string",
+              "enum": [
+                "low",
+                "medium",
+                "high",
+                "unknown"
+              ]
+            },
+            "summary": {
+              "type": "string"
+            },
+            "ruleId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "uiResponse": {
+      "title": "权限/交互应答（客户端 → 服务端）",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "permissionId"
+      ],
+      "properties": {
+        "type": {
+          "const": "ui.response"
+        },
+        "projectId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permissionId": {
+          "type": "string"
+        },
+        "value": {
+          "description": "select 为选项 value 或 value 数组；confirm 为 boolean；input 为 string；editor 为 string。",
+          "type": [
+            "string",
+            "boolean",
+            "number",
+            "array",
+            "object",
+            "null"
+          ]
+        },
+        "cancelled": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "streamDelta": {
+      "title": "增量流式片段",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId",
+        "turnId",
+        "messageId",
+        "seq",
+        "text",
+        "kind"
+      ],
+      "properties": {
+        "type": {
+          "const": "stream.delta"
+        },
+        "turnId": {
+          "type": "string"
+        },
+        "messageId": {
+          "type": "string"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "同一 messageId 内自 1 单调递增。"
+        },
+        "text": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "text",
+            "thinking",
+            "tool"
+          ]
+        }
+      }
+    },
+    "streamResend": {
+      "title": "断点续传补发（fromSeq 之后的全部片段）",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId",
+        "turnId",
+        "messageId",
+        "fromSeq",
+        "deltas"
+      ],
+      "properties": {
+        "type": {
+          "const": "stream.resend"
+        },
+        "turnId": {
+          "type": "string"
+        },
+        "messageId": {
+          "type": "string"
+        },
+        "fromSeq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "deltas": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "seq",
+              "text",
+              "kind"
+            ],
+            "properties": {
+              "seq": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "text": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "text",
+                  "thinking",
+                  "tool"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "turnStarted": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId",
+        "turnId"
+      ],
+      "properties": {
+        "type": {
+          "const": "turn.started"
+        },
+        "turnId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "startedAt": {
+          "type": "number"
+        }
+      }
+    },
+    "turnEnded": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId",
+        "turnId",
+        "status"
+      ],
+      "properties": {
+        "type": {
+          "const": "turn.ended"
+        },
+        "turnId": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "done",
+            "aborted",
+            "error"
+          ]
+        },
+        "endedAt": {
+          "type": "number"
+        },
+        "error": {
+          "$ref": "#/$defs/errorObject"
+        }
+      }
+    },
+    "sessionSummary": {
+      "type": "object",
+      "required": [
+        "sessionId",
+        "path",
+        "title"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string",
+          "description": "会话 .jsonl 的绝对路径。"
+        },
+        "title": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "updatedAt": {
+          "type": "number"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "messageCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cwd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "sessionCreated": {
+      "title": "新建会话结果",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId",
+        "sessionId"
+      ],
+      "properties": {
+        "type": {
+          "const": "session.created"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "session": {
+          "$ref": "#/$defs/sessionSummary"
+        }
+      }
+    },
+    "sessionSwitched": {
+      "title": "切换会话结果",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId",
+        "sessionId"
+      ],
+      "properties": {
+        "type": {
+          "const": "session.switched"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "session": {
+          "$ref": "#/$defs/sessionSummary"
+        }
+      }
+    },
+    "sessionCompacted": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId"
+      ],
+      "properties": {
+        "type": {
+          "const": "session.compacted"
+        },
+        "sessionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "summaryId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "sessionDeleted": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId",
+        "sessionId"
+      ],
+      "properties": {
+        "type": {
+          "const": "session.deleted"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "trashPath": {
+          "type": "string"
+        }
+      }
+    },
+    "sessionList": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId",
+        "sessions"
+      ],
+      "properties": {
+        "type": {
+          "const": "session.list"
+        },
+        "sessions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/sessionSummary"
+          }
+        }
+      }
+    },
+    "messagesResult": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId",
+        "messages"
+      ],
+      "properties": {
+        "type": {
+          "const": "messages.result"
+        },
+        "sessionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        }
+      }
+    },
+    "event": {
+      "title": "pi 事件转发（agent_start / message_update / tool_execution_* / agent_settled / extension_ui_request）",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId",
+        "event"
+      ],
+      "properties": {
+        "type": {
+          "const": "event"
+        },
+        "event": {
+          "type": "string",
+          "enum": [
+            "agent_start",
+            "agent_ready",
+            "agent_settled",
+            "message_update",
+            "tool_execution_start",
+            "tool_execution_update",
+            "tool_execution_end",
+            "extension_ui_request",
+            "pi.ready",
+            "pi.exit",
+            "ui.unsupported",
+            "unknown"
+          ]
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      }
+    },
+    "fsEntry": {
+      "type": "object",
+      "required": [
+        "name",
+        "kind"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "file",
+            "dir"
+          ]
+        },
+        "size": {
+          "type": "integer"
+        },
+        "mtime": {
+          "type": "number"
+        },
+        "ignored": {
+          "type": "boolean"
+        }
+      }
+    },
+    "fsListResult": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId",
+        "path",
+        "entries"
+      ],
+      "properties": {
+        "type": {
+          "const": "fs.list.result"
+        },
+        "path": {
+          "type": "string",
+          "description": "相对项目根的 POSIX 相对路径，空串表示根。"
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/fsEntry"
+          }
+        }
+      }
+    },
+    "fsFileResult": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId",
+        "path",
+        "mimeType",
+        "size"
+      ],
+      "properties": {
+        "type": {
+          "const": "fs.file.result"
+        },
+        "path": {
+          "type": "string"
+        },
+        "mimeType": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer"
+        },
+        "tooLarge": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "cfgUpdated": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "key",
+        "value"
+      ],
+      "properties": {
+        "type": {
+          "const": "cfg.updated"
+        },
+        "key": {
+          "type": "string"
+        },
+        "value": {
+          "description": "任意 JSON 值。"
+        },
+        "effectiveAt": {
+          "type": "string",
+          "enum": [
+            "immediate",
+            "next_restart"
+          ],
+          "default": "immediate"
+        }
+      }
+    },
+    "sysHealth": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "ok",
+        "serverVersion",
+        "mode"
+      ],
+      "properties": {
+        "type": {
+          "const": "sys.health"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "serverVersion": {
+          "type": "string"
+        },
+        "piVersion": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "piAvailable": {
+          "type": "boolean"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "full",
+            "readonly"
+          ]
+        },
+        "protocolVersion": {
+          "$ref": "#/$defs/protocolVersion"
+        }
+      }
+    },
+    "pairApprove": {
+      "title": "配对批准（仅本机 WS 会话可发送）",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "pairingId"
+      ],
+      "properties": {
+        "type": {
+          "const": "pair.approve"
+        },
+        "pairingId": {
+          "type": "string"
+        },
+        "verifyCode": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9]{4}$"
+        }
+      }
+    },
+    "result": {
+      "title": "请求结果回执（服务端 → 客户端）",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id"
+      ],
+      "properties": {
+        "type": {
+          "const": "result"
+        },
+        "action": {
+          "type": "string",
+          "description": "对应的请求动作，如 prompt / steer / abort / newSession。"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "requestId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permissionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "result": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      }
+    },
+    "pairPending": {
+      "title": "待确认配对（服务端 → 本机客户端）",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "pairingId"
+      ],
+      "properties": {
+        "type": {
+          "const": "pair.pending"
+        },
+        "pairingId": {
+          "type": "string"
+        },
+        "deviceName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "verifyCode": {
+          "type": "string",
+          "description": "4 位校验码，供用户与手机端比对。"
+        },
+        "expiresAt": {
+          "type": "number"
+        }
+      }
+    },
+    "pairApproved": {
+      "title": "配对已批准（服务端 → 全端）",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "pairingId",
+        "deviceId"
+      ],
+      "properties": {
+        "type": {
+          "const": "pair.approved"
+        },
+        "pairingId": {
+          "type": "string"
+        },
+        "deviceId": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

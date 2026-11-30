@@ -1,0 +1,265 @@
+"""应用装配：把各服务组装成一个 ``Engine``，供 HTTP / WS / CLI 共用。
+
+启动顺序即依赖顺序：配置 → 审计 → 设备/配对 → 流式/权限 → supervisor → 工作区 →
+会话 → 连接表。任何一步失败都应立刻抛出，不做"半启动"。
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import secrets
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Any, Iterable
+
+from .api.ws import ConnectionManager
+from .audit import AuditLog
+from .config import PROTOCOL_VERSION, SERVER_VERSION, Settings, StateStore
+from .devices import DeviceRegistry
+from .errors import PimacError
+from .pairing import PairingManager
+from .permissions import PermissionCenter, PermissionRequest
+from .rpc.supervisor import Supervisor
+from .sessions import SessionStore
+from .stream import StreamAggregator
+from .workspace import WorkspaceService, ensure_git_available
+
+logger = logging.getLogger("picore")
+
+TICK_INTERVAL = 0.02
+HOUSEKEEPING_INTERVAL = 1.0
+
+
+def _bootstrap_token(settings: Settings) -> str | None:
+    """确定本地 token：环境变量优先，其次持久化文件（0600），最后随机生成。
+
+    评审修正 B8 / PRD §7.5：token 明文只出现在这个 0600 文件与环境变量中，
+    **永不**写入 ``state.json``，**永不**进日志。
+    """
+    if settings.token:
+        return settings.token
+    if settings.readonly:
+        return None
+    token_path = settings.base_dir / "token"
+    try:
+        settings.base_dir.mkdir(parents=True, exist_ok=True)
+        if token_path.exists():
+            existing = token_path.read_text(encoding="utf-8").strip()
+            if existing:
+                os.chmod(token_path, 0o600)
+                return existing
+        token = secrets.token_urlsafe(32)
+        token_path.write_text(token + "\n", encoding="utf-8")
+        os.chmod(token_path, 0o600)
+        logger.info("已生成新的本地 token，写入 %s（权限 0600）", token_path)
+        return token
+    except OSError as exc:  # 极端情况：目录不可写，退化为内存 token
+        logger.warning("无法持久化 token（%s），本次运行使用临时 token。", exc)
+        return secrets.token_urlsafe(32)
+
+
+class Engine:
+    """全局单例式的服务容器。测试里可以并行创建多个实例。"""
+
+    def __init__(self, settings: Settings | None = None) -> None:
+        self.settings = settings or Settings.from_env()
+        self.started_at = time.time()
+        self.settings.token = _bootstrap_token(self.settings)
+
+        self.state = StateStore(self.settings.state_path)
+        self.state.load()
+
+        self.audit = AuditLog(self.settings.audit_log_path)
+        if self.settings.token:
+            self.audit.add_secret(self.settings.token)
+
+        self.devices = DeviceRegistry(self.state)
+        self.pairing = PairingManager(
+            self.devices,
+            ttl=self.settings.pairing_ttl,
+            approve_window=self.settings.pair_approve_window,
+        )
+        self.stream = StreamAggregator(
+            interval_ms=self.settings.stream_interval_ms,
+            max_chars=self.settings.stream_max_chars,
+            ring_size=self.settings.stream_ring_size,
+        )
+        self.permissions = PermissionCenter(
+            timeout=self.settings.ui_request_timeout,
+            on_close=self._on_permission_close,
+        )
+        self.connections = ConnectionManager()
+        self.supervisor = Supervisor(
+            settings=self.settings,
+            audit=self.audit,
+            stream=self.stream,
+            permissions=self.permissions,
+            publish=self.connections.broadcast,
+        )
+        self.workspace = WorkspaceService(
+            self.audit,
+            max_file_bytes=self.settings.max_file_bytes,
+            max_diff_lines=self.settings.max_diff_lines,
+        )
+        self.sessions = SessionStore(
+            self.settings.effective_sessions_root,
+            open_session_getter=self._open_session_ids,
+        )
+        self._ticker: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._pi_version: str | None = None
+        self._pi_version_probed = False
+        self._lock = threading.RLock()
+
+    # ---- 只读属性 -------------------------------------------------------
+    @property
+    def settings_version(self) -> str:
+        return SERVER_VERSION
+
+    @property
+    def settings_protocol(self) -> str:
+        return PROTOCOL_VERSION
+
+    # ---- 生命周期 -------------------------------------------------------
+    def start(self) -> "Engine":
+        self.settings.base_dir.mkdir(parents=True, exist_ok=True)
+        self.settings.logs_dir.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            if self._ticker is None:
+                self._stop.clear()
+                self._ticker = threading.Thread(target=self._run_ticker, name="picore-ticker", daemon=True)
+                self._ticker.start()
+        if not self.pi_available():
+            logger.warning(
+                "未找到 pi 可执行文件（PI_BIN=%s）。创建项目/对话时会返回 PI_NOT_FOUND，"
+                "可用 PI_BIN 指定绝对路径，或安装 pi 后重启 PicCore。",
+                self.settings.pi_bin,
+            )
+        self.audit.record(
+            actor="picore",
+            action="server.start",
+            argv=["picore"],
+            project=None,
+            result="ok",
+            detail={
+                "host": self.settings.host,
+                "port": self.settings.port,
+                "readonly": self.settings.readonly,
+                "protocolVersion": PROTOCOL_VERSION,
+                "serverVersion": SERVER_VERSION,
+            },
+        )
+        return self
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stop.set()
+            ticker = self._ticker
+            self._ticker = None
+        if ticker is not None:
+            ticker.join(timeout=2.0)
+        self.supervisor.shutdown()
+        self.audit.record(actor="picore", action="server.stop", argv=["picore"], project=None, result="ok")
+
+    def _run_ticker(self) -> None:
+        last_housekeeping = 0.0
+        while not self._stop.is_set():
+            try:
+                self.supervisor.tick()
+                now = time.monotonic()
+                if now - last_housekeeping >= HOUSEKEEPING_INTERVAL:
+                    last_housekeeping = now
+                    self._housekeeping()
+            except Exception:  # noqa: BLE001 - ticker 不允许因单次异常退出
+                logger.exception("ticker 单次循环异常")
+            self._stop.wait(TICK_INTERVAL)
+
+    def _housekeeping(self) -> None:
+        # 目前周期任务只有 supervisor.tick()（流式 flush + 权限超时），
+        # 这里预留日志轮转、缓存过期等低频维护入口。
+        logger.debug("housekeeping: projects=%d", len(self.supervisor.runtimes()))
+
+    # ---- 辅助 -----------------------------------------------------------
+    def _open_session_ids(self) -> Iterable[str]:
+        ids = []
+        for runtime in self.supervisor.runtimes():
+            if runtime.session_id:
+                ids.append(runtime.session_id)
+        return ids
+
+    def _on_permission_close(self, request: PermissionRequest, reason: str) -> None:
+        payload = request.to_dict()
+        payload["closedReason"] = reason
+        self.connections.broadcast(payload)
+
+    def _pi_argv_prefix(self) -> list[str] | None:
+        """去掉 ``--mode rpc`` 的启动前缀；解析失败返回 None（不抛异常）。"""
+        try:
+            argv = self.settings.resolve_pi_argv()
+        except PimacError:
+            return None
+        if argv[-2:] == ["--mode", "rpc"]:
+            return argv[:-2]
+        return argv
+
+    def pi_available(self) -> bool:
+        argv = self._pi_argv_prefix()
+        if not argv:
+            return False
+        # 脚本模式（PI_BIN=*.py）下 argv[0] 是解释器，必须校验脚本本身是否存在
+        if len(argv) > 1 and argv[1].endswith(".py"):
+            return Path(argv[1]).expanduser().exists()
+        binary = argv[0]
+        if os.path.sep in binary:
+            return Path(binary).expanduser().exists()
+        from shutil import which
+
+        return which(binary) is not None
+
+    def pi_bin_display(self) -> str:
+        """用于 health / 日志展示的实际启动命令前缀。"""
+        argv = self._pi_argv_prefix()
+        return " ".join(argv) if argv else (self.settings.pi_bin or "pi")
+
+    def pi_version(self) -> str | None:
+        with self._lock:
+            if self._pi_version_probed:
+                return self._pi_version
+            self._pi_version_probed = True
+        argv = self._pi_argv_prefix()
+        if not argv:
+            return None
+        try:
+            completed = subprocess.run(
+                [*argv, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if completed.returncode == 0:
+            text = (completed.stdout or completed.stderr or "").strip().splitlines()
+            self._pi_version = text[0].strip() if text else None
+        return self._pi_version
+
+    def health(self) -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "serverVersion": SERVER_VERSION,
+            "protocolVersion": PROTOCOL_VERSION,
+            "mode": "readonly" if self.settings.readonly else "full",
+            "piBin": self.pi_bin_display(),
+            "piAvailable": self.pi_available(),
+            "piVersion": self.pi_version(),
+            "gitAvailable": ensure_git_available(),
+            "projects": len(self.supervisor.runtimes()),
+            "sessions": len(self.sessions.list_sessions(limit=1000)),
+            "connections": self.connections.count(),
+            "uptime": round(time.time() - self.started_at, 3),
+            "sessionsRoot": str(self.settings.effective_sessions_root),
+        }

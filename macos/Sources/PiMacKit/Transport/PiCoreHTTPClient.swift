@@ -1,0 +1,200 @@
+import Foundation
+
+/// PiCore HTTP 客户端（会话/项目/文件/git 等"请求-响应"接口）。
+///
+/// 与 `BridgeClient` 分工：WebSocket 走实时流与交互，HTTP 走只读查询与登记。
+public struct PiCoreHTTPClient: Sendable {
+    public let baseURL: URL
+    public let token: String
+    private let session: URLSession
+
+    public init(baseURL: URL, token: String, session: URLSession = .shared) {
+        self.baseURL = baseURL
+        self.token = token
+        self.session = session
+    }
+
+    public init(bridge: BridgeConfiguration, session: URLSession = .shared) {
+        self.init(baseURL: bridge.baseURL, token: bridge.token, session: session)
+    }
+
+    // MARK: - 基础请求
+
+    private func request(path: String, query: [URLQueryItem] = [], method: String = "GET", body: Data? = nil) throws -> URLRequest {
+        guard var components = URLComponents(url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false) else {
+            throw BridgeFailure(code: "BAD_URL", message: "PiCore 地址无效。")
+        }
+        if !query.isEmpty { components.queryItems = query }
+        guard let url = components.url else {
+            throw BridgeFailure(code: "BAD_URL", message: "PiCore 地址无效。")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let body {
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        request.timeoutInterval = 20
+        return request
+    }
+
+    private func send<T: Decodable>(_ type: T.Type, request: URLRequest) async throws -> T {
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw BridgeFailure(code: "HTTP_NO_RESPONSE", message: "PiCore 未返回 HTTP 响应。")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            if let error = try? JSONDecoder().decode(HTTPErrorEnvelope.self, from: data) {
+                throw BridgeFailure(body: error.error)
+            }
+            throw BridgeFailure(
+                code: "HTTP_\(http.statusCode)",
+                message: "请求失败：HTTP \(http.statusCode) \(request.url?.path ?? "")"
+            )
+        }
+        if let empty = EmptyPayload() as? T {
+            return empty
+        }
+        do {
+            return try JSONDecoder().decode(T.self, from: data)
+        } catch {
+            throw BridgeFailure(code: "HTTP_DECODE", message: "响应解析失败：\(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - 健康 / 状态
+
+    public func health() async throws -> HealthSnapshot {
+        try await send(HealthSnapshot.self, request: request(path: "api/health"))
+    }
+
+    public func status() async throws -> StatusSnapshot {
+        try await send(StatusSnapshot.self, request: request(path: "api/status"))
+    }
+
+    // MARK: - 项目
+
+    public func projects() async throws -> [ProjectRecord] {
+        let payload = try await send(ProjectsPayload.self, request: request(path: "api/projects"))
+        return payload.items ?? []
+    }
+
+    /// 登记项目：WS 侧必须在 prompt 之前完成，否则 PiCore 返回 `PROJECT_NOT_FOUND`。
+    public func openProject(path: String) async throws -> ProjectRecord {
+        let body = try JSONEncoder().encode(["path": path])
+        let request = try request(path: "api/projects", method: "POST", body: body)
+        let payload = try await send(OpenProjectPayload.self, request: request)
+        guard let project = payload.project else {
+            throw BridgeFailure(code: "BAD_RESPONSE", message: "登记项目未返回项目信息。")
+        }
+        return project
+    }
+
+    // MARK: - 会话
+
+    public func sessions() async throws -> (items: [SessionSummary], root: String?) {
+        let payload = try await send(SessionsPayload.self, request: request(path: "api/sessions"))
+        return (payload.items ?? [], payload.root)
+    }
+
+    public func transcript(sessionId: String, limit: Int = 500) async throws -> TranscriptPayload {
+        try await send(
+            TranscriptPayload.self,
+            request: request(
+                path: "api/sessions/\(sessionId)",
+                query: [URLQueryItem(name: "limit", value: String(limit))]
+            )
+        )
+    }
+
+    public func deleteSession(sessionId: String) async throws {
+        _ = try await send(EmptyPayload.self, request: request(path: "api/sessions/\(sessionId)/delete", method: "POST", body: Data("{}".utf8)))
+    }
+
+    // MARK: - 文件
+
+    public func listFiles(projectId: String, path: String = "", limit: Int = 500) async throws -> FileListPayload {
+        try await send(
+            FileListPayload.self,
+            request: request(
+                path: "api/fs/list",
+                query: [
+                    URLQueryItem(name: "projectId", value: projectId),
+                    URLQueryItem(name: "path", value: path),
+                    URLQueryItem(name: "limit", value: String(limit)),
+                ]
+            )
+        )
+    }
+
+    /// 读取文件内容（只读浏览）。返回原始字节与 MIME。
+    public func fileContent(projectId: String, path: String) async throws -> FileContent {
+        let request = try request(
+            path: "api/fs/file",
+            query: [
+                URLQueryItem(name: "projectId", value: projectId),
+                URLQueryItem(name: "path", value: path),
+            ]
+        )
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw BridgeFailure(code: "HTTP_NO_RESPONSE", message: "PiCore 未返回 HTTP 响应。")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            if let error = try? JSONDecoder().decode(HTTPErrorEnvelope.self, from: data) {
+                throw BridgeFailure(body: error.error)
+            }
+            throw BridgeFailure(code: "HTTP_\(http.statusCode)", message: "读取文件失败：HTTP \(http.statusCode)")
+        }
+        let mime = http.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
+        return FileContent(path: path, mimeType: mime, data: data)
+    }
+
+    // MARK: - Git
+
+    public func changes(projectId: String) async throws -> [GitChange] {
+        let payload = try await send(
+            GitChangesPayload.self,
+            request: request(path: "api/git/changes", query: [URLQueryItem(name: "projectId", value: projectId)])
+        )
+        return payload.files ?? []
+    }
+
+    public func diff(projectId: String, path: String? = nil, staged: Bool = false) async throws -> GitDiffPayload {
+        var query = [URLQueryItem(name: "projectId", value: projectId)]
+        if let path { query.append(URLQueryItem(name: "path", value: path)) }
+        if staged { query.append(URLQueryItem(name: "staged", value: "true")) }
+        return try await send(GitDiffPayload.self, request: request(path: "api/git/diff", query: query))
+    }
+}
+
+// MARK: - 辅助类型
+
+public struct EmptyPayload: Decodable, Sendable {
+    public init() {}
+}
+
+public struct HTTPErrorEnvelope: Decodable, Sendable {
+    public let error: BridgeErrorBody
+}
+
+public struct FileContent: Sendable {
+    public let path: String
+    public let mimeType: String
+    public let data: Data
+
+    public var isImage: Bool { mimeType.hasPrefix("image/") }
+
+    public var text: String? {
+        if mimeType.hasPrefix("text/") || mimeType.contains("json") || mimeType.contains("xml") {
+            return String(data: data, encoding: .utf8)
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
+    public var byteCountLabel: String {
+        ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file)
+    }
+}

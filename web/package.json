@@ -1,0 +1,27 @@
+{
+  "name": "pimac-web",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "PiMac 手机端 PWA：连接 PiCore、会话切换、流式对话、权限审批、Diff 与文件只读浏览",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "4.7.0",
+    "typescript": "5.9.3",
+    "vite": "6.4.6"
+  },
+  "overrides": {
+    "rollup": "npm:@rollup/wasm-node@^4.24.0"
+  }
+}

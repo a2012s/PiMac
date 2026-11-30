@@ -1,0 +1,213 @@
+"""流式合批与 seq 补发（PRD §7.3.3）+ 会话 .jsonl 扫描与 _trash（§7.2）。"""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+import pytest
+
+from picore.errors import ErrorCode, PimacError
+from picore.sessions import SessionStore
+from picore.stream import StreamAggregator
+
+
+# --------------------------------------------------------------------------
+# 流式合批
+# --------------------------------------------------------------------------
+def _deltas(
+    aggregator: StreamAggregator,
+    text: str,
+    *,
+    project: str = "p1",
+    turn: str = "t1",
+    message: str = "m1",
+    use_tick: bool = False,
+) -> list[dict]:
+    """逐字符喂入，返回产出的全部 stream.delta 消息（按 seq 顺序）。"""
+    emitted: list[dict] = []
+    for char in text:
+        if use_tick:
+            aggregator.feed(project, turn, message, char)
+            emitted.extend(aggregator.tick())
+        else:
+            emitted.extend(aggregator.feed(project, turn, message, char))
+    emitted.extend(aggregator.flush(project_id=project, turn_id=turn))
+    return emitted
+
+
+def test_aggregator_batches_by_char_threshold() -> None:
+    aggregator = StreamAggregator(interval_ms=10_000, max_chars=20)
+    deltas = _deltas(aggregator, "x" * 55)
+    sizes = [len(item["text"]) for item in deltas]
+    assert sizes[:2] == [20, 20]
+    assert sum(sizes) == 55
+    assert all(item["type"] == "stream.delta" for item in deltas)
+
+
+def test_aggregator_seq_is_monotonic_per_message() -> None:
+    aggregator = StreamAggregator(interval_ms=0, max_chars=5)
+    deltas = _deltas(aggregator, "abcdefghijkl")
+    seqs = [item["seq"] for item in deltas]
+    assert seqs == sorted(seqs)
+    assert len(set(seqs)) == len(seqs)
+    assert aggregator.last_seq("p1", "t1", "m1") == seqs[-1]
+
+
+def test_aggregator_time_threshold() -> None:
+    aggregator = StreamAggregator(interval_ms=10, max_chars=9999)
+    assert aggregator.feed("p1", "t1", "m1", "hello") == []  # 时间未到、字数未到
+    time.sleep(0.02)
+    emitted = aggregator.tick()
+    assert emitted and emitted[0]["text"] == "hello"
+
+
+def test_aggregator_flush_forces_tail() -> None:
+    aggregator = StreamAggregator(interval_ms=10_000, max_chars=9999)
+    aggregator.feed("p1", "t1", "m1", "tail")
+    assert aggregator.pending_messages()
+    flushed = aggregator.flush(project_id="p1")
+    assert len(flushed) == 1
+    assert flushed[0]["text"] == "tail"
+    assert not aggregator.pending_messages()
+
+
+def test_aggregator_resend_from_last_seq() -> None:
+    aggregator = StreamAggregator(interval_ms=0, max_chars=4)
+    deltas = _deltas(aggregator, "abcdefghijkl")
+    assert len(deltas) >= 2
+    first_seq = deltas[0]["seq"]
+    resent = aggregator.resend("p1", "t1", "m1", first_seq)
+    assert resent["type"] == "stream.resend"
+    assert resent["fromSeq"] == first_seq
+    texts = [item["text"] for item in resent["deltas"]]
+    assert all(item["seq"] > first_seq for item in resent["deltas"])
+    assert "".join(texts) == "".join(item["text"] for item in deltas[1:])
+
+
+def test_aggregator_resend_unknown_turn_is_empty() -> None:
+    aggregator = StreamAggregator()
+    resent = aggregator.resend("nope", "nope", "nope", 0)
+    assert resent["deltas"] == []
+
+
+def test_aggregator_resend_for_last_seqs() -> None:
+    aggregator = StreamAggregator(interval_ms=0, max_chars=4)
+    _deltas(aggregator, "abcdefgh", message="m1")
+    _deltas(aggregator, "12345678", message="m2")
+    results = aggregator.resend_for_last_seqs("p1", "t1", {"m1": 0, "m2": 2})
+    assert len(results) == 2
+    mapping = {item["messageId"]: item for item in results}
+    assert "".join(part["text"] for part in mapping["m1"]["deltas"]) == "abcdefgh"
+    assert all(part["seq"] > 2 for part in mapping["m2"]["deltas"])
+
+
+def test_aggregator_reset() -> None:
+    aggregator = StreamAggregator(interval_ms=10_000)
+    aggregator.feed("p1", "t1", "m1", "abc")
+    aggregator.reset("p1")
+    assert not aggregator.pending_messages()
+    assert aggregator.last_seq("p1", "t1", "m1") == 0
+
+
+# --------------------------------------------------------------------------
+# 会话
+# --------------------------------------------------------------------------
+def _write_session(root: Path, name: str, *, cwd: str, messages: int = 2) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / name
+    lines = []
+    for index in range(messages):
+        lines.append(
+            json.dumps(
+                {
+                    "type": "message",
+                    "role": "user" if index % 2 == 0 else "assistant",
+                    "content": f"第 {index} 条消息",
+                    "cwd": cwd,
+                    "timestamp": 1_700_000_000 + index,
+                },
+                ensure_ascii=False,
+            )
+        )
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def test_session_list_and_get(tmp_path: Path) -> None:
+    root = tmp_path / "sessions"
+    _write_session(root, "alpha.jsonl", cwd=str(tmp_path))
+    _write_session(root, "beta.jsonl", cwd=str(tmp_path), messages=4)
+    (root / "_trash").mkdir()
+    _write_session(root / "_trash", "gone.jsonl", cwd=str(tmp_path))
+
+    store = SessionStore(root)
+    sessions = store.list_sessions()
+    names = {item.session_id for item in sessions}
+    assert names == {"alpha", "beta"}  # _trash 内不出现
+    summary = store.get("alpha")
+    assert summary is not None
+    assert summary.message_count == 2
+    assert summary.path.endswith("alpha.jsonl")
+    payload = summary.to_dict()
+    assert payload["sessionId"] == "alpha"
+
+
+def test_session_list_keyword(tmp_path: Path) -> None:
+    root = tmp_path / "sessions"
+    _write_session(root, "alpha.jsonl", cwd=str(tmp_path))
+    _write_session(root, "beta.jsonl", cwd=str(tmp_path))
+    store = SessionStore(root)
+    assert [item.session_id for item in store.list_sessions(keyword="alp")] == ["alpha"]
+
+
+def test_session_delete_moves_to_trash(tmp_path: Path) -> None:
+    root = tmp_path / "sessions"
+    _write_session(root, "alpha.jsonl", cwd=str(tmp_path))
+    store = SessionStore(root)
+    result = store.delete("alpha")
+    assert result["trashed"] is True
+    assert not (root / "alpha.jsonl").exists()
+    trashed = list((root / "_trash").glob("alpha*.jsonl"))
+    assert len(trashed) == 1
+    assert store.get("alpha") is None
+    assert store.trash_entries()
+
+
+def test_session_delete_refuses_open_session(tmp_path: Path) -> None:
+    root = tmp_path / "sessions"
+    _write_session(root, "alpha.jsonl", cwd=str(tmp_path))
+    store = SessionStore(root, open_session_getter=lambda: {"alpha"})
+    with pytest.raises(PimacError) as excinfo:
+        store.delete("alpha")
+    assert excinfo.value.code is ErrorCode.SESSION_FILE_LOCKED
+    assert (root / "alpha.jsonl").exists()
+
+
+def test_session_missing(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "sessions")
+    assert store.get("nope") is None
+    with pytest.raises(PimacError) as excinfo:
+        store.delete("nope")
+    assert excinfo.value.code is ErrorCode.SESSION_NOT_FOUND
+
+
+def test_session_path_escape_blocked(tmp_path: Path) -> None:
+    root = tmp_path / "sessions"
+    root.mkdir(parents=True)
+    store = SessionStore(root)
+    for bad in ("../escape", "../../etc/passwd", "sub/dir", ""):
+        with pytest.raises(PimacError) as excinfo:
+            store.session_path(bad)
+        assert excinfo.value.code is ErrorCode.PATH_ESCAPE
+
+
+def test_transcript_read(tmp_path: Path) -> None:
+    root = tmp_path / "sessions"
+    _write_session(root, "alpha.jsonl", cwd=str(tmp_path), messages=3)
+    store = SessionStore(root)
+    transcript = store.read_transcript("alpha")
+    assert transcript["count"] == 3
+    assert transcript["messages"][0]["role"] == "user"
+    assert transcript["sessionId"] == "alpha"

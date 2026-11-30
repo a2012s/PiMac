@@ -1,0 +1,346 @@
+"""WebSocket 通道：hello 握手、协议版本协商、消息分发、断点续传补发。
+
+红线（IMPLEMENTATION_PLAN 第 2 节）：视图层不持进程与 Pipe —— 所有对 pi 的操作
+都必须经过本模块转成 RPC 命令。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, Mapping
+
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+
+from .auth import AuthContext, authenticate_ws
+from ..errors import ErrorCode, PimacError
+
+SERVER_CAPABILITIES = {
+    "session": True,
+    "turn": True,
+    "stream": True,
+    "ui": True,
+    "fs": True,
+    "git": True,
+}
+
+PROTOCOL_MAJOR = "1"
+
+# 兼容别名：协议真源（protocol/bridge.schema.json）用 snake_case，
+# 早先客户端用过 camelCase，服务端两种都接收，回包统一按 schema 命名。
+TYPE_ALIASES = {
+    "getMessages": "get_messages",
+    "newSession": "new_session",
+    "switchSession": "switch_session",
+}
+
+
+def _major(version: str | None) -> str:
+    if not version:
+        return ""
+    return str(version).split(".")[0]
+
+
+@dataclass
+class ClientConnection:
+    websocket: WebSocket
+    loop: asyncio.AbstractEventLoop
+    client_id: str
+    auth: AuthContext
+    queue: asyncio.Queue[str] = field(default_factory=lambda: asyncio.Queue(maxsize=2048))
+    connected_at: float = field(default_factory=time.time)
+    dropped: int = 0
+
+    def push(self, message: Mapping[str, Any]) -> None:
+        payload = json.dumps(message, ensure_ascii=False, default=str)
+        try:
+            self.queue.put_nowait(payload)
+        except asyncio.QueueFull:
+            self.dropped += 1
+
+
+class ConnectionManager:
+    """线程安全的连接注册表：可以从任意线程广播。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._connections: dict[str, ClientConnection] = {}
+
+    def add(self, connection: ClientConnection) -> None:
+        with self._lock:
+            self._connections[connection.client_id] = connection
+
+    def remove(self, client_id: str) -> None:
+        with self._lock:
+            self._connections.pop(client_id, None)
+
+    def broadcast(self, message: Mapping[str, Any]) -> None:
+        with self._lock:
+            connections = list(self._connections.values())
+        for connection in connections:
+            try:
+                connection.loop.call_soon_threadsafe(connection.push, dict(message))
+            except RuntimeError:
+                with self._lock:
+                    self._connections.pop(connection.client_id, None)
+
+    def count(self) -> int:
+        with self._lock:
+            return len(self._connections)
+
+    def local_sessions(self) -> int:
+        with self._lock:
+            return sum(1 for item in self._connections.values() if item.auth.is_local)
+
+
+def create_ws_router(*, app_state) -> APIRouter:
+    router = APIRouter()
+    manager: ConnectionManager = app_state.connections
+    engine = app_state.engine
+
+    @router.websocket("/api/ws")
+    async def websocket_endpoint(websocket: WebSocket) -> None:
+        try:
+            auth = authenticate_ws(websocket, engine.settings, engine.devices)
+        except PimacError as exc:
+            await websocket.accept()
+            await websocket.send_text(
+                json.dumps(
+                    {"type": "error", "id": uuid.uuid4().hex, "error": exc.to_object()},
+                    ensure_ascii=False,
+                )
+            )
+            await websocket.close(code=4401)
+            return
+        await websocket.accept()
+        connection = ClientConnection(
+            websocket=websocket,
+            loop=asyncio.get_running_loop(),
+            client_id=f"{int(time.time() * 1000)}-{id(websocket)}",
+            auth=auth,
+        )
+        manager.add(connection)
+        sender = asyncio.create_task(_sender_loop(connection))
+
+        try:
+            raw = await asyncio.wait_for(websocket.receive_text(), timeout=15.0)
+            hello = _parse(raw)
+            if hello is None or hello.get("type") != "hello":
+                await _reject(websocket, PimacError(ErrorCode.BAD_REQUEST, "首帧必须是 hello。"))
+                return
+            client_protocol = str(hello.get("protocolVersion") or "")
+            if client_protocol and _major(client_protocol) != PROTOCOL_MAJOR:
+                await _reject(
+                    websocket,
+                    PimacError(
+                        ErrorCode.PROTOCOL_VERSION_UNSUPPORTED,
+                        f"协议版本不兼容：客户端 {client_protocol}，服务端 {engine.settings_protocol}。",
+                        details={"client": client_protocol, "server": engine.settings_protocol},
+                    ),
+                )
+                return
+            ack = {
+                "type": "hello.ack",
+                "id": hello.get("id") or "",
+                "serverVersion": engine.settings_version,
+                "protocolVersion": engine.settings_protocol,
+                "piVersion": engine.pi_version(),
+                "mode": "readonly" if engine.settings.readonly else "full",
+                "clientKind": hello.get("clientKind") or "unknown",
+                "capabilities": dict(SERVER_CAPABILITIES),
+                "ts": time.time(),
+            }
+            await connection.queue.put(json.dumps(ack, ensure_ascii=False))
+            # 断点续传：hello.lastSeq = {messageId: seq}
+            project_id = hello.get("projectId")
+            last_seq = hello.get("lastSeq") or {}
+            turn_id = hello.get("turnId")
+            if project_id and isinstance(last_seq, dict) and engine.supervisor.find(str(project_id)):
+                runtime = engine.supervisor.find(str(project_id))
+                resolved_turn = turn_id or (runtime.turn.turn_id if runtime and runtime.turn else None)
+                if resolved_turn:
+                    for message in engine.stream.resend_for_last_seqs(
+                        str(project_id), str(resolved_turn), {str(k): int(v) for k, v in last_seq.items()}
+                    ):
+                        await connection.queue.put(json.dumps(message, ensure_ascii=False))
+            while True:
+                raw = await websocket.receive_text()
+                message = _parse(raw)
+                if message is None:
+                    await _send_error(connection, PimacError(ErrorCode.RPC_PARSE_ERROR, "消息不是合法 JSON 对象。"))
+                    continue
+                await _dispatch(engine, connection, message)
+        except (WebSocketDisconnect, asyncio.TimeoutError):
+            pass
+        except Exception:  # noqa: BLE001 - 连接异常不应拖垮进程
+            pass
+        finally:
+            sender.cancel()
+            try:
+                await sender
+            except (asyncio.CancelledError, WebSocketDisconnect, RuntimeError):
+                pass
+            manager.remove(connection.client_id)
+            try:
+                await websocket.close()
+            except (WebSocketDisconnect, RuntimeError):
+                pass
+
+    async def _sender_loop(connection: ClientConnection) -> None:
+        try:
+            while True:
+                payload = await connection.queue.get()
+                await connection.websocket.send_text(payload)
+        except (WebSocketDisconnect, RuntimeError, asyncio.CancelledError):
+            return
+
+    return router
+
+
+def _parse(raw: str) -> dict[str, Any] | None:
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return payload
+
+
+async def _send_error(connection: ClientConnection, exc: PimacError) -> None:
+    await connection.queue.put(
+        json.dumps(
+            {"type": "error", "id": uuid.uuid4().hex, "error": exc.to_object(), "ts": time.time()},
+            ensure_ascii=False,
+        )
+    )
+
+
+async def _reject(websocket: WebSocket, exc: PimacError, *, close_code: int = 4400) -> None:
+    """握手期拒绝：直接写 socket 再关闭。
+
+    握手早退时 ``_sender_loop`` 还没来得及消费队列，走 ``_send_error`` 只会把错误
+    塞进队列然后被取消，客户端永远收不到响应也等不到关闭（表现为连接挂死）。
+    """
+    await websocket.send_text(
+        json.dumps(
+            {"type": "error", "id": uuid.uuid4().hex, "error": exc.to_object(), "ts": time.time()},
+            ensure_ascii=False,
+        )
+    )
+    await websocket.close(code=close_code)
+
+
+async def _dispatch(engine, connection: ClientConnection, message: dict[str, Any]) -> None:
+    msg_type = str(message.get("type", ""))
+    msg_type = TYPE_ALIASES.get(msg_type, msg_type)
+    request_id = message.get("id")
+    project_id = message.get("projectId")
+
+    def reply(payload: dict[str, Any]) -> None:
+        payload.setdefault("id", request_id or "")
+        payload.setdefault("replyTo", request_id or "")
+        payload.setdefault("ts", time.time())
+        if project_id:
+            payload.setdefault("projectId", project_id)
+        connection.push(payload)
+
+    try:
+        if msg_type == "ping":
+            reply({"type": "pong", "ts": time.time()})
+            return
+        if msg_type == "sys.health":
+            reply({"type": "sys.health", **engine.health()})
+            return
+        if not project_id:
+            raise PimacError(ErrorCode.BAD_REQUEST, "该消息必须携带 projectId。")
+        runtime = engine.supervisor.find(str(project_id))
+        if msg_type in {"prompt", "steer", "abort", "new_session", "switch_session", "compact"} and connection.auth.readonly:
+            raise PimacError(ErrorCode.READ_ONLY_MODE, "当前为只读模式，服务端拒绝执行类请求。")
+
+        if msg_type == "prompt":
+            if runtime is None:
+                raise PimacError(ErrorCode.PROJECT_NOT_FOUND, "项目未登记。", details={"projectId": project_id})
+            turn_id = await asyncio.to_thread(
+                runtime.prompt, message.get("text") or "", message.get("images")
+            )
+            reply({"type": "result", "action": "prompt", "turnId": turn_id})
+            return
+        if msg_type == "steer":
+            if runtime is None:
+                raise PimacError(ErrorCode.PROJECT_NOT_FOUND, "项目未登记。", details={"projectId": project_id})
+            request = await asyncio.to_thread(runtime.steer, message.get("text") or "", message.get("images"))
+            reply({"type": "result", "action": "steer", "requestId": request})
+            return
+        if msg_type == "abort":
+            if runtime is None:
+                raise PimacError(ErrorCode.PROJECT_NOT_FOUND, "项目未登记。", details={"projectId": project_id})
+            await asyncio.to_thread(runtime.abort)
+            reply({"type": "result", "action": "abort"})
+            return
+        if msg_type == "get_messages":
+            if runtime is None:
+                raise PimacError(ErrorCode.PROJECT_NOT_FOUND, "项目未登记。", details={"projectId": project_id})
+            result = await asyncio.to_thread(runtime.get_messages)
+            reply(
+                {
+                    "type": "messages.result",
+                    "sessionId": result.get("sessionId"),
+                    "messages": result.get("messages") or [],
+                    "result": result,
+                }
+            )
+            return
+        if msg_type == "new_session":
+            if runtime is None:
+                raise PimacError(ErrorCode.PROJECT_NOT_FOUND, "项目未登记。", details={"projectId": project_id})
+            result = await asyncio.to_thread(runtime.new_session)
+            reply({"type": "result", "action": "new_session", "sessionId": result.get("sessionId"), "result": result})
+            return
+        if msg_type == "switch_session":
+            if runtime is None:
+                raise PimacError(ErrorCode.PROJECT_NOT_FOUND, "项目未登记。", details={"projectId": project_id})
+            result = await asyncio.to_thread(runtime.switch_session, str(message.get("sessionId") or ""))
+            reply({"type": "result", "action": "switch_session", "sessionId": result.get("sessionId"), "result": result})
+            return
+        if msg_type == "compact":
+            if runtime is None:
+                raise PimacError(ErrorCode.PROJECT_NOT_FOUND, "项目未登记。", details={"projectId": project_id})
+            result = await asyncio.to_thread(runtime.compact)
+            reply({"type": "result", "action": "compact", "result": result})
+            return
+        if msg_type == "stream.resend":
+            if runtime is None:
+                raise PimacError(ErrorCode.PROJECT_NOT_FOUND, "项目未登记。", details={"projectId": project_id})
+            turn_id = str(message.get("turnId") or (runtime.turn.turn_id if runtime.turn else ""))
+            message_id = str(message.get("messageId") or "")
+            from_seq = int(message.get("lastSeq") or message.get("fromSeq") or 0)
+            if not turn_id or not message_id:
+                raise PimacError(ErrorCode.BAD_REQUEST, "stream.resend 需要 turnId 与 messageId。")
+            reply(engine.stream.resend(str(project_id), turn_id, message_id, from_seq))
+            return
+        if msg_type == "ui.response":
+            permission_id = str(message.get("permissionId") or "")
+            answer = message.get("answer")
+            if answer is None:
+                answer = {
+                    "value": message.get("value"),
+                    "index": message.get("index"),
+                    "text": message.get("text"),
+                    "cancelled": message.get("cancelled", False),
+                }
+            if runtime is None:
+                raise PimacError(ErrorCode.PROJECT_NOT_FOUND, "项目未登记。", details={"projectId": project_id})
+            request = engine.permissions.answer(permission_id, answer)
+            await asyncio.to_thread(runtime.deliver_permission, request)
+            reply({"type": "result", "action": "ui.response", "permissionId": permission_id})
+            return
+        raise PimacError(ErrorCode.BAD_REQUEST, f"未知消息类型：{msg_type}", details={"type": msg_type})
+    except PimacError as exc:
+        await _send_error(connection, exc)
+    except Exception as exc:  # noqa: BLE001
+        await _send_error(connection, PimacError(ErrorCode.INTERNAL_ERROR, f"处理消息失败：{exc}"))

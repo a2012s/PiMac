@@ -1,0 +1,12 @@
+# 依赖与构建产物
+web/node_modules/
+picore/.venv/
+macos/.build/
+macos/.smoke/
+**/__pycache__/
+picore/.pytest_cache/
+*.pyc
+# 本地产物
+.DS_Store
+.fake-pi-sessions/
+*.bak

@@ -1,0 +1,77 @@
+import type { ReactElement } from 'react';
+import { ChatView } from './components/ChatView';
+import { Composer } from './components/Composer';
+import { ConnectScreen } from './components/ConnectScreen';
+import { FilesScreen } from './components/FilesScreen';
+import { SessionDrawer } from './components/SessionDrawer';
+import { appModel } from './state/model';
+import { useModel } from './hooks/useModel';
+
+const STATUS_TEXT: Record<string, string> = {
+  idle: '未连接',
+  connecting: '连接中',
+  handshaking: '握手中',
+  connected: '已连接',
+  reconnecting: '重连中',
+  closed: '已断开',
+};
+
+export function App(): ReactElement {
+  const state = useModel();
+
+  if (!state.connection || state.status === 'idle') {
+    return <ConnectScreen />;
+  }
+
+  const projectName = state.projects.find((project) => project.projectId === state.activeProjectId)?.name
+    ?? (state.activeProjectId || '未登记项目');
+  const activeSession = state.sessions.find((session) => session.sessionId === state.activeSessionId);
+
+  return (
+    <div className="app">
+      <header className="appbar">
+        <button type="button" className="icon-btn" aria-label="会话" onClick={() => appModel.openSessions(true)}>
+          ☰
+        </button>
+        <div className="appbar-title">
+          <span className="project-name ellipsis">{projectName}</span>
+          <span className="session-name ellipsis">{activeSession?.title || (state.activeSessionId ? state.activeSessionId : '新会话')}</span>
+        </div>
+        <span className={`status-dot ${state.status}`} title={STATUS_TEXT[state.status] ?? state.status} />
+        <button type="button" className="icon-btn" aria-label="文件" onClick={() => appModel.openFiles()}>
+          ▤
+        </button>
+        <button type="button" className="icon-btn" aria-label="断开" onClick={() => appModel.disconnect()}>
+          ⏻
+        </button>
+      </header>
+
+      {state.readonly ? (
+        <div className="banner readonly">只读模式：PiCore 以 readonly 启动，本端只能浏览，无法发起 prompt 或写入类操作。</div>
+      ) : null}
+
+      {state.status !== 'connected' ? (
+        <div className="banner warn">
+          {STATUS_TEXT[state.status] ?? state.status}
+          {state.statusDetail ? ` · ${state.statusDetail}` : ''}
+          {state.status === 'reconnecting' ? '（正在按 lastSeq 补发缺口）' : ''}
+          <button type="button" className="btn ghost small" onClick={() => appModel.retry()}>
+            立即重试
+          </button>
+        </div>
+      ) : null}
+
+      <ChatView />
+      <Composer />
+
+      <SessionDrawer />
+      <FilesScreen />
+
+      {state.toast ? (
+        <button type="button" className={`toast ${state.toast.kind}`} onClick={() => appModel.dismissToast()}>
+          {state.toast.text}
+        </button>
+      ) : null}
+    </div>
+  );
+}

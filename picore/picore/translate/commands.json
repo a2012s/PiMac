@@ -1,0 +1,552 @@
+{
+  "version": 1,
+  "description": "命令翻译查表（FR-403）。select 对话框只带标题与选项、不带命令内容，PiCore 从当前等待的 tool_execution 取命令参数，按本表翻成一句人话。未命中一律原样展示，不做猜测。",
+  "rules": [
+    {
+      "id": "redirect-overwrite",
+      "cmd": [],
+      "sub": null,
+      "risk": "medium",
+      "summary": "用输出覆盖写入 {targets}（原内容会丢失）",
+      "rationale": "> 重定向会截断目标文件"
+    },
+    {
+      "id": "append-redirect",
+      "cmd": [],
+      "sub": null,
+      "risk": "low",
+      "summary": "向 {targets} 追加写入（不覆盖原内容）",
+      "rationale": ">> 只在文件末尾追加，不丢失原内容"
+    },
+    {
+      "id": "rm",
+      "cmd": [
+        "rm",
+        "unlink",
+        "srm",
+        "shred"
+      ],
+      "sub": null,
+      "risk": "high",
+      "summary": "删除文件 {targets}（不可撤销）",
+      "rationale": "rm 删除后不进废纸篓"
+    },
+    {
+      "id": "rmdir",
+      "cmd": [
+        "rmdir"
+      ],
+      "sub": null,
+      "risk": "high",
+      "summary": "删除空目录 {targets}",
+      "rationale": "删除目录条目"
+    },
+    {
+      "id": "mv",
+      "cmd": [
+        "mv"
+      ],
+      "sub": null,
+      "risk": "medium",
+      "summary": "移动/重命名 {source} 到 {dest}",
+      "rationale": "目标已存在时会被覆盖"
+    },
+    {
+      "id": "cp",
+      "cmd": [
+        "cp"
+      ],
+      "sub": null,
+      "risk": "medium",
+      "summary": "复制 {source} 到 {dest}",
+      "rationale": "目标已存在时会被覆盖"
+    },
+    {
+      "id": "git-push-force",
+      "cmd": [
+        "git"
+      ],
+      "sub": [
+        "push"
+      ],
+      "flags_any": [
+        "-f",
+        "--force",
+        "--force-with-lease"
+      ],
+      "risk": "high",
+      "summary": "强制推送 git 提交到远端（会覆盖远端历史）",
+      "rationale": "force push 可能抹掉他人提交"
+    },
+    {
+      "id": "git-push",
+      "cmd": [
+        "git"
+      ],
+      "sub": [
+        "push"
+      ],
+      "risk": "medium",
+      "summary": "把本地 git 提交推送到远端 {targets}",
+      "rationale": "影响远端仓库"
+    },
+    {
+      "id": "git-reset-hard",
+      "cmd": [
+        "git"
+      ],
+      "sub": [
+        "reset"
+      ],
+      "flags_any": [
+        "--hard"
+      ],
+      "risk": "high",
+      "summary": "把工作区强制回退到某个提交（未提交改动会被丢弃）",
+      "rationale": "reset --hard 丢弃本地修改"
+    },
+    {
+      "id": "git-clean",
+      "cmd": [
+        "git"
+      ],
+      "sub": [
+        "clean"
+      ],
+      "risk": "high",
+      "summary": "清理未跟踪文件 {targets}（删除后不可恢复）",
+      "rationale": "clean -fd 会直接删文件"
+    },
+    {
+      "id": "git-checkout-force",
+      "cmd": [
+        "git"
+      ],
+      "sub": [
+        "checkout",
+        "switch",
+        "restore"
+      ],
+      "flags_any": [
+        "-f",
+        "--force",
+        "--discard-changes"
+      ],
+      "risk": "high",
+      "summary": "强制检出并覆盖本地改动",
+      "rationale": "丢弃未提交修改"
+    },
+    {
+      "id": "git-commit",
+      "cmd": [
+        "git"
+      ],
+      "sub": [
+        "commit"
+      ],
+      "risk": "low",
+      "summary": "创建一次 git 提交",
+      "rationale": "仅本地仓库变更"
+    },
+    {
+      "id": "git-worktree-remove",
+      "cmd": [
+        "git"
+      ],
+      "sub": [
+        "worktree"
+      ],
+      "flags_any": [
+        "remove"
+      ],
+      "risk": "medium",
+      "summary": "移除一个 git worktree 目录 {targets}",
+      "rationale": "删除工作树目录（不含 --force）"
+    },
+    {
+      "id": "git-status",
+      "cmd": [
+        "git"
+      ],
+      "sub": [
+        "status",
+        "diff",
+        "log",
+        "show",
+        "branch",
+        "rev-parse"
+      ],
+      "risk": "low",
+      "summary": "查看 git 仓库信息（只读）",
+      "rationale": "只读命令"
+    },
+    {
+      "id": "chmod",
+      "cmd": [
+        "chmod"
+      ],
+      "sub": null,
+      "risk": "high",
+      "summary": "修改文件权限 {targets}",
+      "rationale": "可能造成文件不可读或过度开放"
+    },
+    {
+      "id": "chown",
+      "cmd": [
+        "chown",
+        "chgrp"
+      ],
+      "sub": null,
+      "risk": "high",
+      "summary": "修改文件所有者 {targets}",
+      "rationale": "需要更高权限且影响访问控制"
+    },
+    {
+      "id": "sudo",
+      "cmd": [
+        "sudo",
+        "doas"
+      ],
+      "sub": null,
+      "risk": "high",
+      "summary": "以管理员权限执行：{targets}",
+      "rationale": "提权执行，影响范围大"
+    },
+    {
+      "id": "curl-pipe-sh",
+      "cmd": [
+        "curl",
+        "wget"
+      ],
+      "sub": null,
+      "flags_any": [],
+      "pipeline_into_shell": true,
+      "risk": "high",
+      "summary": "下载远程脚本并直接执行（脚本内容不可预知）",
+      "rationale": "curl | sh 无法审查执行内容"
+    },
+    {
+      "id": "dd",
+      "cmd": [
+        "dd"
+      ],
+      "sub": null,
+      "risk": "high",
+      "summary": "按块直接写入设备或文件 {targets}",
+      "rationale": "写错设备会立即毁坏数据"
+    },
+    {
+      "id": "truncate",
+      "cmd": [
+        "truncate"
+      ],
+      "sub": null,
+      "risk": "high",
+      "summary": "截断文件到指定长度 {targets}（内容丢失）",
+      "rationale": "直接改变文件长度"
+    },
+    {
+      "id": "mkfs",
+      "cmd": [
+        "mkfs",
+        "mkfs.ext4",
+        "newfs",
+        "diskutil"
+      ],
+      "sub": null,
+      "risk": "high",
+      "summary": "格式化/重建文件系统 {targets}",
+      "rationale": "磁盘数据将被清空"
+    },
+    {
+      "id": "npm-publish",
+      "cmd": [
+        "npm",
+        "yarn",
+        "pnpm"
+      ],
+      "sub": [
+        "publish"
+      ],
+      "risk": "high",
+      "summary": "向 npm 仓库发布包（对外公开，难以撤回）",
+      "rationale": "发布行为影响所有下游用户"
+    },
+    {
+      "id": "npm-install",
+      "cmd": [
+        "npm",
+        "yarn",
+        "pnpm"
+      ],
+      "sub": [
+        "install",
+        "add",
+        "i",
+        "ci"
+      ],
+      "risk": "medium",
+      "summary": "安装依赖包 {targets}",
+      "rationale": "会修改 lockfile 与 node_modules"
+    },
+    {
+      "id": "npm-run",
+      "cmd": [
+        "npm",
+        "yarn",
+        "pnpm"
+      ],
+      "sub": [
+        "run",
+        "test",
+        "build",
+        "start"
+      ],
+      "risk": "low",
+      "summary": "运行项目脚本 {targets}",
+      "rationale": "执行项目内已定义脚本"
+    },
+    {
+      "id": "docker-rm",
+      "cmd": [
+        "docker"
+      ],
+      "sub": [
+        "rm",
+        "rmi"
+      ],
+      "risk": "high",
+      "summary": "删除 docker 容器/镜像 {targets}",
+      "rationale": "容器与镜像数据一并丢失"
+    },
+    {
+      "id": "docker-prune",
+      "cmd": [
+        "docker"
+      ],
+      "sub": [
+        "prune",
+        "system"
+      ],
+      "risk": "high",
+      "summary": "批量清理 docker 资源 {targets}",
+      "rationale": "prune 会删除所有未使用资源"
+    },
+    {
+      "id": "docker-run",
+      "cmd": [
+        "docker"
+      ],
+      "sub": [
+        "run",
+        "compose",
+        "build"
+      ],
+      "risk": "medium",
+      "summary": "构建或启动容器 {targets}",
+      "rationale": "可能挂载宿主目录"
+    },
+    {
+      "id": "kill-9",
+      "cmd": [
+        "kill",
+        "pkill",
+        "killall"
+      ],
+      "sub": null,
+      "flags_any": [
+        "-9",
+        "-KILL",
+        "-SIGKILL"
+      ],
+      "risk": "high",
+      "summary": "强制杀死进程 {targets}（进程来不及保存状态）",
+      "rationale": "SIGKILL 无法被捕获"
+    },
+    {
+      "id": "kill",
+      "cmd": [
+        "kill",
+        "pkill",
+        "killall"
+      ],
+      "sub": null,
+      "risk": "medium",
+      "summary": "终止进程 {targets}",
+      "rationale": "影响正在运行的任务"
+    },
+    {
+      "id": "find-delete",
+      "cmd": [
+        "find"
+      ],
+      "sub": null,
+      "flags_all": [
+        "-delete"
+      ],
+      "risk": "high",
+      "summary": "按条件批量删除文件 {targets}",
+      "rationale": "一条命令可能删掉大量文件"
+    },
+    {
+      "id": "sed-inplace",
+      "cmd": [
+        "sed",
+        "perl"
+      ],
+      "sub": null,
+      "flags_any": [
+        "-i",
+        "-i.bak"
+      ],
+      "risk": "medium",
+      "summary": "原地改写文件内容 {targets}",
+      "rationale": "直接修改源文件"
+    },
+    {
+      "id": "rsync-delete",
+      "cmd": [
+        "rsync"
+      ],
+      "sub": null,
+      "flags_any": [
+        "--delete",
+        "--delete-after",
+        "--delete-before"
+      ],
+      "risk": "high",
+      "summary": "同步目录并删除目标端多余文件",
+      "rationale": "--delete 会删除目标目录内容"
+    },
+    {
+      "id": "pip-install",
+      "cmd": [
+        "pip",
+        "pip3",
+        "poetry",
+        "uv"
+      ],
+      "sub": [
+        "install",
+        "add",
+        "sync"
+      ],
+      "risk": "medium",
+      "summary": "安装 Python 依赖 {targets}",
+      "rationale": "会修改当前虚拟环境"
+    },
+    {
+      "id": "brew-install",
+      "cmd": [
+        "brew"
+      ],
+      "sub": [
+        "install",
+        "upgrade",
+        "uninstall"
+      ],
+      "risk": "medium",
+      "summary": "变更 Homebrew 软件包 {targets}",
+      "rationale": "影响系统级软件"
+    },
+    {
+      "id": "shell",
+      "cmd": [
+        "bash",
+        "sh",
+        "zsh",
+        "fish",
+        "source"
+      ],
+      "sub": null,
+      "risk": "medium",
+      "summary": "执行 shell 脚本 {targets}",
+      "rationale": "脚本内容不受控"
+    },
+    {
+      "id": "python-run",
+      "cmd": [
+        "python",
+        "python3",
+        "node",
+        "deno",
+        "bun",
+        "ruby"
+      ],
+      "sub": null,
+      "risk": "medium",
+      "summary": "运行脚本 {targets}",
+      "rationale": "脚本可执行任意代码"
+    },
+    {
+      "id": "make",
+      "cmd": [
+        "make",
+        "cmake",
+        "cargo",
+        "go",
+        "swift"
+      ],
+      "sub": null,
+      "risk": "medium",
+      "summary": "构建项目 {targets}",
+      "rationale": "构建脚本可执行任意命令"
+    },
+    {
+      "id": "ls",
+      "cmd": [
+        "ls",
+        "tree",
+        "du",
+        "df",
+        "stat"
+      ],
+      "sub": null,
+      "risk": "low",
+      "summary": "查看目录/文件信息 {targets}（只读）",
+      "rationale": "只读命令"
+    },
+    {
+      "id": "cat",
+      "cmd": [
+        "cat",
+        "head",
+        "tail",
+        "less",
+        "more",
+        "wc"
+      ],
+      "sub": null,
+      "risk": "low",
+      "summary": "读取文件内容 {targets}（只读）",
+      "rationale": "只读命令"
+    },
+    {
+      "id": "grep",
+      "cmd": [
+        "grep",
+        "rg",
+        "ag",
+        "ack",
+        "find",
+        "fd"
+      ],
+      "sub": null,
+      "risk": "low",
+      "summary": "在文件里搜索内容 {targets}（只读）",
+      "rationale": "只读命令"
+    },
+    {
+      "id": "mkdir",
+      "cmd": [
+        "mkdir",
+        "touch",
+        "ln"
+      ],
+      "sub": null,
+      "risk": "low",
+      "summary": "创建目录/文件/链接 {targets}",
+      "rationale": "仅新增文件系统条目"
+    }
+  ]
+}
