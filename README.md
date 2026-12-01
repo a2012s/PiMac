@@ -102,11 +102,13 @@ cd web && PATH=/opt/homebrew/bin:$PATH node scripts/e2e-smoke.mjs
 
 ### 5.1 配置模型密钥（B8）
 
-- **设置入口**：macOS 应用菜单「设置…」（快捷键 ⌘,）打开设置面板 →「API Key」区域。面板打开时会先 `syncSecrets()` 拉取服务端状态（`macos/Sources/PiMacApp/AppModel.swift` 的 `syncSecrets`），已配置项只显示掩码。
+- **设置入口**：macOS 应用菜单「设置…」（快捷键 ⌘,）打开设置面板 →「API Key」区域。面板打开时先拉 `GET /api/providers` 拿 provider 注册表（`refreshProviderCatalog`），再 `syncSecrets()` 同步服务端状态，已配置项只显示掩码。
+- **provider 清单由服务端决定**：可配置的键名来自 `picore/picore/providers.py` 的 `PROVIDERS` 注册表（Anthropic / OpenAI / Azure OpenAI / DeepSeek / Gemini / Groq / Cerebras / xAI / Fireworks / Together / OpenRouter / Vercel AI Gateway / ZAI / Mistral / MiniMax / Moonshot / OpenCode / Kimi / 小米 MiMo / Cloudflare / Bedrock），客户端不再硬编码两家；后端不可用时退化为 Anthropic + OpenAI 的最小兜底集。清单与注入范围见 `docs/PROVIDERS.md`。
+- **密钥型 vs 配置型**：注册表里每个键带 `kind`。`*_API_KEY` / OAuth token 属 `secret`（写钥匙串、只回尾 4 位）；`*_BASE_URL` / region / 部署映射等属 `config`（不敏感，回明文，界面上用普通输入框）。
 - **只存 Keychain**：输入后先写系统钥匙串（service 固定 `com.pimac.apikey`，`macos/Sources/PiMacKit/Support/KeychainStore.swift` 的 `service`、`save(name:value:)`），再把同一个值 `PUT /api/secrets` 推给本机 PiCore；应用不写明文配置、不回填输入框。钥匙串不可用（`errSecMissingEntitlement` / `errSecInteractionNotAllowed`）时给出降级提示，不崩溃。
 - **服务端仅内存**：`picore/picore/secrets.py` 的 `SecretStore` 是纯内存表，进程重启即失效，需要重新推送；不写状态文件、不写审计日志明文（`config.py` 的 `SENSITIVE_STATE_KEYS`、`StateStore.save` 仍对敏感键脱敏）。
 - **只回尾 4 位掩码**：`GET /api/secrets` 仅返回键名与 `***` + 末 4 位（例如 `***9876`），`secrets.py` 的 `masked_hint` 负责生成；界面与 HTTP 响应都不会出现明文。替换与删除在同一面板完成（`DELETE /api/secrets/{name}`）。
-- **注入范围受限**：只有 spawn `pi` 子进程时，白名单键（`ANTHROPIC_API_KEY*` / `OPENAI_API_KEY*`）才进入该子进程环境（`supervisor.py` 的 `injected_secrets`）；PiCore 自身环境与其它进程不受影响。
+- **注入范围受限**：只有 spawn `pi` 子进程时，注册表内的键才进入该子进程环境（`supervisor.py` 的 `injected_secrets`）；PiCore 自身环境与其它进程不受影响。注意 `OPENAI_BASE_URL` 不在注册表内——真实 `pi` 不读它，第三方兼容端点需要在 `models.json` 里定义 provider（见 `docs/PROVIDERS.md`）。
 - 三个端点都叠了 token 认证 + `require_local`（只接受本机直连），命中任何代理头即 403；路径补脚本或 CI 场景可直接走 HTTP：
 
 ```bash
@@ -116,7 +118,8 @@ curl -s -X PUT http://127.0.0.1:8787/api/secrets \
   -H "X-PiMac-Token: $TOKEN" -H 'content-type: application/json' \
   -d '{"name":"ANTHROPIC_API_KEY","value":"sk-ant-..."}'                   # 回 {"name":..., "masked":"***9876"}
 curl -s http://127.0.0.1:8787/api/secrets -H "X-PiMac-Token: $TOKEN"       # 只回掩码
-curl -s -X DELETE http://127.0.0.1:8787/api/secrets/ANTHROPIC_API_KEY -H "X-PiMac-Token: $TOKEN"
+curl -s -X DELETE http://127.0.0.1:8787/api/secrets/ANTHROPIC_API_KEY -H "X-PiMac-Token: $TOKEN"   # config 型回明文，不掩码
+curl -s http://127.0.0.1:8787/api/providers -H "X-PiMac-Token: $TOKEN"      # 可配置键名清单（含 kind）
 ```
 
 ### 5.2 开机自动启动（B7）
