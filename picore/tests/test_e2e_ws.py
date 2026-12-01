@@ -228,6 +228,8 @@ def test_prompt_streams_deltas_and_ends_turn(
     deltas: list[dict[str, Any]] = []
     result: dict[str, Any] | None = None
     ended: dict[str, Any] | None = None
+    #: 收到的帧类型，失败时打出来，便于区分"没发"和"晚到"
+    seen: list[str] = []
 
     with e2e_client.websocket_connect(_ws_url(e2e_engine)) as ws:
         ack = _hello(ws)
@@ -247,6 +249,7 @@ def test_prompt_streams_deltas_and_ends_turn(
         while time.time() < deadline:
             message = json.loads(ws.receive_text())
             msg_type = message.get("type")
+            seen.append(str(msg_type))
             if msg_type == "error":
                 pytest.fail(f"收到协议错误：{message}")
             if msg_type == "turn.started":
@@ -259,9 +262,15 @@ def test_prompt_streams_deltas_and_ends_turn(
                 continue
             if msg_type == "turn.ended":
                 ended = message
-                break
+                # result 与 turn.ended 的先后取决于两条投递通道的调度：回执走当前连接
+                # 直写，事件走广播队列。fake_pi 近乎瞬时完成时两者会交叉（CI 的慢 CPU
+                # 上就曾把 result 排到 turn.ended 之后）。协议只保证 result 是对 prompt
+                # 的应答，不保证先于 turn.ended，所以拿到 result 才退出。
+                if result is not None:
+                    break
+                continue
 
-    assert result is not None, "未收到 prompt 的 result 回执"
+    assert result is not None, f"未收到 prompt 的 result 回执（已收到帧：{seen}）"
     turn_id = result["turnId"]
     assert turn_id
 
