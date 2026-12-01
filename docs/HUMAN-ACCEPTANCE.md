@@ -55,7 +55,7 @@ AIGC:
 
 | 编号 | 事项 | 为什么 AI 测不了 | AI 能提供的替代证据 | 人类验收动作（可勾选） | 责任归属 |
 |---|---|---|---|---|---|
-| CT-01 [现在] | 同一 project 两个客户端同时发 prompt（单 pi 进程内并发 turn） | 真实 pi 是否支持并发 turn 未知，fake_pi 不模拟该语义 | 可指明进程模型：一 project 一 `PiProcess`（`supervisor.py:145`），同 project 多客户端共享；`ui.request` 去重有测试 | □ 手机 PWA 与 macOS App 同时对一个 project 发 prompt，观察是否串话/丢 delta/权限卡片错投 | picore 维护者 |
+| CT-01 [现在] | 同一 project 两个客户端同时发 prompt（单 pi 进程内并发 turn） | 真实 pi 是否支持并发 turn 未知，fake_pi 不模拟该语义 | 可指明进程模型：一 project 一 `PiProcess`（`supervisor.py` 的 `ProjectRuntime`），同 project 多客户端共享；`ui.request` 去重有测试 | □ 手机 PWA 与 macOS App 同时对一个 project 发 prompt，观察是否串话/丢 delta/权限卡片错投 | picore 维护者 |
 | CT-02 [现在] | 断线重连在真实网络抖动下的重放（WiFi→有线、合盖唤醒） | e2e 的 reconnect 是进程内伪造断线，不产生真实 TCP 半开与系统休眠 | `test_stream_sessions.py` 已钉死 `fromSeq` 语义与 `truncated` 标记；web 侧 `ledger.test.ts` 钉死按 seq 重建 | □ 长回答中切换网络并合盖 30 秒，确认界面无重复文本、无空洞；□ 观察 `stream.resend` 是否置 `truncated` 且 UI 有提示 | Web 端维护者 |
 | CT-03 [现在] | 子进程在 turn 中途退出的清理时序 | fake_pi 有 `FAKE_PI_MODE=exit_mid_turn/crash`，但没有任何用例消费该模式；真实崩溃时的「turn 收尾 + 会话落盘 + 进程回收」顺序无法自动判对错 | fake_pi 注入开关已就位（README §2.2 列出 6 种模式），可一键起重放 | □ `FAKE_PI_MODE=exit_mid_turn` 起一次，人工确认：turn 以 `error/failed` 收尾、界面不留转圈、`pgrep` 无残留进程、`.jsonl` 完整 | picore 维护者 |
 | CT-04 [v2] | 多项目并行多进程的资源竞争与端口/状态争用 | 需要同时开 N 个真项目，AI 只能开 fake | 进程模型一 project 一进程已明确，可给出「N 项目 = N 进程 + N 内存副本」的算术 | □ 同时开 3 个真实项目各发一轮，观察 CPU/内存曲线与是否互相阻塞 | picore 维护者 |
@@ -66,7 +66,7 @@ AIGC:
 |---|---|---|---|---|---|
 | UX-01 [现在] | 错误提示是否可理解（20+ 错误码到人话的映射） | 可理解性是主观判断；`PermissionCard.test.tsx` 只能断言文本存在，不能断言「用户看懂」 | 可导出错误码全量清单与现有 UI 文案对照表（含 `READ_ONLY_MODE`、`PATH_ESCAPE`、`AUTH_BAD_TOKEN`） | □ 逐条制造 6 类错误（无 token、路径逃逸、只读、配对过期、pi 缺失、协议不兼容），记录每条文案是否让你知道下一步做什么 | Web + macOS 端维护者 |
 | UX-02 [现在] | 只读模式是否会被误操作绕过（`PI_WEB_TOKEN=off` 下界面仍可点写操作） | 服务端拒绝有测试，但「界面是否先置灰、报错后是否引导」属体验判断 | `api/http.py` 9 处 `require_writable` 与 WS 6 类消息的拒绝点已定位，可给出「哪些按钮会撞墙」的映射 | □ 只读模式下逐个点：新建项目、删会话、保存 Key、git worktree 删除、权限应答，确认每个都给出「只读」而非泛化失败 | Web 端维护者 |
-| UX-03 [现在] | 数学公式降级为等宽纯文本后的可读性 | 需人眼判断；无 KaTeX 是既定取舍 | 降级点已定位三处（`ChatModels.swift:183`、`ConversationView.swift:271`、`markdown.tsx:2,9`），可生成一份含长公式/矩阵/行内公式的样例会话 | □ 用一份含 `$$...$$` 长公式的会话，确认等宽下是否仍可读、是否撑破气泡、是否可复制 | Web + macOS 端维护者 |
+| UX-03 [现在] | 数学公式降级为等宽纯文本后的可读性 | 需人眼判断；无 KaTeX 是既定取舍 | 降级点已定位三处（`ChatModels.swift` 的公式降级点、`ConversationView.swift` 的公式渲染分支、`markdown.tsx` 的导入段），可生成一份含长公式/矩阵/行内公式的样例会话 | □ 用一份含 `$$...$$` 长公式的会话，确认等宽下是否仍可读、是否撑破气泡、是否可复制 | Web + macOS 端维护者 |
 | UX-04 [现在] | 配对流程真实手感（输码 + 5 秒批准窗口） | 5 秒窗口在自动化里是 fake clock，真实人操作是否来得及只有人能答 | `pairing.py` 的 ttl/approve_window 参数化已就绪，可给出窗口时间轴图 | □ 用真手机从扫码/输码到本机点「批准」完整走 3 次，记录是否超时、超时提示是否说得清 | Web 端维护者 |
 | UX-05 [v2] | 长会话滚动与流式输出视觉抖动 | 属视觉判断，JSDOM 测不到合成层与滚动锚定 | 前端 ledger 重建逻辑有单测，可保证「数据正确」这一半 | □ 开一个 500+ 消息的会话，滚到中部再触发流式输出，确认不跳位、不闪 | Web 端维护者 |
 
@@ -76,14 +76,14 @@ AIGC:
 |---|---|---|---|---|---|
 | PF-01 [现在] | 长会话内存上界（PiCore 单进程 + 前端 ledger + 8192 块 ring） | 需真实时间与真实长会话才能看出增长曲线；单测只能给瞬时快照 | 可给出三段内存构成清单（`StreamAggregator` ring、`AuditLog._memory` 上限 1000、前端 ledger），并标注各自上限 | □ 连开 2 小时真实会话，每 15 分钟记一次 `ps -o rss` 与浏览器内存，确认曲线收敛而非线性上涨 | picore 维护者 |
 | PF-02 [现在] | `logs/audit.log` 无轮转、无上限 | 增长是累积效应，测试看不到；`audit.py` 只对内存列表设了 `memory_limit=1000`，文件是纯 append | 已确认无 rotate 代码（`grep rotat` 零命中）；可写一个只读统计脚本给出「每 1000 次操作约多少 KB」的换算 | □ 查看当前 `logs/audit.log` 大小并估每日操作量；□ 决定「加轮转」还是「文档写明需手动清理」，写进 README | picore 维护者 |
-| PF-03 [现在] | resend 缓冲窗口是否够（8192 块 × 20 字符 ≈ 160KB） | 「真实长回答有多长」取决于真实 pi 与真实使用；本地只有 fake 输出 | 默认值已确认（`stream.py:35-37`：`interval_ms=24`、`max_chars=20`、`ring_size=8192`），可给出「约多少字符后断线开头补不回来」的算术 | □ 让真实 pi 输出一段 50K+ 字符回答，中途断线，确认恢复后开头是否缺失、`truncated` 是否提示到位 | picore 维护者 |
-| PF-04 [v2] | 单文件 2MB / 消息 8MB / diff 3000 行上限是否匹配真实项目 | 需要真实大仓库与大 diff | 上限常量已定位（`config.py:80,94,95`），可列出超限时的错误码与提示 | □ 在真实大仓库里打开一个 5MB 文件与一个 3000+ 行 diff，确认报错清晰且不卡死 | picore 维护者 |
+| PF-03 [现在] | resend 缓冲窗口是否够（8192 块 × 20 字符 ≈ 160KB） | 「真实长回答有多长」取决于真实 pi 与真实使用；本地只有 fake 输出 | 默认值已确认（`stream.py` 的 `StreamAggregator` 默认值：`interval_ms=24`、`max_chars=20`、`ring_size=8192`），可给出「约多少字符后断线开头补不回来」的算术 | □ 让真实 pi 输出一段 50K+ 字符回答，中途断线，确认恢复后开头是否缺失、`truncated` 是否提示到位 | picore 维护者 |
+| PF-04 [v2] | 单文件 2MB / 消息 8MB / diff 3000 行上限是否匹配真实项目 | 需要真实大仓库与大 diff | 上限常量已定位（`config.py` 的三处上限常量），可列出超限时的错误码与提示 | □ 在真实大仓库里打开一个 5MB 文件与一个 3000+ 行 diff，确认报错清晰且不卡死 | picore 维护者 |
 
 ## 6. 分发与合规
 
 | 编号 | 事项 | 为什么 AI 测不了 | AI 能提供的替代证据 | 人类验收动作（可勾选） | 责任归属 |
 |---|---|---|---|---|---|
-| DC-01 [现在] | 无开发者签名 / 公证 / DMG，产物不可分发 | 本机 `security find-identity` 为 0 个有效身份，AI 无法获得证书 | `deploy/make_app_bundle.sh` 可复现 ad-hoc 产物；`deploy/build.sh:98-109` 已把「签名/公证/装订/DMG」四步写成待完成清单（含 `notarytool`/`stapler`/`hdiutil` 命令） | □ 决定 v1 是否只做本机自用并写进 README；□ 若需分发，先去 Apple Developer 取证书再做一次完整 notary 流程 | 发布负责人 |
+| DC-01 [现在] | 无开发者签名 / 公证 / DMG，产物不可分发 | 本机 `security find-identity` 为 0 个有效身份，AI 无法获得证书 | `deploy/make_app_bundle.sh` 可复现 ad-hoc 产物；`deploy/build.sh` 的签名/公证待办段 已把「签名/公证/装订/DMG」四步写成待完成清单（含 `notarytool`/`stapler`/`hdiutil` 命令） | □ 决定 v1 是否只做本机自用并写进 README；□ 若需分发，先去 Apple Developer 取证书再做一次完整 notary 流程 | 发布负责人 |
 | DC-02 [现在] | 隐私与权限申报（无 `PrivacyInfo.xcprivacy`、无 entitlements、`Info.plist` 无任何 `UsageDescription`） | 是否构成合规缺失取决于分发形态（自用/内测/上架），AI 无法替你定性 | `Info.plist` 12 个键可完整列出（无 `NS*UsageDescription`、无沙箱）；`find` 确认无 `.entitlements` 与 `PrivacyInfo.xcprivacy` | □ 决定分发形态后，找一份对应清单逐项打勾（读文件系统、执行子进程、网络访问）；□ 自用则写「非分发版本，无隐私申报」进 README | 发布负责人 |
 | DC-03 [现在] | 干净机器首次运行的 Gatekeeper 体验 | ad-hoc 签名在「别人机器」的表现无法在本机复现（本机已信任自己） | 可给出预期提示形态与解除命令（`xattr -d com.apple.quarantine`），并标明这是绕过而非修复 | □ 在另一台 Mac（或新建用户）下载 `PiMac.app` 双击，记录被拦时的文案与是否需要手动放行 | 发布负责人 |
 | DC-04 [v2] | 第三方依赖与 pi 二进制的许可证合规 | 需人工核对许可证文本与分发方式 | 可导出依赖树（`package.json` / `pyproject.toml`）成清单，标注各自 license 字段 | □ 逐项核对 license 是否允许你的分发形态；□ 若分发，确认 `pi` 二进制的再分发许可 | 发布负责人 |
@@ -95,7 +95,7 @@ AIGC:
 | 做法 | 为什么是虚假信心 |
 |---|---|
 | 跑通 `fake_pi` 就声称「pi 兼容性已验证」 | fake_pi 是按本项目预期写的模拟器，它通过只证明「实现与自己一致」，不证明与真实二进制一致；真实 pi 的字段名、时序、错误码差异它一概不产生 |
-| 给 UX 文案写断言（如 `PermissionCard.test.tsx` 断言某段文本存在、`test_secrets.py:321` 断言 `"secret.set" in audit_log`） | 断言的是「字符串出现过」，与「用户看得懂、知道下一步」零相关；文案改好改坏都不影响绿 |
+| 给 UX 文案写断言（如 `PermissionCard.test.tsx` 断言某段文本存在、`test_secrets` 的 `test_put_then_get_never_returns_plaintext` 断言 `"secret.set" in audit_log`） | 断言的是「字符串出现过」，与「用户看得懂、知道下一步」零相关；文案改好改坏都不影响绿 |
 | 用固定 `sleep` 覆盖时序（重连、5 秒批准窗口、流式节流） | sleep 只证明「等够了就过」，真实竞态窗口随机器负载浮动；机器慢一点就漏，快一点就假绿 |
 | 用 in-memory backend 测 `KeychainStore` 然后声称钥匙串已验证 | 现有 `KeychainStoreTests` 全部注入内存后端，真正会出问题的 `SecItemAdd` 被拒（ad-hoc 签名下最常见）恰好被完全绕开 |
 | 在 CI/Linux 容器里跑 macOS 相关测试并声称覆盖登录项/钥匙串 | 容器里既无 `SMAppService` 也无钥匙串，相关分支要么被 mock、要么被 skip，绿只是「未执行」的另一种说法 |

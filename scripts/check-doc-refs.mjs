@@ -89,7 +89,7 @@ function resolveSource(name) {
 const DEFINE_RE = new RegExp(
   [
     String.raw`^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)`,            // python def
-    String.raw`^\s*class\s+([A-Za-z_]\w*)`,                        // python / swift class
+    String.raw`^\s*(?:public\s+|private\s+|internal\s+|fileprivate\s+|open\s+|final\s+)*class\s+([A-Za-z_]\w*)`, // python / swift class（含 final / open 修饰）
     String.raw`^\s*(?:public\s+|private\s+|internal\s+|fileprivate\s+|static\s+|final\s+|override\s+|@\w+\s+)*func\s+([A-Za-z_]\w*)`, // swift func
     String.raw`^\s*(?:public\s+|private\s+|internal\s+)?(?:struct|enum|protocol|extension|actor)\s+([A-Za-z_]\w*)`, // swift 类型
     String.raw`^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)`, // js/ts function
@@ -206,6 +206,8 @@ if (process.argv.includes('--self-test')) {
     // 真实符号必须放行
     { line: '`security.py` 的 `ensure_within` 负责校验', rule: 'doc-ref-symbol', want: false },
     { line: '`devices.py` 的 `DeviceRegistry._persist` 落盘', rule: 'doc-ref-symbol', want: false },
+    // `final class Foo` 也算定义（此前只认裸 `class`，把真实存在的测试类误报成「没有定义」）
+    { line: '客户端分类由 `KeychainStoreTests.swift` 的 `APIKeyNamesTests` 钉住', rule: 'doc-ref-symbol', want: false },
   ]
   const failures = []
   const before = checkedSymbols
