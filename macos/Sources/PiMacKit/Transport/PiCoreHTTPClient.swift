@@ -125,13 +125,28 @@ public struct PiCoreHTTPClient: Sendable {
             SecretMutationPayload.self,
             request: request(path: "api/secrets", method: "PUT", body: body)
         )
-        return SecretSummary(name: payload.name ?? name, masked: payload.masked, updatedAt: nil)
+        return SecretSummary(
+            name: payload.name ?? name,
+            kind: payload.kind,
+            masked: payload.masked,
+            value: payload.value,
+            updatedAt: nil
+        )
     }
 
-    /// 查询服务端内存中的密钥清单（只有键名与尾 4 位掩码）。
+    /// 查询服务端内存中的密钥清单（secret 只回键名与尾 4 位掩码，config 回明文）。
     public func secrets() async throws -> [SecretSummary] {
         let payload = try await send(SecretsPayload.self, request: request(path: "api/secrets"))
         return payload.items ?? []
+    }
+
+    /// 查询受支持的 provider 清单（键名 + 分类 + 分组，不含任何值）。
+    ///
+    /// 客户端的输入框分组与「哪些键是配置、哪些是密钥」都以服务端为准，
+    /// 避免 macOS 侧再维护一份会漂移的名单。
+    public func providers() async throws -> [ProviderGroup] {
+        let payload = try await send(ProvidersPayload.self, request: request(path: "api/providers"))
+        return payload.providers ?? []
     }
 
     /// 从服务端内存中移除一个密钥（不影响钥匙串，需本地自行清理）。

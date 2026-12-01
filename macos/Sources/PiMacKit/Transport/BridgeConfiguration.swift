@@ -28,7 +28,7 @@ public struct BridgeConfiguration: Sendable, Equatable {
         webSocketURL: URL,
         token: String,
         clientKind: String = "mac",
-        clientVersion: String = "0.1.0",
+        clientVersion: String = "0.2.0",
         protocolVersion: String = "1.0",
         deviceId: String = BridgeConfiguration.persistentDeviceId()
     ) {

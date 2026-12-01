@@ -109,6 +109,52 @@ final class APIKeyNamesTests: XCTestCase {
         XCTAssertEqual(APIKeyNames.mask("123"), "***")
         XCTAssertEqual(APIKeyNames.mask(""), "***")
     }
+
+    func testKindSeparatesSecretsFromConfigs() {
+        // 密钥型：写钥匙串、只回尾 4 位。
+        XCTAssertEqual(APIKeyNames.kind(of: "OPENAI_API_KEY"), .secret)
+        XCTAssertEqual(APIKeyNames.kind(of: "ANTHROPIC_OAUTH_TOKEN"), .secret)
+        // 配置型：非敏感，允许明文回显（BASE_URL / region / 部署映射等）。
+        XCTAssertEqual(APIKeyNames.kind(of: "AZURE_OPENAI_BASE_URL"), .config)
+        XCTAssertEqual(APIKeyNames.kind(of: "AZURE_OPENAI_RESOURCE_NAME"), .config)
+        XCTAssertEqual(APIKeyNames.kind(of: "AWS_REGION"), .config)
+        XCTAssertNil(APIKeyNames.kind(of: "OPENAI_BASE_URL"), "pi 不读 OPENAI_BASE_URL，不属于任何已知键")
+        XCTAssertNil(APIKeyNames.kind(of: "PATH"))
+    }
+
+    func testVariantLongestFamilyWins() {
+        // 家族前缀按长度倒序匹配：AZURE_OPENAI 必须优先于更短的 AZURE。
+        XCTAssertEqual(APIKeyNames.kind(of: "AZURE_OPENAI_STAGING_API_KEY"), .secret)
+        XCTAssertEqual(APIKeyNames.normalize("  AZURE_OPENAI_STAGING_API_KEY  "), "AZURE_OPENAI_STAGING_API_KEY")
+        XCTAssertEqual(APIKeyNames.kind(of: "ANTHROPIC_AWS_API_KEY"), .secret)
+    }
+
+    func testCatalogPayloadDecodesKindsInsteadOfDroppingThem() {
+        // 字段名漂移（kind/entries）会让界面把所有项都当未知密钥，这里钉住解码结果。
+        let json = """
+        {"providers":[{"id":"azure-openai","label":"Azure OpenAI","tier":"standard","note":"n",
+        "entries":[{"name":"AZURE_OPENAI_API_KEY","kind":"secret"},{"name":"AZURE_OPENAI_BASE_URL","kind":"config"}]}]}
+        """
+        guard let payload = try? JSONDecoder().decode(ProvidersPayload.self, from: Data(json.utf8)) else {
+            return XCTFail("provider 清单解码失败")
+        }
+        let group = try? XCTUnwrap(payload.providers?.first)
+        XCTAssertEqual(group?.id, "azure-openai")
+        XCTAssertEqual(group?.entries.map(\.name), ["AZURE_OPENAI_API_KEY", "AZURE_OPENAI_BASE_URL"])
+        XCTAssertEqual(group?.entries.map(\.isConfig), [false, true])
+        XCTAssertEqual(group?.isCloud, false)
+    }
+
+    func testEveryKnownNameResolvesToAKind() {
+        // 清单里的每一项都必须能分类；否则界面会把它当密钥遮起来、或反之。
+        XCTAssertFalse(APIKeyNames.exact.isEmpty)
+        for name in APIKeyNames.exact {
+            XCTAssertNotNil(APIKeyNames.kind(of: name), "未分类的键名：\(name)")
+        }
+        for name in APIKeyNames.configs {
+            XCTAssertTrue(APIKeyNames.exact.contains(name), "配置型必须同时在白名单内：\(name)")
+        }
+    }
 }
 
 final class KeychainStoreTests: XCTestCase {

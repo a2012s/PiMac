@@ -39,8 +39,10 @@ public final class AppModel: ObservableObject {
 
     /// 钥匙串仓库：密钥只存本机引用，值不写配置文件、不进日志。
     public let keychain = KeychainStore()
-    /// 设置界面展示用的密钥状态（键名 + 掩码，从不含明文）。
+    /// 设置界面展示用的配置项状态（secret 只有掩码，config 回显明文，从不含密钥明文）。
     @Published public private(set) var apiKeyStatuses: [APIKeyStatus] = []
+    /// 服务端 `/api/providers` 的 provider 分组（界面下拉的唯一真源）。
+    @Published public private(set) var providerGroups: [ProviderGroup] = []
     /// 最近一次与服务端同步密钥的错误（仅错误码/文案，不含值）。
     @Published public private(set) var secretsSyncError: String?
 
@@ -285,14 +287,53 @@ public final class AppModel: ObservableObject {
         return await permissions.submit(permissionId: permissionId, decision: decision)
     }
 
-    // MARK: - API Key（B8：钥匙串引用 + 受限注入）
+    // MARK: - API Key / Provider 配置（B8：钥匙串引用 + 受限注入）
 
-    /// 界面预置的键名（仍可用自定义输入框填白名单变体）。
-    public static let knownAPIKeyNames = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
+    /// 界面预置的键名（仅用于「自定义输入框」的合法性提示与离线兜底）。
+    ///
+    /// 完整清单以 `GET /api/providers` 为准，这里不再硬编码 provider 名单。
+    public static var knownAPIKeyNames: [String] { APIKeyNames.exact.sorted() }
+
+    /// 拉取服务端 provider 清单；失败时退化为内置最小集合（不影响已配置项的操作）。
+    public func refreshProviderCatalog() async {
+        guard let http else {
+            providerGroups = Self.fallbackProviderGroups
+            return
+        }
+        do {
+            let groups = try await http.providers()
+            providerGroups = groups.isEmpty ? Self.fallbackProviderGroups : groups
+        } catch {
+            let failure = (error as? BridgeFailure) ?? BridgeFailure(code: "PROVIDERS_FAILED", message: error.localizedDescription)
+            PiLog.warn("provider 清单拉取失败：\(failure.code)", "app")
+            providerGroups = Self.fallbackProviderGroups
+        }
+    }
+
+    /// 后端未起 / 旧版本无 `/api/providers` 时的兜底分组（只留最常用的两家）。
+    static var fallbackProviderGroups: [ProviderGroup] {
+        [
+            ProviderGroup(
+                id: "anthropic",
+                label: "Anthropic Claude",
+                entries: [
+                    ProviderEntry(name: "ANTHROPIC_API_KEY"),
+                    ProviderEntry(name: "ANTHROPIC_OAUTH_TOKEN"),
+                ]
+            ),
+            ProviderGroup(
+                id: "openai",
+                label: "OpenAI",
+                note: "官方端点；pi 不读 OPENAI_BASE_URL，第三方兼容端点需在 models.json 里定义 provider",
+                entries: [ProviderEntry(name: "OPENAI_API_KEY")]
+            ),
+        ]
+    }
 
     /// 连接成功 / 重连后把钥匙串里已有的密钥推给 PiCore，并刷新掩码状态。
     public func syncSecrets() async {
         guard let http else { return }
+        await refreshProviderCatalog()
         var pushed = 0
         for name in keychain.listKeys() {
             guard let value = keychain.load(name: name) else { continue }
@@ -312,7 +353,10 @@ public final class AppModel: ObservableObject {
         await refreshSecretStatuses()
     }
 
-    /// 只刷新状态（不动钥匙串）：合并本地键名与服务端返回的掩码。
+    /// 只刷新状态（不动钥匙串）：合并本地键名与服务端返回的掩码 / 配置明文。
+    ///
+    /// 列表只展示「本地钥匙串里已有」或「服务端内存中已有」的项，
+    /// 未配置的 provider 不占列表位置（从录入区的分组下拉里选）。
     public func refreshSecretStatuses() async {
         var serverItems: [SecretSummary] = []
         if let http {
@@ -326,25 +370,28 @@ public final class AppModel: ObservableObject {
         }
         let localKeys = Set(keychain.listKeys())
         let serverNames = Set(serverItems.map(\.name))
-        let names = localKeys.union(serverNames).union(Self.knownAPIKeyNames).sorted()
+        let names = localKeys.union(serverNames).sorted()
         apiKeyStatuses = names.map { name in
-            APIKeyStatus(
+            let item = serverItems.first { $0.name == name }
+            return APIKeyStatus(
                 name: name,
+                kind: APIKeyNames.kind(of: name) ?? (item?.isConfig == true ? .config : .secret),
                 inKeychain: localKeys.contains(name),
                 onServer: serverNames.contains(name),
-                masked: serverItems.first { $0.name == name }?.masked
+                masked: item?.masked,
+                plainValue: item?.value
             )
         }
     }
 
-    /// 录入 API Key：先写钥匙串（唯一持久位置），再推给 PiCore 内存。
+    /// 录入一个密钥或配置项：先写钥匙串（唯一持久位置），再推给 PiCore 内存。
     /// - Returns: 失败文案；成功返回 nil。
     public func saveAPIKey(name rawName: String, value: String) async -> String? {
         let name = APIKeyNames.normalize(rawName)
         guard APIKeyNames.isAllowed(name) else {
-            return "键名不在白名单内：只允许 ANTHROPIC_API_KEY / OPENAI_API_KEY 及同前缀 _API_KEY 变体。"
+            return "键名不在白名单内：只接受 ANTHROPIC_ / OPENAI_ / AZURE_OPENAI_ / DEEPSEEK_ 等注册表内的键名及其 _API_KEY 变体。"
         }
-        guard !value.isEmpty else { return "密钥不能为空。" }
+        guard !value.isEmpty else { return "值不能为空。" }
 
         let outcome = keychain.save(name: name, value: value)
         guard outcome.isSuccess else {
@@ -368,7 +415,7 @@ public final class AppModel: ObservableObject {
         return nil
     }
 
-    /// 清除 API Key：本地钥匙串与服务端内存都清掉（服务端只清内存，不影响磁盘）。
+    /// 清除一个密钥或配置项：本地钥匙串与服务端内存都清掉（服务端只清内存，不影响磁盘）。
     public func deleteAPIKey(name rawName: String) async -> String? {
         let name = APIKeyNames.normalize(rawName)
         guard APIKeyNames.isAllowed(name) else { return "键名不在白名单内。" }

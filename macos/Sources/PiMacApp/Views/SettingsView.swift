@@ -11,7 +11,8 @@ struct SettingsView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
 
-    @State private var selectedName: String = AppModel.knownAPIKeyNames.first ?? "ANTHROPIC_API_KEY"
+    @State private var selectedName: String = "ANTHROPIC_API_KEY"
+    @State private var selectedGroupId: String = ""
     @State private var customName: String = ""
     @State private var secretValue: String = ""
     @State private var statusMessage: String?
@@ -21,6 +22,16 @@ struct SettingsView: View {
     private var effectiveName: String {
         let trimmed = customName.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? selectedName : trimmed
+    }
+
+    /// 当前选中的 provider 分组；分组列表为空（后端未起且兜底也空）时为 nil。
+    private var currentGroup: ProviderGroup? {
+        model.providerGroups.first { $0.id == selectedGroupId } ?? model.providerGroups.first
+    }
+
+    /// 当前键名是否属于配置型（`*_BASE_URL` / region 等，非敏感，用明文输入框）。
+    private var effectiveIsConfig: Bool {
+        APIKeyNames.kind(of: effectiveName) == .config
     }
 
     var body: some View {
@@ -49,6 +60,7 @@ struct SettingsView: View {
         }
         .frame(width: 560, height: 660)
         .task {
+            await model.refreshProviderCatalog()
             await model.refreshSecretStatuses()
             model.refreshLaunchAtLogin()
         }
@@ -82,12 +94,17 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("已配置")
                 .font(.subheadline.weight(.semibold))
+            if model.apiKeyStatuses.isEmpty {
+                Text("尚未配置任何 provider。在下方选择 provider 与键名后填写即可。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             ForEach(model.apiKeyStatuses) { status in
                 HStack(spacing: 10) {
                     Image(systemName: status.inKeychain ? "key.fill" : "key")
                         .foregroundStyle(status.inKeychain ? Color.accentColor : .secondary)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(status.name)
+                        Text(status.isConfig ? "\(status.name)（配置）" : status.name)
                             .font(.system(.body, design: .monospaced))
                         Text(status.summary)
                             .font(.caption2)
@@ -97,6 +114,11 @@ struct SettingsView: View {
                     Button("填入") {
                         selectedName = status.name
                         customName = ""
+                        if let group = model.providerGroups.first(where: { group in
+                            group.entries.contains { $0.name == status.name }
+                        }) {
+                            selectedGroupId = group.id
+                        }
                     }
                     .controlSize(.small)
                     .disabled(status.inKeychain == false && status.onServer == false)
@@ -121,23 +143,56 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("录入 / 更新")
                 .font(.subheadline.weight(.semibold))
-            HStack(spacing: 8) {
-                Picker("", selection: $selectedName) {
-                    ForEach(AppModel.knownAPIKeyNames, id: \.self) { name in
-                        Text(name).tag(name)
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 240)
-                .disabled(!customName.isEmpty)
 
-                TextField("自定义变体（留空则用左侧选择）", text: $customName)
+            if !model.providerGroups.isEmpty {
+                HStack(spacing: 8) {
+                    Picker("", selection: $selectedGroupId) {
+                        ForEach(model.providerGroups) { group in
+                            Text(group.isCloud ? "\(group.label)（云凭据）" : group.label).tag(group.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 200)
+                    .disabled(!customName.isEmpty)
+                    .onChange(of: selectedGroupId) { _, _ in
+                        if let first = currentGroup?.entries.first {
+                            selectedName = first.name
+                            secretValue = ""
+                        }
+                    }
+
+                    Picker("", selection: $selectedName) {
+                        ForEach(currentGroup?.entries ?? []) { entry in
+                            Text(entry.isConfig ? "\(entry.name)（配置）" : entry.name).tag(entry.name)
+                        }
+                    }
+                    .labelsHidden()
+                    .disabled(!customName.isEmpty)
+                    .onChange(of: selectedName) { _, _ in secretValue = "" }
+                }
+                if let note = currentGroup?.note {
+                    Text(note)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            HStack(spacing: 8) {
+                TextField("自定义变体键名（留空则用上面的选择）", text: $customName)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(.body, design: .monospaced))
             }
-            SecureField("粘贴 API Key（写入后不会再显示）", text: $secretValue)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(.body, design: .monospaced))
+
+            if effectiveIsConfig {
+                TextField("配置值，例如 https://api.openai.com/v1（非敏感，会明文回显）", text: $secretValue)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(.body, design: .monospaced))
+            } else {
+                SecureField("粘贴 API Key（写入后不会再显示明文）", text: $secretValue)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(.body, design: .monospaced))
+            }
+
             HStack(spacing: 10) {
                 Button {
                     Task { await save() }
@@ -210,9 +265,10 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 4) {
             Text("说明")
                 .font(.caption.weight(.semibold))
-            Text("· 键名白名单：ANTHROPIC_API_KEY、OPENAI_API_KEY 及同前缀的 _API_KEY 变体。")
+            Text("· 键名白名单：以 PiCore 注册表为准（Anthropic / OpenAI / Azure OpenAI / DeepSeek / Gemini / Groq / xAI / OpenRouter 等），另接受同家族的 _API_KEY 变体。")
             Text("· 存储位置：系统钥匙串 service = \(KeychainStore.service)，不写入任何配置文件。")
-            Text("· 注入方式：PiCore 仅在启动 pi 子进程时按白名单合并环境变量，GET /api/secrets 只回键名与尾 4 位。")
+            Text("· 注入方式：PiCore 仅在启动 pi 子进程时按注册表合并环境变量（密钥 + BASE_URL / 模型 / region 等配置项一起注入）。")
+            Text("· 回显口径：密钥型只回 `***` + 尾 4 位；配置型（*_BASE_URL、*_MODEL 等）回明文，因为它本来就不敏感。")
             Text("· 无签名环境：钥匙串可能拒绝访问，此时会给出提示而不会崩溃。")
             Text("· 开机自动启动：SMAppService 注册失败或需审批时不会静默失败，会展示原因与 deploy/dev.pimac.core.plist 的 launchd 兜底命令。")
         }
@@ -239,6 +295,7 @@ struct SettingsView: View {
     // MARK: - 动作
 
     private func reload() async {
+        await model.refreshProviderCatalog()
         await model.refreshSecretStatuses()
     }
 

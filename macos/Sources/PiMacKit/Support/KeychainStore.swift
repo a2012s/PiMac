@@ -1,26 +1,118 @@
 import Foundation
 import Security
 
-/// API Key 的键名规则（与 PiCore `picore/picore/secrets.py` 保持一致）。
+/// 键名分类：真密钥（服务端只回掩码）还是非敏感配置（服务端回明文）。
+public enum APIKeyKind: String, Sendable, Equatable {
+    case secret
+    case config
+}
+
+/// Apple 侧键名规则（与 PiCore `picore/picore/providers.py` 同步）。
 ///
-/// 白名单只有两条：`ANTHROPIC_API_KEY`、`OPENAI_API_KEY`，以及它们同前缀的
-/// `_API_KEY` 变体（例如 `ANTHROPIC_AWS_API_KEY`）。其他名字一律拒绝，
-/// 避免把任意系统变量（`PATH`、`DYLD_*`）当成密钥推给 PiCore 再注入子进程。
+/// 单一真源是服务端注册表：界面分组、哪些键属于 `secret` / `config`，一律以
+/// `GET /api/providers` 为准。本枚举只是**本地写入前的格式兜底**（防止把
+/// `PATH`、`DYLD_*` 之类系统变量当密钥塞进钥匙串再推给 PiCore），
+/// 不复刻服务端的云凭据开关策略——那个判定只发生在服务端 `providers.resolve()`。
 public enum APIKeyNames {
-    /// 固定允许的键名。
-    public static let exact: Set<String> = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
-    /// 允许的前缀（配合 `_API_KEY` 后缀构成变体）。
-    public static let prefixes: [String] = ["ANTHROPIC_", "OPENAI_"]
+    /// 注册表里的密钥型键名（精确匹配）。
+    public static let secrets: Set<String> = [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_OAUTH_TOKEN",
+        "OPENAI_API_KEY",
+        "AZURE_OPENAI_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "GEMINI_API_KEY",
+        "GROQ_API_KEY",
+        "CEREBRAS_API_KEY",
+        "XAI_API_KEY",
+        "FIREWORKS_API_KEY",
+        "TOGETHER_API_KEY",
+        "OPENROUTER_API_KEY",
+        "AI_GATEWAY_API_KEY",
+        "ZAI_API_KEY",
+        "MISTRAL_API_KEY",
+        "MINIMAX_API_KEY",
+        "MOONSHOT_API_KEY",
+        "OPENCODE_API_KEY",
+        "KIMI_API_KEY",
+        "XIAOMI_API_KEY",
+        "XIAOMI_TOKEN_PLAN_CN_API_KEY",
+        "XIAOMI_TOKEN_PLAN_AMS_API_KEY",
+        "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
+        "CLOUDFLARE_API_KEY",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "AWS_SECRET_ACCESS_KEY"
+    ]
+
+    /// 注册表里的配置型键名（`*_BASE_URL` / `*_MODEL` / region 等，非敏感）。
+    public static let configs: Set<String> = [
+        "AZURE_OPENAI_BASE_URL",
+        "AZURE_OPENAI_RESOURCE_NAME",
+        "AZURE_OPENAI_API_VERSION",
+        "AZURE_OPENAI_DEPLOYMENT_NAME_MAP",
+        "CLOUDFLARE_ACCOUNT_ID",
+        "CLOUDFLARE_GATEWAY_ID",
+        "AWS_PROFILE",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_REGION"
+    ]
+
+    /// 固定允许的键名（密钥 + 配置）。
+    public static var exact: Set<String> { secrets.union(configs) }
+
+    /// 允许的家族前缀（配合 `_API_KEY` 后缀构成变体）；按长度倒序，
+    /// 保证 `AZURE_OPENAI_STAGING_API_KEY` 先命中 `AZURE_OPENAI_` 而不是 `AZURE_`。
+    public static let families: [String] = [
+        "AZURE_OPENAI",
+        "AI_GATEWAY",
+        "CLOUDFLARE",
+        "OPENROUTER",
+        "FIREWORKS",
+        "ANTHROPIC",
+        "DEEPSEEK",
+        "OPENCODE",
+        "TOGETHER",
+        "MOONSHOT",
+        "CEREBRAS",
+        "MINIMAX",
+        "MISTRAL",
+        "XIAOMI",
+        "GEMINI",
+        "OPENAI",
+        "KIMI",
+        "GROQ",
+        "AWS",
+        "ZAI",
+        "XAI"
+    ]
+
     /// 变体键名统一后缀。
     public static let suffix = "_API_KEY"
 
-    /// 键名是否属于白名单。
+    /// 键名是否属于白名单（等价于服务端 `providers.is_allowed_name`）。
     public static func isAllowed(_ raw: String) -> Bool {
+        kind(of: raw) != nil
+    }
+
+    /// 键名分类；不在白名单返回 nil。
+    ///
+    /// 精确键名按注册表分类；`<FAMILY>_..._API_KEY` 变体一律算 `secret`。
+    public static func kind(of raw: String) -> APIKeyKind? {
         let name = normalize(raw)
-        guard !name.isEmpty else { return false }
-        if exact.contains(name) { return true }
-        guard name.hasSuffix(suffix) else { return false }
-        return prefixes.contains { name.hasPrefix($0) }
+        guard !name.isEmpty,
+              name.range(of: #"^[A-Z][A-Z0-9_]{0,63}$"#, options: .regularExpression) != nil
+        else {
+            return nil
+        }
+        if configs.contains(name) { return .config }
+        if secrets.contains(name) { return .secret }
+        guard name.hasSuffix(suffix) else { return nil }
+        for family in families where name.hasPrefix(family + "_") {
+            let middle = name.dropFirst(family.count + 1).dropLast(suffix.count)
+            guard !middle.isEmpty, !middle.hasPrefix("_") else { return nil }
+            return .secret
+        }
+        return nil
     }
 
     /// 裁掉首尾空白（键名本身不允许再含空白）。
@@ -226,27 +318,47 @@ public struct KeychainStore: Sendable {
     }
 }
 
-/// 界面用的密钥状态摘要：键名 + 掩码 + 来源（本地钥匙串 / 服务端内存）。
+/// 界面用的配置项状态摘要：键名 + 掩码/明文 + 来源（本地钥匙串 / 服务端内存）。
 public struct APIKeyStatus: Sendable, Equatable, Identifiable {
     public let name: String
+    /// `secret` / `config`；未知时按 `secret` 处理（更保守：只显示掩码）。
+    public let kind: APIKeyKind
     /// 钥匙串里是否已有该键。
     public let inKeychain: Bool
     /// PiCore 内存中是否已有该键（来自 `GET /api/secrets`）。
     public let onServer: Bool
-    /// 服务端返回的掩码（`***` + 尾 4 位），本地无值时为 nil。
+    /// 服务端返回的掩码（`***` + 尾 4 位）；config 型与本地无值时为 nil。
     public let masked: String?
+    /// 服务端回显的明文，仅 config 型有值（`*_BASE_URL` 之类本来就不敏感）。
+    public let plainValue: String?
 
     public var id: String { name }
+    public var isConfig: Bool { kind == .config }
 
-    public init(name: String, inKeychain: Bool, onServer: Bool, masked: String?) {
+    public init(
+        name: String,
+        kind: APIKeyKind = .secret,
+        inKeychain: Bool,
+        onServer: Bool,
+        masked: String?,
+        plainValue: String? = nil
+    ) {
         self.name = name
+        self.kind = kind
         self.inKeychain = inKeychain
         self.onServer = onServer
         self.masked = masked
+        self.plainValue = plainValue
     }
 
     /// 界面展示的一行状态文案。
     public var summary: String {
+        if isConfig {
+            guard let plainValue else {
+                return onServer ? "服务端有值（未回显）" : "未配置"
+            }
+            return inKeychain ? "已存钥匙串 · 服务端 \(plainValue)" : "仅服务端 \(plainValue)"
+        }
         if let masked, onServer {
             return inKeychain ? "已存钥匙串 · 服务端 \(masked)" : "仅服务端 \(masked)"
         }
