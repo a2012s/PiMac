@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞
+    url: https://github.com/a2012s/PiMac/security/advisories/new
+    about: 请勿公开提交安全问题，使用私有漏洞报告通道
+  - name: 使用与设计问题
+    url: https://github.com/a2012s/PiMac/blob/main/docs/HUMAN-ACCEPTANCE.md
+    about: 先看人类验收清单，里面列出了需要人工确认的行为预期
