@@ -332,3 +332,263 @@ def test_ws_ui_request_can_be_answered(
     assert request["payload"]
     assert ended is not None, "未收到 turn.ended"
     assert ended["status"] == "done"
+
+
+# --------------------------------------------------------------------------
+# 4. 配对换来的 device token 必须与 HTTP 认证同口径地通过 WS 认证
+# --------------------------------------------------------------------------
+def test_ws_accepts_registered_device_token(
+    e2e_client: TestClient,
+    e2e_engine: Engine,
+    e2e_headers: dict[str, str],
+) -> None:
+    """缺陷回归：手机用配对换来的 device token 建 WS 必须成功握手。
+
+    修复前 /api/ws 只认静态 token，device token 会在握手期被 close(4401)，
+    浏览器侧表现为 `Connection closed before receiving a handshake response`。
+    """
+    device, device_token = e2e_engine.devices.register(name="PiMac PWA", kind="phone")
+    assert device_token
+
+    # HTTP 侧口径：device token 可访问受保护接口
+    status = e2e_client.get("/api/status", headers={"Authorization": f"Bearer {device_token}"})
+    assert status.status_code == 200, status.text
+
+    # WS 侧口径：同一 token 必须能完成 hello → hello.ack
+    with e2e_client.websocket_connect(f"/api/ws?token={device_token}") as ws:
+        ack = _hello(ws)
+        assert ack["type"] == "hello.ack"
+        assert ack["mode"] in {"full", "readonly"}
+
+    # 静态 token 仍然有效（不因放开 device token 而回归）
+    with e2e_client.websocket_connect(_ws_url(e2e_engine)) as ws:
+        assert _hello(ws)["type"] == "hello.ack"
+
+    # 伪造 token 必须被拒，且错误码可判别
+    with e2e_client.websocket_connect("/api/ws?token=not-a-real-token") as ws:
+        message = json.loads(ws.receive_text())
+        assert message["type"] == "error"
+        assert message["error"]["code"] == "AUTH_BAD_TOKEN"
+
+
+def test_ws_accepts_device_token_in_readonly_mode(env: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    """只读模式下 device token 同样要能连上（只读是能力限制，不是认证限制）。"""
+    monkeypatch.setenv("PI_WEB_TOKEN", "off")
+    monkeypatch.setenv("FAKE_PI_NO_UI", "1")
+    settings = Settings.from_env()
+    assert settings.readonly is True
+    engine = Engine(settings)
+    engine.start()
+    try:
+        app = create_app(engine, manage_lifecycle=False)
+        _device, device_token = engine.devices.register(name="PiMac PWA", kind="phone")
+        with TestClient(app) as client:
+            with client.websocket_connect(f"/api/ws?token={device_token}") as ws:
+                ack = _hello(ws)
+                assert ack["type"] == "hello.ack"
+                assert ack["mode"] == "readonly"
+    finally:
+        engine.stop()
+
+
+# --------------------------------------------------------------------------
+# 5. 同一 permissionId 只投递一次 ui.request
+# --------------------------------------------------------------------------
+def test_ui_request_delivered_once_per_permission(
+    e2e_client: TestClient,
+    e2e_engine: Engine,
+    e2e_headers: dict[str, str],
+    dirs: dict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """缺陷回归：on_open 与 deliver 曾经各发一次 ui.request，客户端只能靠去重兜住。"""
+    monkeypatch.delenv("FAKE_PI_NO_UI", raising=False)
+    project_id = _open_project(e2e_client, e2e_headers, dirs["project"])
+    counts: dict[str, int] = {}
+    resolved: list[dict[str, Any]] = []
+    ended: dict[str, Any] | None = None
+    answered = False
+
+    with e2e_client.websocket_connect(_ws_url(e2e_engine)) as ws:
+        assert _hello(ws)["type"] == "hello.ack"
+        _send(ws, {"type": "prompt", "id": "prompt-3", "projectId": project_id, "text": "跑一下 ls"})
+        deadline = time.time() + WS_TIMEOUT
+        while time.time() < deadline:
+            message = json.loads(ws.receive_text())
+            msg_type = message.get("type")
+            if msg_type == "error":
+                pytest.fail(f"收到协议错误：{message}")
+            if msg_type == "ui.request":
+                counts[message["permissionId"]] = counts.get(message["permissionId"], 0) + 1
+                if not answered:
+                    answered = True
+                    _send(
+                        ws,
+                        {
+                            "type": "ui.response",
+                            "id": "ui-1",
+                            "projectId": project_id,
+                            "permissionId": message["permissionId"],
+                            "answer": _answer_for(message),
+                        },
+                    )
+                continue
+            if msg_type == "ui.resolved":
+                resolved.append(message)
+                continue
+            if msg_type == "turn.ended":
+                ended = message
+                break
+
+    assert counts, "未收到 ui.request"
+    assert all(count == 1 for count in counts.values()), f"permission 被重复投递：{counts}"
+    assert ended is not None and ended["status"] == "done"
+
+
+# --------------------------------------------------------------------------
+# 6. 手机端真实配对链路（new → claim → approve → status）换来的 device token
+# --------------------------------------------------------------------------
+def test_ws_accepts_device_token_from_pairing_flow(
+    e2e_client: TestClient,
+    e2e_engine: Engine,
+    e2e_headers: dict[str, str],
+) -> None:
+    """缺陷回归：整条配对链路下发的 device token 必须能建 WS 并收到 hello.ack。
+
+    与 ``test_ws_accepts_registered_device_token`` 的区别：这里不直接调
+    ``devices.register()``，而是走手机端真实经历的四个 HTTP 接口，覆盖
+    「approve 落盘 → DeviceRegistry 内存索引 → authenticate_ws 解析 query.token」
+    这一段真实数据流；缺陷正是这段同步断掉后 device token 在握手期被拒。
+
+    ``/api/pair/*`` 只接受本机直连（``PAIR_NOT_LOCAL``），而默认 ``TestClient``
+    的 client host 是 ``testclient``，所以这里显式把来源地址设成本机回环。
+    """
+    with TestClient(e2e_client.app, client=("127.0.0.1", 51234)) as e2e_client:
+        _assert_pairing_device_token_reaches_ws(e2e_client, e2e_engine, e2e_headers)
+
+
+def _assert_pairing_device_token_reaches_ws(
+    e2e_client: TestClient,
+    e2e_engine: Engine,
+    e2e_headers: dict[str, str],
+) -> None:
+    created = e2e_client.post("/api/pair/new", json={}, headers=e2e_headers)
+    assert created.status_code == 200, created.text
+    code = created.json()["code"]
+
+    claimed = e2e_client.post(
+        "/api/pair/claim",
+        json={"code": code, "deviceName": "PiMac PWA", "deviceKind": "phone"},
+    )
+    assert claimed.status_code == 200, claimed.text
+    pairing_id = claimed.json()["pairingId"]
+    verify_code = claimed.json()["verifyCode"]
+    assert len(verify_code) == 4
+
+    approved = e2e_client.post(
+        "/api/pair/approve",
+        json={"pairingId": pairing_id, "verifyCode": verify_code},
+        headers=e2e_headers,
+    )
+    assert approved.status_code == 200, approved.text
+    device_id = approved.json()["deviceId"]
+
+    status = e2e_client.get(f"/api/pair/status/{pairing_id}")
+    assert status.status_code == 200, status.text
+    body = status.json()
+    assert body["state"] == "consumed"
+    device_token = body.get("token") or ""
+    # device token 形态：32 字节 url-safe ⇒ 43 字符
+    assert len(device_token) == 43, body
+    assert body.get("deviceId") == device_id
+
+    # 明文 token 只下发一次，绝不落盘
+    assert device_token not in json.dumps(e2e_engine.state.data, ensure_ascii=False)
+    # 第二次取 status 不得再给 token
+    assert "token" not in e2e_client.get(f"/api/pair/status/{pairing_id}").json()
+
+    # 设备确实进了注册表（Mac 端设备列表可见）
+    listed = e2e_client.get("/api/devices", headers=e2e_headers).json()
+    assert device_id in {item["deviceId"] for item in listed["items"]}
+
+    # HTTP 与 WS 同口径：同一个 device token 都要能认证
+    http_status = e2e_client.get("/api/status", headers={"Authorization": f"Bearer {device_token}"})
+    assert http_status.status_code == 200, http_status.text
+    with e2e_client.websocket_connect(f"/api/ws?token={device_token}") as ws:
+        ack = _hello(ws, hello_id="hello-paired")
+        assert ack["type"] == "hello.ack", ack
+        assert ack["protocolVersion"] == PROTOCOL_VERSION
+
+
+# --------------------------------------------------------------------------
+# 7. 同一 permissionId 的重复事件不得二次投递（真实广播通道）
+# --------------------------------------------------------------------------
+def test_duplicate_permission_event_is_delivered_once(
+    e2e_client: TestClient,
+    e2e_engine: Engine,
+    e2e_headers: dict[str, str],
+    dirs: dict,
+) -> None:
+    """缺陷回归：``pi`` 对同一 permissionId 会重复推 ``extension_ui_request``。
+
+    旧实现每条事件都 ``permissions.open()`` + 广播一次，手机端会挂两张同样的审批卡；
+    第二次作答必然撞 ``UI_REQUEST_CLOSED``。修好后重复事件在服务端就地丢弃。
+    """
+    project_id = _open_project(e2e_client, e2e_headers, dirs["project"])
+    runtime = e2e_engine.supervisor.find(project_id)
+    assert runtime is not None
+    duplicate_event = {
+        "type": "extension_ui_request",
+        "permissionId": "perm-dup-0001",
+        "method": "confirm",
+        "title": "是否允许删除 dist/ ？",
+    }
+    counts: dict[str, int] = {}
+    resolved: list[dict[str, Any]] = []
+    ended: dict[str, Any] | None = None
+    answered = False
+
+    with e2e_client.websocket_connect(_ws_url(e2e_engine)) as ws:
+        assert _hello(ws)["type"] == "hello.ack"
+        # 同一 permissionId 连推两次（模拟 on_open 与 deliver 双路径）
+        runtime._open_permission(duplicate_event)
+        runtime._open_permission(dict(duplicate_event))
+        # 用一次 prompt 当收尾哨兵：turn.ended 之前的帧全部读完
+        _send(ws, {"type": "prompt", "id": "prompt-dup", "projectId": project_id, "text": "跑一下 ls"})
+        deadline = time.time() + WS_TIMEOUT
+        while time.time() < deadline:
+            message = json.loads(ws.receive_text())
+            msg_type = message.get("type")
+            if msg_type == "error":
+                pytest.fail(f"收到协议错误：{message}")
+            if msg_type == "ui.request":
+                counts[message["permissionId"]] = counts.get(message["permissionId"], 0) + 1
+                if message["permissionId"] == "perm-dup-0001" and not answered:
+                    answered = True
+                    _send(
+                        ws,
+                        {
+                            "type": "ui.response",
+                            "id": "ui-dup-1",
+                            "projectId": project_id,
+                            "permissionId": message["permissionId"],
+                            "answer": _answer_for(message),
+                        },
+                    )
+                continue
+            if msg_type == "ui.resolved":
+                resolved.append(message)
+                continue
+            if msg_type == "turn.ended":
+                ended = message
+                break
+
+    assert counts.get("perm-dup-0001") == 1, f"同一 permissionId 被投递 {counts.get('perm-dup-0001')} 次"
+    assert all(count == 1 for count in counts.values()), f"permission 被重复投递：{counts}"
+    assert [item["permissionId"] for item in resolved].count("perm-dup-0001") <= 1
+    assert ended is not None and ended["status"] == "done"
+    # ui.resolved 与 turn.ended 的投递顺序不保证（都走同一广播队列），因此按"收到即校验"断言，
+    # 不把它当成本用例的前置条件；它保证了就一定会带上 answered 状态与对应用户操作 id。
+    for item in resolved:
+        assert item["status"] == "answered"
+        assert item["permissionId"] in counts

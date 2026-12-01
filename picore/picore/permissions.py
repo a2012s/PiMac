@@ -54,6 +54,29 @@ class PermissionRequest:
             data["closedReason"] = self.closed_reason
         return data
 
+    def to_resolved(self) -> dict[str, Any]:
+        """终态广播：同一 permissionId 只增量告知状态变化，绝不再投递一次 ``ui.request``。
+
+        早期实现把 ``to_dict()``（type 恒为 ``ui.request``）在"建卡"和"作答/关闭"时各广播
+        一次，客户端无法区分"新卡"与"状态更新"，只能靠 permissionId 去重兜住，多设备
+        场景下还会重复弹卡、重复自动作答并撞上 ``UI_REQUEST_CLOSED``。
+        """
+        data: dict[str, Any] = {
+            "type": "ui.resolved",
+            "id": self.permission_id,
+            "permissionId": self.permission_id,
+            "projectId": self.project_id,
+            "turnId": self.turn_id,
+            "messageId": self.message_id,
+            "status": self.status,
+            "resolvedAt": time.time(),
+        }
+        if self.answer is not None:
+            data["answer"] = self.answer
+        if self.closed_reason:
+            data["closedReason"] = self.closed_reason
+        return data
+
 
 class PermissionCenter:
     def __init__(
@@ -99,11 +122,20 @@ class PermissionCenter:
             raw_event=dict(raw_event or {}),
         )
         with self._lock:
+            existing = self._requests.get(request.permission_id)
+            if existing is not None:
+                # 同一 permissionId 重复到达（pi 重发 extension_ui_request）：保持既有卡片，
+                # 不再触发 on_open，避免同一张卡被投递多次。
+                return existing
             self._requests[request.permission_id] = request
         self._on_open(request)
         return request
 
     # ---- 查询 -----------------------------------------------------------
+    def find(self, permission_id: str) -> PermissionRequest | None:
+        with self._lock:
+            return self._requests.get(permission_id)
+
     def get(self, permission_id: str) -> PermissionRequest:
         with self._lock:
             request = self._requests.get(permission_id)

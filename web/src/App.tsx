@@ -30,24 +30,29 @@ export function App(): ReactElement {
   return (
     <div className="app">
       <header className="appbar">
-        <button type="button" className="icon-btn" aria-label="会话" onClick={() => appModel.openSessions(true)}>
+        <button type="button" className="icon-btn" aria-label="会话" data-testid="pi-sessions" onClick={() => appModel.openSessions(true)}>
           ☰
         </button>
         <div className="appbar-title">
           <span className="project-name ellipsis">{projectName}</span>
           <span className="session-name ellipsis">{activeSession?.title || (state.activeSessionId ? state.activeSessionId : '新会话')}</span>
         </div>
-        <span className={`status-dot ${state.status}`} title={STATUS_TEXT[state.status] ?? state.status} />
-        <button type="button" className="icon-btn" aria-label="文件" onClick={() => appModel.openFiles()}>
+        <span
+          className={`status-dot ${state.status}`}
+          data-testid="pi-status"
+          data-status={state.status}
+          title={STATUS_TEXT[state.status] ?? state.status}
+        />
+        <button type="button" className="icon-btn" aria-label="文件" data-testid="pi-files" onClick={() => appModel.openFiles()}>
           ▤
         </button>
-        <button type="button" className="icon-btn" aria-label="断开" onClick={() => appModel.disconnect()}>
+        <button type="button" className="icon-btn" aria-label="断开" data-testid="pi-disconnect" onClick={() => appModel.disconnect()}>
           ⏻
         </button>
       </header>
 
       {state.readonly ? (
-        <div className="banner readonly">只读模式：PiCore 以 readonly 启动，本端只能浏览，无法发起 prompt 或写入类操作。</div>
+        <div className="banner readonly" data-testid="pi-readonly-banner">只读模式：PiCore 以 readonly 启动，本端只能浏览，无法发起 prompt 或写入类操作。</div>
       ) : null}
 
       {state.status !== 'connected' ? (

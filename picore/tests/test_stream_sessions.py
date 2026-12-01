@@ -103,6 +103,31 @@ def test_aggregator_resend_for_last_seqs() -> None:
     assert all(part["seq"] > 2 for part in mapping["m2"]["deltas"])
 
 
+def test_aggregator_resend_only_fills_gap() -> None:
+    """补发语义：只补 lastSeq 之后的缺口，不从 lastSeq 重放；同 seq 由客户端幂等覆盖。"""
+    aggregator = StreamAggregator(interval_ms=0, max_chars=4)
+    deltas = _deltas(aggregator, "abcdefghijkl")
+    assert len(deltas) >= 3
+    last_seq = deltas[1]["seq"]
+    resent = aggregator.resend("p1", "t1", "m1", last_seq)
+    seqs = [item["seq"] for item in resent["deltas"]]
+    # 缺陷回归：修复前从 lastSeq 开始重放（seq >= lastSeq），客户端拼接后出现重复文本
+    assert last_seq not in seqs
+    assert seqs == list(range(last_seq + 1, deltas[-1]["seq"] + 1))
+    # fromSeq 回显客户端已连续到手的最大 seq，补发内容一律严格大于它
+    assert resent["fromSeq"] == last_seq
+    assert resent["truncated"] is False
+
+
+def test_aggregator_resend_marks_truncated_when_ring_lost_prefix() -> None:
+    """ring 淘汰过缺口之前的片段时必须置 truncated，让客户端知道开头补不回来。"""
+    aggregator = StreamAggregator(interval_ms=0, max_chars=4, ring_size=2)
+    _deltas(aggregator, "abcdefghijkl")
+    resent = aggregator.resend("p1", "t1", "m1", 0)
+    assert resent["truncated"] is True
+    assert resent["deltas"]
+
+
 def test_aggregator_reset() -> None:
     aggregator = StreamAggregator(interval_ms=10_000)
     aggregator.feed("p1", "t1", "m1", "abc")

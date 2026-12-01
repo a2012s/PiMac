@@ -157,6 +157,10 @@ public final class SessionStore: ObservableObject {
         let maxSeq = resend.deltas.map(\.seq).max() ?? known
         highestSeq[resend.messageId] = max(known, maxSeq)
         rebuildText(messageIndex, messageId: resend.messageId)
+        if resend.truncated {
+            // 服务端 ring 已淘汰缺口之前的片段：正文开头不可补齐，宁可提示也不静默残缺
+            PiLog.warn("补发不完整：messageId=\(resend.messageId) fromSeq=\(resend.fromSeq)", "session")
+        }
     }
 
     /// 每个 messageId 的 seq -> (kind, text) 台账，用于补发时精确重建。

@@ -95,10 +95,11 @@ export class SeqLedger {
   lastSeqMap(): Record<string, number> {
     const result: Record<string, number> = {};
     for (const [messageId, bucket] of this.chunks) {
+      // 必须是「从 1 起连续到手」的最大 seq，不能取最大值：
+      // 服务端 stream.py 的补发契约是 lastSeq < n 即表示 lastSeq+1..n 全缺，
+      // 若这里有洞却报最大值（如收到 1 和 3），seq=2 永远不会被补发，正文静默缺一段。
       let seq = 0;
-      for (const value of bucket.keys()) {
-        if (value > seq) seq = value;
-      }
+      while (bucket.has(seq + 1)) seq += 1;
       if (seq > 0) result[messageId] = seq;
     }
     return result;

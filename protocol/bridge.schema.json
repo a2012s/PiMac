@@ -34,7 +34,8 @@
     ],
     "ui": [
       "ui.request",
-      "ui.response"
+      "ui.response",
+      "ui.resolved"
     ],
     "event": [
       "event"
@@ -131,6 +132,9 @@
     },
     {
       "$ref": "#/$defs/uiResponse"
+    },
+    {
+      "$ref": "#/$defs/uiResolved"
     },
     {
       "$ref": "#/$defs/event"
@@ -1003,6 +1007,70 @@
         }
       }
     },
+    "uiResolved": {
+      "title": "权限/交互终态（服务端 → 客户端，同一 permissionId 只发一次 ui.request）",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "permissionId",
+        "status"
+      ],
+      "properties": {
+        "type": {
+          "const": "ui.resolved"
+        },
+        "permissionId": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "messageId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "answered",
+            "closed",
+            "expired"
+          ]
+        },
+        "answer": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": true
+        },
+        "closedReason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resolvedAt": {
+          "type": "number"
+        }
+      }
+    },
     "uiResponse": {
       "title": "权限/交互应答（客户端 → 服务端）",
       "allOf": [
@@ -1091,7 +1159,8 @@
       }
     },
     "streamResend": {
-      "title": "断点续传补发（fromSeq 之后的全部片段）",
+      "title": "断点续传补发（只补 fromSeq 之后的缺口）",
+      "description": "语义：fromSeq 是客户端已连续到手的最大 seq（= hello.lastSeq），服务端只返回 seq > fromSeq 的片段并按 seq 升序排列；同一 seq 的重叠内容由客户端幂等覆盖（不追加），因此补发与已到片段重叠也不会重复。truncated=true 表示 ring 已淘汰 fromSeq+1 之前的片段，开头无法补齐。",
       "allOf": [
         {
           "$ref": "#/$defs/envelope"
@@ -1118,7 +1187,12 @@
         },
         "fromSeq": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "客户端已连续到手（无缺口）的最大 seq；补发只包含 seq > fromSeq 的片段"
+        },
+        "truncated": {
+          "type": "boolean",
+          "description": "为 true 表示 ring 已淘汰缺口之前的片段，开头无法补齐"
         },
         "deltas": {
           "type": "array",

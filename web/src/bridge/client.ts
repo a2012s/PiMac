@@ -17,6 +17,9 @@ export interface BridgeHandlers {
   onFrame: (frame: ServerFrame) => void;
   onStatus: (status: ConnStatus, detail?: string) => void;
   lastSeq: () => Record<string, number>;
+  /** 断点续传必需的上下文：服务端只在 hello 带 projectId（+ turnId）时才补发缺口。 */
+  projectId: () => string | undefined;
+  turnId: () => string | undefined;
 }
 
 const HELLO_TIMEOUT_MS = 10_000;
@@ -34,6 +37,8 @@ function nextId(prefix: string): string {
 export class BridgeClient {
   private socket: WebSocket | null = null;
   private helloAcked = false;
+  /** 本次握手声明了 lastSeq，服务端应回 stream.resend 补发缺口。 */
+  private pendingResend = false;
   private manualClose = false;
   private attempt = 0;
   private reconnectTimer: number | null = null;
@@ -132,8 +137,10 @@ export class BridgeClient {
           this.helloTimer = null;
         }
         this.startHeartbeat();
-        this.handlers.onStatus('connected');
+        // 带 lastSeq 的重连由服务端回 stream.resend 补发缺口，横幅据此提示，避免"已连上但内容有洞"的错觉
+        this.handlers.onStatus('connected', this.pendingResend ? '已重连，正在按 lastSeq 补发缺口' : undefined);
       }
+      if (frame.type === 'stream.resend' || frame.type === 'stream.delta') this.pendingResend = false;
       this.handlers.onFrame(frame);
     };
 
@@ -154,15 +161,23 @@ export class BridgeClient {
 
   private sendHello(): void {
     const capabilities = { stream: true, ui: true, fs: true, session: true, turn: true, git: true };
-    this.send({
+    const lastSeq = this.handlers.lastSeq();
+    const projectId = this.handlers.projectId();
+    const turnId = this.handlers.turnId();
+    const hello: Record<string, unknown> = {
       type: 'hello',
       protocolVersion: '1.0',
       clientKind: 'pwa',
       clientVersion: 'pimac-web/1.0.0',
       deviceId: this.deviceId(),
       capabilities,
-      lastSeq: this.handlers.lastSeq(),
-    });
+      lastSeq,
+    };
+    // 只有真正有缺口上下文时才带上，避免新建连接凭空声明项目/轮次
+    if (projectId) hello.projectId = projectId;
+    if (turnId) hello.turnId = turnId;
+    this.pendingResend = Object.keys(lastSeq).length > 0 && Boolean(projectId);
+    this.send(hello);
   }
 
   private deviceId(): string {

@@ -46,6 +46,8 @@ export interface StreamResend extends Envelope {
   turnId: string;
   messageId: string;
   fromSeq: number;
+  /** ring 已淘汰缺口之前的片段：true 表示开头无法补齐。 */
+  truncated?: boolean;
   deltas: ResendDelta[];
 }
 
@@ -107,6 +109,19 @@ export interface UiRequest extends Envelope {
   payload: UiPayload;
   explain?: Record<string, unknown> | null;
   status?: string;
+}
+
+/** 权限卡终态：服务端对同一 permissionId 只发一次 ui.request，后续状态变化走 ui.resolved。 */
+export interface UiResolved extends Omit<Envelope, 'projectId'> {
+  type: 'ui.resolved';
+  permissionId: string;
+  projectId?: string | null;
+  turnId?: string | null;
+  messageId?: string | null;
+  status: 'answered' | 'closed' | 'expired' | string;
+  answer?: Record<string, unknown> | null;
+  closedReason?: string | null;
+  resolvedAt?: number;
 }
 
 export interface TurnStarted extends Envelope {
@@ -196,6 +211,7 @@ export type ServerFrame =
   | StreamDelta
   | StreamResend
   | UiRequest
+  | UiResolved
   | TurnStarted
   | TurnEnded
   | PiEvent

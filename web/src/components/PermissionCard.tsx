@@ -121,6 +121,7 @@ function SelectBody({ payload, permissionId, disabled }: { payload: SelectPayloa
               key={`${permissionId}-opt-${index}`}
               type="button"
               className={chosen ? 'option chosen' : 'option'}
+              data-testid={`pi-option-${index}`}
               disabled={disabled}
               onClick={() => toggle(index)}
             >
@@ -214,7 +215,10 @@ function InputBody({ payload, permissionId, disabled }: { payload: InputPayload;
 
 function EditorBody({ payload, permissionId, disabled }: { payload: EditorPayload; permissionId: string; disabled: boolean }): ReactElement {
   const [text, setText] = useState(payload.initialText ?? '');
-  const mono = payload.language !== 'plaintext' && payload.language !== 'markdown';
+  // language 缺省等价于 plaintext（下面那行提示就是这么写的），
+  // 否则同一张卡会出现"提示 plaintext、样式却是等宽代码体"的自相矛盾
+  const language = payload.language ?? 'plaintext';
+  const mono = language !== 'plaintext' && language !== 'markdown';
   return (
     <div className="permission-body">
       <textarea
@@ -225,7 +229,7 @@ function EditorBody({ payload, permissionId, disabled }: { payload: EditorPayloa
         onChange={(event) => setText(event.target.value)}
       />
       <p className="field-hint">
-        语言：{payload.language ?? 'plaintext'}
+        语言：{language}
         {payload.maxBytes ? ` · 上限 ${payload.maxBytes} 字节` : ''}
       </p>
       <button

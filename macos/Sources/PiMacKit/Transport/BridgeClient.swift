@@ -428,6 +428,11 @@ public actor BridgeClient {
                 continuation.yield(.unknown(type: "ui.request.unsupported"))
             }
 
+        case "ui.resolved":
+            if let resolved = try? decoder.decode(UiResolved.self, from: data) {
+                continuation.yield(.permissionResolved(resolved))
+            }
+
         case "result":
             if let result = try? decoder.decode(ResultMessage.self, from: data) {
                 if result.action == "prompt", let turnId = result.turnId {

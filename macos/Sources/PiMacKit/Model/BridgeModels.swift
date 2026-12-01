@@ -114,7 +114,40 @@ public struct StreamResend: Decodable, Sendable, Equatable {
     public let turnId: String
     public let messageId: String
     public let fromSeq: Int
+    /// 服务端 ring 已淘汰缺口之前的片段：`true` 表示开头无法补齐。
+    public let truncated: Bool
     public let deltas: [StreamChunk]
+
+    private enum CodingKeys: String, CodingKey {
+        case projectId, turnId, messageId, fromSeq, truncated, deltas
+    }
+
+    /// 供测试与本地构造使用；`truncated` 缺省为 false（老服务端不带该字段时等价）。
+    public init(
+        projectId: String,
+        turnId: String,
+        messageId: String,
+        fromSeq: Int,
+        truncated: Bool = false,
+        deltas: [StreamChunk],
+    ) {
+        self.projectId = projectId
+        self.turnId = turnId
+        self.messageId = messageId
+        self.fromSeq = fromSeq
+        self.truncated = truncated
+        self.deltas = deltas
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        projectId = try container.decode(String.self, forKey: .projectId)
+        turnId = try container.decode(String.self, forKey: .turnId)
+        messageId = try container.decode(String.self, forKey: .messageId)
+        fromSeq = try container.decode(Int.self, forKey: .fromSeq)
+        truncated = try container.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+        deltas = try container.decode([StreamChunk].self, forKey: .deltas)
+    }
 }
 
 // MARK: - 轮次

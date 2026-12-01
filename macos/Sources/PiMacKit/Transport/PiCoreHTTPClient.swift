@@ -113,6 +113,37 @@ public struct PiCoreHTTPClient: Sendable {
         _ = try await send(EmptyPayload.self, request: request(path: "api/sessions/\(sessionId)/delete", method: "POST", body: Data("{}".utf8)))
     }
 
+    // MARK: - API Key（B8）
+
+    /// 把钥匙串里的密钥推给 PiCore（服务端只驻留内存，不落盘）。
+    ///
+    /// 仅本机直连 + 有写权限时可用；跨机或带代理头会被服务端以 `PAIR_NOT_LOCAL` 拒绝。
+    @discardableResult
+    public func pushSecret(name: String, value: String) async throws -> SecretSummary {
+        let body = try JSONEncoder().encode(["name": name, "value": value])
+        let payload = try await send(
+            SecretMutationPayload.self,
+            request: request(path: "api/secrets", method: "PUT", body: body)
+        )
+        return SecretSummary(name: payload.name ?? name, masked: payload.masked, updatedAt: nil)
+    }
+
+    /// 查询服务端内存中的密钥清单（只有键名与尾 4 位掩码）。
+    public func secrets() async throws -> [SecretSummary] {
+        let payload = try await send(SecretsPayload.self, request: request(path: "api/secrets"))
+        return payload.items ?? []
+    }
+
+    /// 从服务端内存中移除一个密钥（不影响钥匙串，需本地自行清理）。
+    @discardableResult
+    public func deleteSecret(name: String) async throws -> Bool {
+        let payload = try await send(
+            SecretMutationPayload.self,
+            request: request(path: "api/secrets/\(name)", method: "DELETE")
+        )
+        return payload.deleted ?? false
+    }
+
     // MARK: - 文件
 
     public func listFiles(projectId: String, path: String = "", limit: Int = 500) async throws -> FileListPayload {

@@ -10,7 +10,10 @@ export function Composer(): ReactElement {
   const disabled = !state.activeProjectId || state.readonly;
 
   const submit = (): void => {
-    if (!text.trim() || disabled) return;
+    // streaming 中把按钮换成了"停止"，但 Enter 仍会走到这里：
+    // 一轮没结束时不允许再塞 prompt，否则服务端会把新请求当成打断/排队，
+    // 用户看到的却是"消息发出去了却没回应"。
+    if (streaming || !text.trim() || disabled) return;
     if (appModel.sendPrompt(text)) {
       setText('');
       textareaRef.current?.focus();
@@ -28,6 +31,7 @@ export function Composer(): ReactElement {
     <div className="composer">
       <textarea
         ref={textareaRef}
+        data-testid="pi-prompt"
         rows={2}
         value={text}
         disabled={disabled}
@@ -42,11 +46,11 @@ export function Composer(): ReactElement {
         onKeyDown={onKeyDown}
       />
       {streaming ? (
-        <button type="button" className="btn stop" onClick={() => appModel.abort()}>
+        <button type="button" className="btn stop" data-testid="pi-stop" onClick={() => appModel.abort()}>
           停止
         </button>
       ) : (
-        <button type="button" className="btn primary" disabled={disabled || !text.trim()} onClick={submit}>
+        <button type="button" className="btn primary" data-testid="pi-send" disabled={disabled || !text.trim()} onClick={submit}>
           发送
         </button>
       )}

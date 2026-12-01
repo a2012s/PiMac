@@ -36,6 +36,7 @@ import type {
   StreamKind,
   TranscriptEntry,
   UiRequest,
+  UiResolved,
 } from '../protocol';
 
 export interface ToolRun {
@@ -108,6 +109,7 @@ export interface AppState {
   filePreview: { path: string; text: string; mime: string; size: number; truncated: boolean } | null;
   changes: GitChange[];
   changesLoading: boolean;
+  changesError: string | null;
   diff: GitDiff | null;
   diffPath: string;
   diffLoading: boolean;
@@ -141,6 +143,7 @@ const initialState: AppState = {
   filePreview: null,
   changes: [],
   changesLoading: false,
+  changesError: null,
   diff: null,
   diffPath: '',
   diffLoading: false,
@@ -290,6 +293,8 @@ export class AppModel {
         }
       },
       lastSeq: () => this.ledger.lastSeqMap(),
+      projectId: () => this.state.activeProjectId || undefined,
+      turnId: () => this.state.streamingTurnId ?? undefined,
     });
     this.client = client;
     client.start();
@@ -350,16 +355,31 @@ export class AppModel {
         );
         this.turnMessageId.set(resend.turnId, resend.messageId);
         this.applyStream(resend.messageId, resend.turnId);
+        if (resend.truncated) {
+          // 服务端 ring 已淘汰缺口之前的片段：正文开头不可补齐，明确告知而不是静默残缺
+          console.warn(
+            `[pimac] 补发不完整：messageId=${resend.messageId} fromSeq=${resend.fromSeq}（服务端已淘汰更早片段）`,
+          );
+        }
         return;
       }
       case 'turn.started': {
         const started = frame as Extract<ServerFrame, { type: 'turn.started' }>;
         this.patch({ streamingTurnId: started.turnId, sending: true });
-        this.upsertAssistant(
-          `turn-${started.turnId}`,
-          (entry) => ({ ...entry, turnId: started.turnId, streaming: true }),
-          started.turnId,
+        // turn.started 可能晚于首个 stream.delta 到达（服务端先回 result 再推事件）：
+        // 此时本轮已有 assistant 条目，只标流式状态，不再新建占位条目（否则多出一条空气泡）。
+        const existing = this.state.entries.some(
+          (entry) => entry.role === 'assistant' && entry.turnId === started.turnId,
         );
+        if (existing) {
+          this.patch({
+            entries: this.state.entries.map((entry) =>
+              entry.role === 'assistant' && entry.turnId === started.turnId ? { ...entry, streaming: true } : entry,
+            ),
+          });
+          return;
+        }
+        this.upsertAssistant(`turn-${started.turnId}`, (entry) => ({ ...entry, streaming: true }), started.turnId);
         return;
       }
       case 'turn.ended': {
@@ -386,6 +406,13 @@ export class AppModel {
           permissions[request.permissionId] = { request };
           this.patch({ permissions });
         }
+        return;
+      }
+      case 'ui.resolved': {
+        // 服务端对同一 permissionId 只投递一次 ui.request；作答/关闭/超时都以终态通知，
+        // 这里只更新卡片状态，不新增卡片。
+        const resolved = frame as UiResolved;
+        this.resolvePermission(resolved);
         return;
       }
       case 'event': {
@@ -502,9 +529,15 @@ export class AppModel {
   }
 
   private upsertAssistant(messageId: string, update: (entry: ChatEntry) => ChatEntry, turnId?: string): void {
-    const index = this.state.entries.findIndex(
-      (entry) => entry.messageId === messageId || (turnId !== undefined && entry.turnId === turnId && entry.role === 'assistant' && !entry.messageId),
-    );
+    // 先按服务端 messageId 精确匹配；再匹配本轮「占位条目」——turn.started 先到时会建一条
+    // messageId 为 turn-<turnId> 的空 assistant 条目，等真实 messageId 的首个 delta 到达时必须
+    // 就地接管，否则会多出一条空气泡。注意只接管占位条目，同一轮里第二条真实 message 仍独立成条。
+    const placeholderId = turnId ? `turn-${turnId}` : undefined;
+    const index = this.state.entries.findIndex((entry) => {
+      if (entry.messageId === messageId) return true;
+      if (entry.role !== 'assistant' || turnId === undefined || entry.turnId !== turnId) return false;
+      return !entry.messageId || entry.messageId === placeholderId;
+    });
     if (index >= 0) {
       const entries = [...this.state.entries];
       entries[index] = update({ ...entries[index], messageId });
@@ -531,6 +564,24 @@ export class AppModel {
     const current = permissions[permissionId];
     if (!current) return;
     permissions[permissionId] = { ...current, answeredLabel: current.answeredLabel ?? '已提交' };
+    this.patch({ permissions });
+  }
+
+  /** 终态回写：已回答保留标签，关闭/超时给出原因（卡片置灰保留现场，不再可作答）。 */
+  private resolvePermission(resolved: UiResolved): void {
+    const current = this.state.permissions[resolved.permissionId];
+    if (!current) return;
+    const permissions = { ...this.state.permissions };
+    const reason =
+      resolved.status === 'expired'
+        ? '已超时，未作答'
+        : resolved.closedReason
+          ? `已关闭：${resolved.closedReason}`
+          : '已关闭';
+    permissions[resolved.permissionId] = {
+      ...current,
+      answeredLabel: current.answeredLabel ?? (resolved.status === 'answered' ? '已提交' : reason),
+    };
     this.patch({ permissions });
   }
 
@@ -741,13 +792,17 @@ export class AppModel {
     const connection = this.state.connection;
     const projectId = this.state.activeProjectId;
     if (!connection || !projectId) return;
-    this.patch({ changesLoading: true });
+    this.patch({ changesLoading: true, changesError: null });
     try {
       const changes = await fetchGitChanges(connection, projectId);
       this.patch({ changes, changesLoading: false });
     } catch (error) {
       this.patch({ changesLoading: false });
-      this.toast('error', `读取改动失败：${describeError(error)}`);
+      if (error instanceof ApiError && error.code === 'GIT_NOT_REPO') {
+        this.patch({ changes: [], diff: null, changesError: '该项目不是 git 仓库，Diff 不可用。' });
+      } else {
+        this.patch({ changesError: describeError(error) });
+      }
     }
   }
 
@@ -761,7 +816,7 @@ export class AppModel {
       this.patch({ diff, diffLoading: false });
     } catch (error) {
       this.patch({ diffLoading: false });
-      this.toast('error', `读取 diff 失败：${describeError(error)}`);
+      this.patch({ changesError: describeError(error) });
     }
   }
 
@@ -847,3 +902,20 @@ export class AppModel {
 }
 
 export const appModel = new AppModel();
+
+// 只读调试入口：e2e / 手动排查时可从控制台读取当前状态，不参与业务逻辑。
+if (typeof window !== 'undefined') {
+  (window as unknown as { pimac?: unknown }).pimac = {
+    state: () => appModel.getSnapshot(),
+    entries: () =>
+      appModel.getSnapshot().entries.map((entry) => ({
+        key: entry.key,
+        role: entry.role,
+        messageId: entry.messageId,
+        turnId: entry.turnId,
+        streaming: entry.streaming,
+        textLength: entry.text.length,
+        tools: entry.tools.length,
+      })),
+  };
+}

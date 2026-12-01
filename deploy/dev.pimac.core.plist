@@ -1,0 +1,94 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  PiMac 核心服务 launchd 定义（兜底方案）
+  =========================================
+
+  路径优先级（评审 B7）：
+    1) 首选 SMAppService（macOS 13+）：由 PiMac.app 通过
+       SMAppService.agent(plistName:) / SMAppService.mainApp 注册登录项，
+       由系统托管生命周期，用户可在「系统设置 > 通用 > 登录项」中看到并关闭。
+       这是面向终端用户的唯一推荐路径。
+    2) 兜底：用户显式选择「开机常驻」但应用未走 SMAppService 时，用本 plist 以
+       LaunchAgent 形式常驻 picore 核心服务。Swift 侧 SMAppService 注册已实现
+       （见 docs/REVIEW_FIXES.md B7，状态：已落地；本 plist 为兜底路径）。
+       注意：本 plist 只常驻 Python 核心服务，不替代 macOS 应用的登录项注册。
+
+  KeepAlive 语义（评审要求）：
+    必须使用 SuccessfulExit = false —— 进程「异常退出」时由 launchd 重新拉起，
+    「正常退出（exit 0）」时不重启。这样用户主动 `picore --print-token` 或命令行
+    停服不会被 launchd 立刻拉起，避免与手动操作互相打架。
+    禁止写成 KeepAlive = true（任何退出都重启）或 KeepAlive = { Crashed = true }
+    以外的宽松形式。
+
+  占位符：__REPO_ROOT__ 与 __HOME__ 需在安装前替换为绝对路径（launchd 不展开变量）。
+  渲染与安装（不要直接 cp 到 ~/Library/LaunchAgents）：
+
+      sed -e "s#__REPO_ROOT__#${REPO_ROOT}#g" \
+          -e "s#__HOME__#${HOME}#g" \
+          deploy/dev.pimac.core.plist > ~/Library/LaunchAgents/dev.pimac.core.plist
+      launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.pimac.core.plist
+      launchctl kickstart -k gui/$(id -u)/dev.pimac.core
+
+  卸载：
+      launchctl bootout gui/$(id -u)/dev.pimac.core
+
+  注意：本文件仅覆盖 Python 核心服务，不替代 macOS 应用的登录项注册；
+  也不负责 App 侧的 Dock 图标、通知权限等系统集成。
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>dev.pimac.core</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>__REPO_ROOT__/picore/.venv/bin/python</string>
+        <string>-m</string>
+        <string>picore</string>
+        <string>--host</string>
+        <string>127.0.0.1</string>
+        <string>--port</string>
+        <string>8787</string>
+        <string>--base-dir</string>
+        <string>__HOME__/Library/Application Support/PiMac</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>__REPO_ROOT__/picore</string>
+
+    <!-- 评审要求：只对异常退出重启，正常退出不重启 -->
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <!-- 重启节流：避免崩溃循环打满 CPU -->
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <key>ProcessType</key>
+    <string>Interactive</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+        <!-- 如需受限注入模型密钥，只在环境变量里出现，不写入状态文件（评审 B8） -->
+        <!-- <key>ANTHROPIC_API_KEY</key> -->
+        <!-- <string>sk-...</string> -->
+    </dict>
+
+    <key>StandardOutPath</key>
+    <string>__HOME__/Library/Logs/pimac-core.out.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>__HOME__/Library/Logs/pimac-core.err.log</string>
+</dict>
+</plist>

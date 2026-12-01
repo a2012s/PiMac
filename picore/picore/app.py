@@ -23,6 +23,7 @@ from .errors import PimacError
 from .pairing import PairingManager
 from .permissions import PermissionCenter, PermissionRequest
 from .rpc.supervisor import Supervisor
+from .secrets import SecretStore, collect_from_env
 from .sessions import SessionStore
 from .stream import StreamAggregator
 from .workspace import WorkspaceService, ensure_git_available
@@ -76,6 +77,11 @@ class Engine:
         if self.settings.token:
             self.audit.add_secret(self.settings.token)
 
+        # B8：API Key 只在内存（来源是 macOS 客户端 Keychain 的推送），重启即失效。
+        self.secrets = SecretStore(collect_from_env(self.settings._env))  # noqa: SLF001 - 受限白名单
+        for value in self.secrets.values():
+            self.audit.add_secret(value)
+
         self.devices = DeviceRegistry(self.state)
         self.pairing = PairingManager(
             self.devices,
@@ -98,6 +104,7 @@ class Engine:
             stream=self.stream,
             permissions=self.permissions,
             publish=self.connections.broadcast,
+            secrets=self.secrets,
         )
         self.workspace = WorkspaceService(
             self.audit,
@@ -191,9 +198,61 @@ class Engine:
         return ids
 
     def _on_permission_close(self, request: PermissionRequest, reason: str) -> None:
-        payload = request.to_dict()
-        payload["closedReason"] = reason
-        self.connections.broadcast(payload)
+        # 关闭/超时同样只广播 ui.resolved 终态；不得再发 ui.request。
+        self.connections.broadcast(request.to_resolved())
+
+    # ---- API Key（B8） ---------------------------------------------------
+    def store_secret(self, name: str, value: str, *, actor: str = "picore") -> dict[str, Any]:
+        """写入一个白名单 API Key：只进内存，审计只记键名与结果。"""
+        try:
+            key = self.secrets.set(name, value)
+        except PimacError as exc:
+            self.audit.record(
+                actor=actor,
+                action="secret.set",
+                argv=["secrets", "set"],
+                result="error",
+                error=exc.code.value,
+                detail={"name": (name or "").strip()[:64]},
+            )
+            raise
+        # 值注册进脱敏表：即使别处误记，也不会出现明文。
+        self.audit.add_secret(value)
+        self.audit.record(
+            actor=actor,
+            action="secret.set",
+            argv=["secrets", "set", key],
+            result="ok",
+            detail={"name": key},
+        )
+        return {"name": key, "masked": self.secrets.masked_hint(key)}
+
+    def remove_secret(self, name: str, *, actor: str = "picore") -> dict[str, Any]:
+        try:
+            existed = self.secrets.delete(name)
+        except PimacError as exc:
+            self.audit.record(
+                actor=actor,
+                action="secret.delete",
+                argv=["secrets", "delete"],
+                result="error",
+                error=exc.code.value,
+                detail={"name": (name or "").strip()[:64]},
+            )
+            raise
+        key = (name or "").strip()
+        self.audit.record(
+            actor=actor,
+            action="secret.delete",
+            argv=["secrets", "delete", key],
+            result="ok",
+            detail={"name": key, "existed": existed},
+        )
+        return {"name": key, "deleted": existed}
+
+    def secret_snapshot(self) -> list[dict[str, Any]]:
+        """对外清单：键名 + 尾 4 位掩码，绝不含明文。"""
+        return self.secrets.snapshot()
 
     def _pi_argv_prefix(self) -> list[str] | None:
         """去掉 ``--mode rpc`` 的启动前缀；解析失败返回 None（不抛异常）。"""

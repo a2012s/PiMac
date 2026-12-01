@@ -68,6 +68,26 @@ class WorktreeRemoveBody(BaseModel):
     path: str
 
 
+class SecretBody(BaseModel):
+    """API Key 上送体：字段刻意不加长度/正则约束。
+
+    ``RequestValidationError`` 的详情会回显 ``input``，若在这里加约束，校验失败时
+    明文就会被回显。校验统一放在 ``SecretStore``（错误信息只带键名）。
+    """
+
+    name: str
+    value: str
+
+
+def _secret_actor(context: AuthContext) -> str:
+    """审计主体标识：设备 id 优先，其次 token 来源，绝不记录 token 明文。"""
+    if context.device_id:
+        return f"device:{context.device_id}"
+    if context.token_source:
+        return f"token:{context.token_source}"
+    return "mac"
+
+
 def create_http_router(engine) -> APIRouter:
     router = APIRouter(prefix="/api")
     settings = engine.settings
@@ -346,6 +366,35 @@ def create_http_router(engine) -> APIRouter:
     @router.post("/translate")
     def translate(body: TranslateBody, context: AuthContext = Depends(auth)) -> dict[str, Any]:
         return translate_command(body.command)
+
+    # ---- API Key（评审修正 B8：只存引用 + 受限注入）--------------------
+    @router.put("/secrets")
+    def put_secret(
+        request: Request,
+        body: SecretBody,
+        context: AuthContext = Depends(auth),
+    ) -> dict[str, Any]:
+        # 双闸门：token 认证（依赖注入）+ 必须本机直连（任一代理头即拒绝）
+        require_local(request, settings)
+        require_writable(context)
+        return engine.store_secret(body.name, body.value, actor=_secret_actor(context))
+
+    @router.get("/secrets")
+    def list_secrets(request: Request, context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        require_local(request, settings)
+        # 只回键名 + 尾 4 位掩码，永不回明文
+        items = engine.secret_snapshot()
+        return {"items": items, "count": len(items)}
+
+    @router.delete("/secrets/{name}")
+    def delete_secret(
+        name: str,
+        request: Request,
+        context: AuthContext = Depends(auth),
+    ) -> dict[str, Any]:
+        require_local(request, settings)
+        require_writable(context)
+        return engine.remove_secret(name, actor=_secret_actor(context))
 
     return router
 

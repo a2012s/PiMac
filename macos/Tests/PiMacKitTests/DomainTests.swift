@@ -118,6 +118,67 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertEqual(store.resendCount, 1)
     }
 
+    /// 补发语义：只补缺口、同 seq 幂等覆盖，最终正文长度必须等于按 seq 去重后的长度。
+    func testResendGapOnlyKeepsTextLengthEqualToDeduped() {
+        let store = SessionStore()
+        store.startTurn(TurnStarted(projectId: "p1", turnId: "t1", sessionId: nil, messageId: nil, startedAt: nil))
+        store.accept(delta(1, "好的，我先看一下仓库"))
+        store.accept(delta(2, "的当前状态"))
+
+        // 服务端按 fromSeq=2 补发 seq 3..5，且第 4 条与本地未持有内容无关，不得重复拼接
+        store.apply(
+            StreamResend(
+                projectId: "p1",
+                turnId: "t1",
+                messageId: "m1",
+                fromSeq: 2,
+                deltas: [
+                    StreamChunk(seq: 3, text: "，然后给出", kind: "text"),
+                    StreamChunk(seq: 4, text: "最小改动方案。", kind: "text"),
+                    StreamChunk(seq: 5, text: "全部完成。", kind: "text"),
+                ]
+            )
+        )
+        // 再次补发同样的 seq（服务端重放/重连抖动）：同 seq 覆盖写，不能变长
+        store.apply(
+            StreamResend(
+                projectId: "p1",
+                turnId: "t1",
+                messageId: "m1",
+                fromSeq: 2,
+                truncated: true,
+                deltas: [
+                    StreamChunk(seq: 3, text: "，然后给出", kind: "text"),
+                    StreamChunk(seq: 4, text: "最小改动方案。", kind: "text"),
+                    StreamChunk(seq: 5, text: "全部完成。", kind: "text"),
+                ]
+            )
+        )
+
+        XCTAssertEqual(store.messages.last?.text, "好的，我先看一下仓库的当前状态，然后给出最小改动方案。全部完成。")
+        XCTAssertEqual(store.messages.last?.text.count, 32)
+        XCTAssertEqual(store.resendCount, 2)
+    }
+
+    /// 服务端补发的 truncated 字段要能被解码，缺省时为 false（兼容老服务端）。
+    func testStreamResendDecodesTruncatedFlag() throws {
+        let json = """
+        {"type":"stream.resend","id":"f1","projectId":"p1","turnId":"t1","messageId":"m1","fromSeq":2,
+         "truncated":true,
+         "deltas":[{"seq":3,"text":"C","kind":"text"}]}
+        """
+        let resend = try JSONDecoder().decode(StreamResend.self, from: Data(json.utf8))
+        XCTAssertTrue(resend.truncated)
+        XCTAssertEqual(resend.deltas.count, 1)
+
+        let legacy = """
+        {"type":"stream.resend","id":"f2","projectId":"p1","turnId":"t1","messageId":"m1","fromSeq":2,
+         "deltas":[]}
+        """
+        let old = try JSONDecoder().decode(StreamResend.self, from: Data(legacy.utf8))
+        XCTAssertFalse(old.truncated)
+    }
+
     /// 回归：同一 permissionId 重复投递只挂一次，且工具/权限事件不会串到别的轮次消息上。
     func testPermissionAttachedOnceAndNotLeakedIntoOtherTurns() throws {
         let store = SessionStore()

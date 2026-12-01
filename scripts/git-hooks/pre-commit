@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# 秒级门禁：只查本次改动，全量回归留给 CI
+set -uo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+node scripts/check-arch.mjs --diff || {
+  echo "✗ 架构约束被打破。见 AGENTS.md 前五条；改代码而不是改规则。"; exit 1; }
+node scripts/check-baseline-growth.mjs || exit 1
+
+if command -v semgrep >/dev/null 2>&1; then
+  semgrep --config semgrep/pi-guard.yml --severity ERROR --error --quiet || {
+    echo "✗ 安全规则命中（只报 ERROR 级）。判据见 semgrep/pi-guard.yml 每条 message。"; exit 1; }
+fi
+
+# 改了 web 就顺手类型检查（tsc 约 1s，值得）
+if git diff --cached --name-only | grep -q '^web/'; then
+  ( cd web && npx tsc --noEmit ) || exit 1
+  # 31 个单测约 1.3s，比"到 CI 才发现"便宜
+  ( cd web && npx vitest run --reporter=dot ) >/dev/null || {
+    echo "✗ web 单测失败：cd web && npx vitest run"; exit 1; }
+fi

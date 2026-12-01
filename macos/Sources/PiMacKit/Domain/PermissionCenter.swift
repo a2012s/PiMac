@@ -98,6 +98,27 @@ public final class PermissionCenter: ObservableObject {
         for request in requests { open(request) }
     }
 
+    /// 服务端广播的终态（`ui.resolved`）：把卡片置为 answered/closed/expired。
+    ///
+    /// 这是"卡片状态变化"的唯一权威来源；`ui.request` 只负责首次建卡，
+    /// 因此不再需要依赖重复投递去推断状态。
+    public func resolve(_ resolved: UiResolved) {
+        guard let index = cards.firstIndex(where: { $0.request.permissionId == resolved.permissionId }) else { return }
+        guard cards[index].isPending else { return }
+        switch resolved.status {
+        case "answered":
+            cards[index].state = .answered
+            cards[index].answeredLabel = cards[index].answeredLabel ?? "已由其他端作答"
+        case "expired":
+            cards[index].state = .expired
+            cards[index].answeredLabel = "已超时，未作答"
+        default:
+            cards[index].state = .closed
+            cards[index].answeredLabel = resolved.closedReason.map { "已关闭：\($0)" } ?? "已关闭"
+        }
+        cancelExpiry(resolved.permissionId)
+    }
+
     /// 轮次结束时把该轮所有未决卡片收掉（服务端已经 close，客户端不再展示为待处理）。
     public func closeTurn(turnId: String?, reason: String = "轮次结束") {
         for index in cards.indices where cards[index].isPending {

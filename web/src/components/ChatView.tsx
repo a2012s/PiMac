@@ -107,7 +107,12 @@ export function ChatView(): ReactElement {
     }
   }, [state.entries.length, lastText, state.streamingTurnId]);
 
-  const pending = Object.values(state.permissions).filter((item: PermissionState) => !item.answeredLabel);
+  // 待办卡片常驻；已作答的卡片保留到本轮流式结束，给用户一个「已提交」的回执。
+  const pending = Object.values(state.permissions)
+    .filter((item: PermissionState) =>
+      !item.answeredLabel || (Boolean(state.streamingTurnId) && item.request.turnId === state.streamingTurnId),
+    )
+    .sort((left, right) => (left.request.createdAt ?? 0) - (right.request.createdAt ?? 0));
 
   return (
     <div className="chat-scroll" ref={scrollerRef}>

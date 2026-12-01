@@ -269,6 +269,45 @@ public struct UiRequest: Decodable, Sendable, Equatable {
     }
 }
 
+/// 权限卡终态（`ui.resolved`）。
+///
+/// 服务端对同一 `permissionId` 只投递一次 `ui.request`，作答/关闭/超时统一走本帧，
+/// 客户端据此把卡片置为终态，不再靠"重复 ui.request"去推断状态变化。
+public struct UiResolved: Decodable, Sendable, Equatable {
+    public let permissionId: String
+    public let projectId: String?
+    public let turnId: String?
+    public let messageId: String?
+    public let status: String
+    public let closedReason: String?
+    public let resolvedAt: Double?
+
+    public var isAnswered: Bool { status == "answered" }
+    public var isExpired: Bool { status == "expired" }
+
+    private enum CodingKeys: String, CodingKey {
+        case permissionId, projectId, turnId, messageId, status, closedReason, resolvedAt
+    }
+
+    public init(
+        permissionId: String,
+        projectId: String? = nil,
+        turnId: String? = nil,
+        messageId: String? = nil,
+        status: String,
+        closedReason: String? = nil,
+        resolvedAt: Double? = nil
+    ) {
+        self.permissionId = permissionId
+        self.projectId = projectId
+        self.turnId = turnId
+        self.messageId = messageId
+        self.status = status
+        self.closedReason = closedReason
+        self.resolvedAt = resolvedAt
+    }
+}
+
 // MARK: - 用户决定
 
 public enum PermissionDecision: Sendable, Equatable {

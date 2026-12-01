@@ -1,0 +1,286 @@
+{
+  "$comment": "由 scripts/gen-protocol-fixtures.mjs 依据 protocol/bridge.schema.json 生成，请勿手改；macos / picore / web 三端共用本文件。",
+  "schema": "protocol/bridge.schema.json",
+  "protocolVersion": "1.0",
+  "fixtureCount": 37,
+  "fixtures": {
+    "hello": {
+      "type": "hello",
+      "id": "fx-msg-0001",
+      "protocolVersion": "1.0",
+      "clientKind": "mac"
+    },
+    "hello.ack": {
+      "type": "hello.ack",
+      "id": "fx-msg-0001",
+      "protocolVersion": "1.0",
+      "serverVersion": "0.0.0-fixture",
+      "mode": "full",
+      "capabilities": {
+        "session": true,
+        "turn": true,
+        "stream": true,
+        "ui": true
+      }
+    },
+    "ping": {
+      "type": "ping",
+      "id": "fx-msg-0001"
+    },
+    "pong": {
+      "type": "pong",
+      "id": "fx-msg-0001"
+    },
+    "error": {
+      "type": "error",
+      "id": "fx-msg-0001",
+      "error": {
+        "code": "AGENT_BUSY",
+        "message": "fixture message"
+      }
+    },
+    "prompt": {
+      "type": "prompt",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001",
+      "text": "fixture text"
+    },
+    "steer": {
+      "type": "steer",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001",
+      "text": "fixture text"
+    },
+    "abort": {
+      "type": "abort",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001"
+    },
+    "get_messages": {
+      "type": "get_messages",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001"
+    },
+    "new_session": {
+      "type": "new_session",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001"
+    },
+    "switch_session": {
+      "type": "switch_session",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001",
+      "sessionId": "fx-session-0001"
+    },
+    "compact": {
+      "type": "compact",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001"
+    },
+    "stream.delta": {
+      "type": "stream.delta",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001",
+      "turnId": "fx-turn-0001",
+      "messageId": "fx-message-0001",
+      "seq": 1,
+      "text": "fixture text",
+      "kind": "text"
+    },
+    "stream.resend": {
+      "type": "stream.resend",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001",
+      "turnId": "fx-turn-0001",
+      "messageId": "fx-message-0001",
+      "fromSeq": 0,
+      "deltas": [
+        {
+          "seq": 1,
+          "text": "fixture text",
+          "kind": "text"
+        }
+      ]
+    },
+    "turn.started": {
+      "type": "turn.started",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001",
+      "turnId": "fx-turn-0001"
+    },
+    "turn.ended": {
+      "type": "turn.ended",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001",
+      "turnId": "fx-turn-0001",
+      "status": "done"
+    },
+    "session.created": {
+      "type": "session.created",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001",
+      "sessionId": "fx-session-0001"
+    },
+    "session.switched": {
+      "type": "session.switched",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001",
+      "sessionId": "fx-session-0001"
+    },
+    "session.compacted": {
+      "type": "session.compacted",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001"
+    },
+    "session.deleted": {
+      "type": "session.deleted",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001",
+      "sessionId": "fx-session-0001"
+    },
+    "session.list": {
+      "type": "session.list",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001",
+      "sessions": [
+        {
+          "sessionId": "fx-session-0001",
+          "path": "/tmp/pimac-fixture",
+          "title": "fixture title"
+        }
+      ]
+    },
+    "messages.result": {
+      "type": "messages.result",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001",
+      "messages": [
+        {}
+      ]
+    },
+    "ui.request": {
+      "type": "ui.request",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001",
+      "permissionId": "fx-permission-0001",
+      "createdAt": 1,
+      "deadlineAt": 1,
+      "payload": {
+        "kind": "select",
+        "title": "fixture title",
+        "options": [
+          {
+            "value": "fixture-value",
+            "label": "fixture-label"
+          }
+        ]
+      }
+    },
+    "ui.request/confirm": {
+      "type": "ui.request",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001",
+      "permissionId": "fx-permission-0001",
+      "createdAt": 1,
+      "deadlineAt": 1,
+      "payload": {
+        "kind": "confirm",
+        "title": "fixture title"
+      }
+    },
+    "ui.request/input": {
+      "type": "ui.request",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001",
+      "permissionId": "fx-permission-0001",
+      "createdAt": 1,
+      "deadlineAt": 1,
+      "payload": {
+        "kind": "input",
+        "title": "fixture title"
+      }
+    },
+    "ui.request/editor": {
+      "type": "ui.request",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001",
+      "permissionId": "fx-permission-0001",
+      "createdAt": 1,
+      "deadlineAt": 1,
+      "payload": {
+        "kind": "editor",
+        "title": "fixture title"
+      }
+    },
+    "ui.response": {
+      "type": "ui.response",
+      "id": "fx-msg-0001",
+      "permissionId": "fx-permission-0001"
+    },
+    "ui.resolved": {
+      "type": "ui.resolved",
+      "id": "fx-msg-0001",
+      "permissionId": "fx-permission-0001",
+      "status": "answered"
+    },
+    "event": {
+      "type": "event",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001",
+      "event": "agent_start"
+    },
+    "fs.list.result": {
+      "type": "fs.list.result",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001",
+      "path": "/tmp/pimac-fixture",
+      "entries": [
+        {
+          "name": "fixture-name",
+          "kind": "file"
+        }
+      ]
+    },
+    "fs.file.result": {
+      "type": "fs.file.result",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001",
+      "path": "/tmp/pimac-fixture",
+      "mimeType": "application/json",
+      "size": 1
+    },
+    "cfg.updated": {
+      "type": "cfg.updated",
+      "id": "fx-msg-0001",
+      "key": "fixture.key",
+      "value": "fixture"
+    },
+    "sys.health": {
+      "type": "sys.health",
+      "id": "fx-msg-0001",
+      "ok": true,
+      "serverVersion": "0.0.0-fixture",
+      "mode": "full"
+    },
+    "pair.approve": {
+      "type": "pair.approve",
+      "id": "fx-msg-0001",
+      "pairingId": "fx-pairing-0001"
+    },
+    "result": {
+      "type": "result",
+      "id": "fx-msg-0001"
+    },
+    "pair.pending": {
+      "type": "pair.pending",
+      "id": "fx-msg-0001",
+      "pairingId": "fx-pairing-0001"
+    },
+    "pair.approved": {
+      "type": "pair.approved",
+      "id": "fx-msg-0001",
+      "pairingId": "fx-pairing-0001",
+      "deviceId": "fx-device-0001"
+    }
+  }
+}

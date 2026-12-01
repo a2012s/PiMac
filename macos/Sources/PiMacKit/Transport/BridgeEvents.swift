@@ -55,6 +55,7 @@ public enum BridgeEvent: Sendable {
     case turnStarted(TurnStarted)
     case turnEnded(TurnEnded)
     case permissionRequest(UiRequest)
+    case permissionResolved(UiResolved)
     case result(ResultMessage)
     case event(EventMessage)
     case sessionChanged(projectId: String?, sessionId: String)

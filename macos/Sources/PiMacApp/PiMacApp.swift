@@ -45,6 +45,13 @@ struct PiMacMain: App {
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
             }
+
+            CommandGroup(after: .appSettings) {
+                Button("设置…") {
+                    model.showSettings = true
+                }
+                .keyboardShortcut(",", modifiers: .command)
+            }
         }
     }
 }

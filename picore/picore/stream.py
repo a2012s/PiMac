@@ -158,7 +158,17 @@ class StreamAggregator:
         *,
         limit: int = 1000,
     ) -> dict[str, Any]:
-        """断点续传：返回 lastSeq 之后的全部片段。"""
+        """断点续传：只补 `lastSeq` 之后的缺口，同 seq 由客户端幂等覆盖。
+
+        语义三条（客户端与 PiCore 共同遵守）：
+        1. `lastSeq` 是客户端**连续到手**的最大 seq（不是最大值），因此 `lastSeq < n`
+           表示 `lastSeq+1..n` 全部缺失，服务端只需从 `lastSeq+1` 起按 seq 升序给；
+        2. 客户端对同 seq 覆盖写、不追加，故即使补发与已到片段重叠也不会重复；
+        3. ring 若已淘汰早于缺口的片段（`ring[0].seq > lastSeq+1`），`truncated=True`
+           明示"开头缺失、无法补齐"，避免客户端以为拿到了完整正文。
+        """
+        next_seq = last_seq + 1
+        truncated = False
         with self._lock:
             state = self._states.get((project_id, turn_id, message_id))
             if state is None:
@@ -167,8 +177,10 @@ class StreamAggregator:
                 deltas = [
                     {"seq": item["seq"], "text": item["text"], "kind": item["kind"]}
                     for item in state.ring
-                    if item["seq"] > last_seq
+                    if item["seq"] >= next_seq
                 ][:limit]
+                if state.ring and state.ring[0]["seq"] > next_seq:
+                    truncated = True
         return {
             "type": "stream.resend",
             "id": uuid.uuid4().hex,
@@ -176,6 +188,7 @@ class StreamAggregator:
             "turnId": turn_id,
             "messageId": message_id,
             "fromSeq": last_seq,
+            "truncated": truncated,
             "deltas": deltas,
         }
 

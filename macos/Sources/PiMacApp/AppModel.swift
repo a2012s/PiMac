@@ -30,9 +30,28 @@ public final class AppModel: ObservableObject {
     /// 正在发送中（防双击重复提交）。
     @Published public var isSendingPrompt: Bool = false
     @Published public var showCommandPalette = false
+    @Published public var showSettings = false
     @Published public var detailTab: DetailTab = .conversation
     @Published public var sidebarSelection: String?
     @Published public var toast: String?
+
+    // MARK: - API Key（B8）
+
+    /// 钥匙串仓库：密钥只存本机引用，值不写配置文件、不进日志。
+    public let keychain = KeychainStore()
+    /// 设置界面展示用的密钥状态（键名 + 掩码，从不含明文）。
+    @Published public private(set) var apiKeyStatuses: [APIKeyStatus] = []
+    /// 最近一次与服务端同步密钥的错误（仅错误码/文案，不含值）。
+    @Published public private(set) var secretsSyncError: String?
+
+    // MARK: - 登录项（B7：SMAppService 优先，launchd plist 兜底）
+
+    /// 登录项是否已生效（`SMAppService.mainApp.status == .enabled`）。
+    @Published public private(set) var launchAtLoginEnabled = false
+    /// 是否需要用户在「系统设置 > 通用 > 登录项」里批准。
+    @Published public private(set) var launchAtLoginNeedsApproval = false
+    /// 最近一次状态说明 / 失败原因（含 launchd 兜底指引），界面原样展示，禁止静默失败。
+    @Published public private(set) var launchAtLoginDetail: String?
 
     public enum DetailTab: String, CaseIterable, Identifiable {
         case conversation
@@ -58,6 +77,8 @@ public final class AppModel: ObservableObject {
         }
     }
 
+    /// 登录项控制器（ServiceManagement 调用只在这里，状态映射到上面的 `@Published`）。
+    private let loginItem = LoginItemController()
     private var bridge: BridgeClient?
     private var http: PiCoreHTTPClient?
     private var eventTask: Task<Void, Never>?
@@ -102,6 +123,8 @@ public final class AppModel: ObservableObject {
 
             await client.start()
             await refreshAll()
+            // 连接成功后才推送钥匙串里的密钥：PiCore 只在内存持有，重启即丢。
+            await syncSecrets()
             bootstrapError = nil
         } catch {
             bootstrapError = WorkspaceStore.describe(error)
@@ -129,6 +152,9 @@ public final class AppModel: ObservableObject {
                 self.serverVersion = serverVersion
                 self.protocolVersion = protocolVersion
                 Task { await refreshAll() }
+                // 重连/首次就绪后补推密钥：PiCore 重启会丢掉内存里的 Key，
+                // 只有钥匙串是持久来源。
+                Task { await self.syncSecrets() }
                 scheduleAutoPromptIfNeeded()
             }
 
@@ -163,8 +189,8 @@ public final class AppModel: ObservableObject {
             }
 
         case .permissionRequest(let request):
-            // on_open 与 deliver 会对同一 permissionId 各发一次 ui.request：只有第一次真正
-            // 入列，第二次直接忽略，否则会出现重复作答并触发 UI_REQUEST_CLOSED。
+            // 服务端已保证同一 permissionId 只投递一次 ui.request；这里仍按 permissionId
+            // 去重，避免重连补投导致重复作答。
             let alreadyTracked = permissions.cards.contains { $0.request.permissionId == request.permissionId }
             permissions.open(request)
             sessions.attachPermission(request)
@@ -180,6 +206,10 @@ public final class AppModel: ObservableObject {
                     }
                 }
             }
+
+        case .permissionResolved(let resolved):
+            permissions.resolve(resolved)
+            PiLog.info("权限卡终态：\(resolved.permissionId) status=\(resolved.status)", "app")
 
         case .messages(let result):
             // 只接受当前会话的转录：get_messages 的返回可能晚于用户切换会话到达，
@@ -253,6 +283,154 @@ public final class AppModel: ObservableObject {
             return nil
         }
         return await permissions.submit(permissionId: permissionId, decision: decision)
+    }
+
+    // MARK: - API Key（B8：钥匙串引用 + 受限注入）
+
+    /// 界面预置的键名（仍可用自定义输入框填白名单变体）。
+    public static let knownAPIKeyNames = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
+
+    /// 连接成功 / 重连后把钥匙串里已有的密钥推给 PiCore，并刷新掩码状态。
+    public func syncSecrets() async {
+        guard let http else { return }
+        var pushed = 0
+        for name in keychain.listKeys() {
+            guard let value = keychain.load(name: name) else { continue }
+            do {
+                _ = try await http.pushSecret(name: name, value: value)
+                pushed += 1
+            } catch {
+                let failure = (error as? BridgeFailure) ?? BridgeFailure(code: "SECRET_PUSH_FAILED", message: error.localizedDescription)
+                // 只记键名与错误码，绝不记值。
+                PiLog.warn("密钥推送失败：\(name) \(failure.code)", "app")
+                secretsSyncError = "\(name) 推送失败：\(failure.errorDescription ?? failure.code)"
+            }
+        }
+        if pushed > 0 {
+            PiLog.info("已推送 \(pushed) 个密钥到 PiCore（键名：\(keychain.listKeys().joined(separator: ",")))", "app")
+        }
+        await refreshSecretStatuses()
+    }
+
+    /// 只刷新状态（不动钥匙串）：合并本地键名与服务端返回的掩码。
+    public func refreshSecretStatuses() async {
+        var serverItems: [SecretSummary] = []
+        if let http {
+            do {
+                serverItems = try await http.secrets()
+                secretsSyncError = nil
+            } catch {
+                let failure = (error as? BridgeFailure) ?? BridgeFailure(code: "SECRET_LIST_FAILED", message: error.localizedDescription)
+                secretsSyncError = failure.errorDescription
+            }
+        }
+        let localKeys = Set(keychain.listKeys())
+        let serverNames = Set(serverItems.map(\.name))
+        let names = localKeys.union(serverNames).union(Self.knownAPIKeyNames).sorted()
+        apiKeyStatuses = names.map { name in
+            APIKeyStatus(
+                name: name,
+                inKeychain: localKeys.contains(name),
+                onServer: serverNames.contains(name),
+                masked: serverItems.first { $0.name == name }?.masked
+            )
+        }
+    }
+
+    /// 录入 API Key：先写钥匙串（唯一持久位置），再推给 PiCore 内存。
+    /// - Returns: 失败文案；成功返回 nil。
+    public func saveAPIKey(name rawName: String, value: String) async -> String? {
+        let name = APIKeyNames.normalize(rawName)
+        guard APIKeyNames.isAllowed(name) else {
+            return "键名不在白名单内：只允许 ANTHROPIC_API_KEY / OPENAI_API_KEY 及同前缀 _API_KEY 变体。"
+        }
+        guard !value.isEmpty else { return "密钥不能为空。" }
+
+        let outcome = keychain.save(name: name, value: value)
+        guard outcome.isSuccess else {
+            let reason = outcome.degradedReason ?? "钥匙串写入失败。"
+            PiLog.warn("钥匙串写入失败：\(name) status=\(outcome.status)", "app")
+            return reason
+        }
+
+        if let http {
+            do {
+                _ = try await http.pushSecret(name: name, value: value)
+            } catch {
+                let failure = (error as? BridgeFailure) ?? BridgeFailure(code: "SECRET_PUSH_FAILED", message: error.localizedDescription)
+                secretsSyncError = failure.errorDescription
+                await refreshSecretStatuses()
+                return "已存入钥匙串，但推送到 PiCore 失败：\(failure.errorDescription ?? failure.code)"
+            }
+        }
+        await refreshSecretStatuses()
+        secretsSyncError = nil
+        return nil
+    }
+
+    /// 清除 API Key：本地钥匙串与服务端内存都清掉（服务端只清内存，不影响磁盘）。
+    public func deleteAPIKey(name rawName: String) async -> String? {
+        let name = APIKeyNames.normalize(rawName)
+        guard APIKeyNames.isAllowed(name) else { return "键名不在白名单内。" }
+
+        let outcome = keychain.delete(name: name)
+        if let http {
+            do {
+                _ = try await http.deleteSecret(name: name)
+            } catch {
+                let failure = (error as? BridgeFailure) ?? BridgeFailure(code: "SECRET_DELETE_FAILED", message: error.localizedDescription)
+                secretsSyncError = failure.errorDescription
+            }
+        }
+        await refreshSecretStatuses()
+        if !outcome.isSuccess {
+            return outcome.degradedReason ?? "钥匙串删除失败。"
+        }
+        return nil
+    }
+
+    // MARK: - 登录项（B7）
+
+    /// 读取系统当前登录项状态（只读，不改设置）。设置界面打开时调用。
+    public func refreshLaunchAtLogin() {
+        apply(loginItem.currentStatus())
+    }
+
+    /// 用户拨动「开机自动启动」开关。注册失败与需审批都必须回显给用户，禁止静默失败。
+    public func setLaunchAtLogin(_ enabled: Bool) {
+        apply(loginItem.setEnabled(enabled))
+    }
+
+    /// 跳转「系统设置 > 通用 > 登录项」（需审批时用）。
+    public func openLoginItemsSettings() {
+        loginItem.openSystemSettingsLoginItems()
+    }
+
+    private func apply(_ status: LoginItemController.Status) {
+        switch status {
+        case .enabled:
+            launchAtLoginEnabled = true
+            launchAtLoginNeedsApproval = false
+            launchAtLoginDetail = "已登记为登录项：下次登录 macOS 时自动启动 PiMac。可在「系统设置 > 通用 > 登录项」中查看或关闭。"
+            PiLog.info("登录项已启用（SMAppService.mainApp）", "app")
+        case .unregistered:
+            launchAtLoginEnabled = false
+            launchAtLoginNeedsApproval = false
+            launchAtLoginDetail = "未登记登录项：PiMac 不会随开机启动。"
+        case .requiresApproval:
+            launchAtLoginEnabled = false
+            launchAtLoginNeedsApproval = true
+            launchAtLoginDetail = """
+            系统已记录该登录项，但需要你手动批准后才会生效：打开「系统设置 > 通用 > 登录项」，把 PiMac 设为允许。
+            若希望不依赖系统审批，可改用下面的兜底方案。
+            """ + "\n" + LoginItemController.fallbackHint
+            PiLog.warn("登录项待用户批准（SMAppService.requiresApproval）", "app")
+        case .failed(let reason):
+            launchAtLoginEnabled = false
+            launchAtLoginNeedsApproval = false
+            launchAtLoginDetail = "注册登录项失败：\(reason)\n" + LoginItemController.fallbackHint
+            PiLog.warn("登录项注册失败：\(reason)", "app")
+        }
     }
 
     // MARK: - 数据刷新

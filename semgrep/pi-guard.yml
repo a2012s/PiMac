@@ -1,0 +1,137 @@
+# PiMac 安全/缺陷规则（Python 侧 + Web 侧）
+#
+# 运行：
+#   semgrep --config semgrep/pi-guard.yml --severity ERROR --error        # 只拦 ERROR
+#   semgrep --config semgrep/pi-guard.yml                                 # 全量上报（不失败）
+#
+# 口径（semgrep 1.187 实测，和网上旧文档不同）：
+#   默认有命中也是 exit 0；--error 才是"有命中即 1"；--warning 不是合法参数（exit 2）；
+#   "只拦 ERROR" 必须 --severity ERROR --error 叠加。
+#
+# 本文件只放能证明"会命中真代码、不会误报本仓库既有写法"的规则。
+# 每条规则下面的注释写的是实测结论，不要凭直觉改回去。
+
+rules:
+  # ---------------------------------------------------------------- Python
+  - id: pi-py-bare-except
+    languages: [generic]
+    severity: ERROR
+    message: |
+      裸 except 会连 KeyboardInterrupt / SystemExit 一起吞掉，且无法按错误类型分流。
+      改成 except 具体异常（并让 PimacError 继续上抛）。
+    patterns:
+      - pattern-regex: '\bexcept\s*:\s*(#.*)?$'
+    paths:
+      include: ["picore/picore/**/*.py"]
+
+  - id: pi-py-except-pass
+    languages: [python]
+    severity: WARNING
+    message: |
+      except 里只有 pass。失败被完全吞掉，调用方无法知道操作没生效。
+      实测本仓库 2 处属于"尽力而为"（进程停止后 killpg、日志写入失败），可保留；
+      但新增一处在核心链路上就是 bug，所以按 WARNING 要求逐条判定而不是一律放行。
+    patterns:
+      - pattern: |
+          try:
+            ...
+          except $E:
+            pass
+    paths:
+      include: ["picore/picore/**/*.py"]
+
+  - id: pi-py-shell-true
+    languages: [python]
+    severity: ERROR
+    message: subprocess 带 shell=True 会把参数拼进 shell 解析。项目/路径来自用户输入时必须用列表参数。
+    pattern: subprocess.$F(..., shell=True, ...)
+    paths:
+      include: ["picore/**/*.py"]
+      exclude: ["picore/tests/**"]
+
+  - id: pi-py-eval-exec
+    languages: [python]
+    severity: ERROR
+    message: eval/exec 让"数据"变成"代码"。本项目处理远端消息与模型输出，一旦流入即 RCE。
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: exec(...)
+
+  - id: pi-py-verify-false
+    languages: [python]
+    severity: ERROR
+    message: 关闭 TLS 校验。PiCore 与外部服务通信必须校验证书。
+    pattern-either:
+      - pattern: $OBJ.verify = False
+      - pattern: requests.$M(..., verify=False, ...)
+
+  - id: pi-py-plaintext-http
+    languages: [generic]
+    severity: ERROR
+    message: 明文 HTTP 指向固定主机。本机回环可以（PiCore 就是本地 HTTP），但不得出现远端 http:// 地址。
+    patterns:
+      - pattern-regex: 'http://(?!localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])[a-zA-Z0-9][^"''\s]*'
+    paths:
+      include: ["picore/**/*.py", "web/src/**/*.ts", "web/src/**/*.tsx"]
+      exclude: ["picore/tests/**"]
+
+  - id: pi-py-hardcoded-secret
+    languages: [generic]
+    severity: ERROR
+    message: 疑似硬编码密钥。token 必须来自配对流程或配置文件，不得写死在源码里。
+    patterns:
+      - pattern-regex: '(?i)(api[_-]?key|secret|access[_-]?token|password)\s*[:=]\s*[''"][A-Za-z0-9_\-]{20,}[''"]'
+      - pattern-not-regex: '(?i)(import|from|placeholder|example|getenv|environ|Field\()'
+    paths:
+      include: ["picore/**/*.py", "web/src/**/*.ts", "web/src/**/*.tsx"]
+
+  # ------------------------------------------------------------------ Web
+  - id: pi-web-empty-catch
+    languages: [typescript, javascript]
+    severity: WARNING
+    message: 空 catch。注释说明"为什么允许失败"可以接受，否则必须上抛或返回失败。
+    pattern: |
+      catch ($E) { }
+    paths:
+      include: ["web/src/**/*.ts", "web/src/**/*.tsx"]
+
+  - id: pi-web-catch-log-only
+    languages: [typescript, javascript]
+    severity: WARNING
+    message: catch 里只打一行 console 就继续。尽力而为的降级要在日志里写明后果，否则调用方会以为成功。
+    pattern: |
+      catch ($E) {
+        console.$M(...)
+      }
+    paths:
+      include: ["web/src/**/*.ts", "web/src/**/*.tsx"]
+
+  - id: pi-web-token-in-localstorage
+    languages: [typescript, javascript]
+    severity: WARNING
+    message: |
+      把凭据写进 localStorage。本项目 PWA 的 token 确实存在 localStorage（README 已声明），
+      所以这里是 WARNING：出现即要求确认"这个值真的是凭据、且已在文档里写明风险"。
+    patterns:
+      - pattern: localStorage.setItem($K, $V)
+      - pattern-not-regex: 'STORAGE_KEY'  # 连接配置整体序列化，key 由常量控制
+    paths:
+      include: ["web/src/**/*.ts", "web/src/**/*.tsx"]
+
+  - id: pi-web-innerhtml
+    languages: [typescript]
+    severity: ERROR
+    message: 直接写 innerHTML。模型输出必须过净化（本项目 Markdown 渲染器不得注入原始 HTML）。
+    pattern-either:
+      - pattern: $EL.innerHTML = $X
+      - pattern: dangerouslySetInnerHTML = $X
+
+  - id: pi-web-eval
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: eval / new Function 破坏 CSP 与"消息只是数据"的隔离边界。
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: new Function(...)
+    paths:
+      include: ["web/src/**/*.ts", "web/src/**/*.tsx"]

@@ -16,6 +16,10 @@ struct RootView: View {
             CommandPaletteView()
                 .environmentObject(model)
         }
+        .sheet(isPresented: $model.showSettings) {
+            SettingsView()
+                .environmentObject(model)
+        }
         .overlay(alignment: .top) {
             if let toast = model.toast {
                 Text(toast)
@@ -94,6 +98,13 @@ struct SidebarView: View {
                     Text(model.connection.shortLabel)
                         .font(.caption.weight(.medium))
                     Spacer()
+                    Button {
+                        model.showSettings = true
+                    } label: {
+                        Image(systemName: "key.horizontal")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("API Key 设置（只存钥匙串）")
                     Button {
                         Task { await model.refreshAll() }
                     } label: {

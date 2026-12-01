@@ -16,6 +16,7 @@ from ..audit import AuditLog
 from ..config import Settings
 from ..errors import ErrorCode, PimacError
 from ..permissions import PermissionCenter, PermissionRequest
+from ..secrets import SecretStore
 from . import events as event_utils
 from .commands import (
     RpcClient,
@@ -62,6 +63,7 @@ class ProjectRuntime:
         stream: StreamAggregator,
         permissions: PermissionCenter,
         publish: Callable[[dict[str, Any]], None],
+        secrets: SecretStore | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.project = project
@@ -70,6 +72,7 @@ class ProjectRuntime:
         self._stream = stream
         self._permissions = permissions
         self._publish = publish
+        self._secrets_store = secrets
         self._clock = clock
 
         self._lock = threading.RLock()
@@ -108,15 +111,35 @@ class ProjectRuntime:
         }
 
     # ---- 进程生命周期 ---------------------------------------------------
+    @staticmethod
+    def _is_injectable(key: str) -> bool:
+        """B8：沿用既有白名单前缀，任何来源都不得越界注入。"""
+        return key.startswith("ANTHROPIC_API_KEY") or key.startswith("OPENAI_API_KEY")
+
+    def injected_secrets(self) -> dict[str, str]:
+        """本次 spawn 会注入子进程的密钥集合（键名 -> 明文，仅供内部使用）。
+
+        优先级：环境变量基线 < 内存 SecretStore（客户端 Keychain 推送）。
+        两者都必须满足白名单前缀，``SecretStore`` 自身也已收窄键名。
+        """
+        env: dict[str, str] = {}
+        for key, value in self.settings._env.items():  # noqa: SLF001 - 受限白名单
+            if self._is_injectable(key):
+                env[key] = value
+        store = self._secrets_store
+        if store is not None:
+            for key, value in store.env().items():
+                if self._is_injectable(key):
+                    env[key] = value
+        return env
+
     def _env(self) -> dict[str, str]:
         env = {
             "PIMAC_PROJECT_PATH": str(self.project.path),
             "PIMAC_SERVER_VERSION": "0.1.0",
         }
-        # B8：只注入 Keychain 引用，不落盘、不进日志
-        for key, value in self.settings._env.items():  # noqa: SLF001 - 受限白名单
-            if key.startswith("ANTHROPIC_API_KEY") or key.startswith("OPENAI_API_KEY"):
-                env[key] = value
+        # B8：只注入 API Key，不落盘、不进日志
+        env.update(self.injected_secrets())
         return env
 
     def start(self, *, timeout: float | None = None) -> None:
@@ -125,6 +148,7 @@ class ProjectRuntime:
                 return
             self.state = STATE_STARTING
             argv = self.settings.resolve_pi_argv()
+            injected = self.injected_secrets()
             process = PiProcess(
                 argv,
                 cwd=self.project.path,
@@ -137,7 +161,7 @@ class ProjectRuntime:
                 on_message=self._handle_message,
                 on_invalid=self._handle_invalid,
                 on_exit=self._handle_exit,
-                secrets=[value for key, value in self.settings._env.items() if "KEY" in key],  # noqa: SLF001
+                secrets=list(injected.values()),
                 clock=self._clock,
             )
             self._process = process
@@ -349,9 +373,9 @@ class ProjectRuntime:
             result="ok",
             detail={"permissionId": request.permission_id, "answer": request.answer},
         )
-        payload = request.to_dict()
-        payload["projectId"] = self.project_id
-        self._publish(payload)
+        # 作答只广播终态（ui.resolved）：同一 permissionId 绝不再发一次 ui.request，
+        # 否则客户端会把它当成"新卡"重复弹卡/重复作答。
+        self._publish(request.to_resolved())
 
     # ---- pi 事件 -------------------------------------------------------
     def _handle_invalid(self, raw: str, reason: str) -> None:
@@ -520,6 +544,10 @@ class ProjectRuntime:
                 if command:
                     break
         explain = translate_command(command) if command else None
+        permission_id = normalized["permissionId"] or None
+        if permission_id and self._permissions.find(permission_id) is not None:
+            # 同一 permissionId 已在册：只投递一次，重复事件不再建卡、不再广播。
+            return
         request = self._permissions.open(
             project_id=self.project_id,
             kind=normalized["kind"],
@@ -584,6 +612,7 @@ class Supervisor:
         stream: StreamAggregator,
         permissions: PermissionCenter,
         publish: Callable[[dict[str, Any]], None],
+        secrets: SecretStore | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.settings = settings
@@ -591,6 +620,7 @@ class Supervisor:
         self.stream = stream
         self.permissions = permissions
         self._publish_raw = publish
+        self.secrets = secrets
         self._clock = clock
         self._lock = threading.RLock()
         self._runtimes: dict[str, ProjectRuntime] = {}
@@ -617,6 +647,7 @@ class Supervisor:
                     stream=self.stream,
                     permissions=self.permissions,
                     publish=self.publish,
+                    secrets=self.secrets,
                     clock=self._clock,
                 )
                 self._runtimes[project.project_id] = runtime

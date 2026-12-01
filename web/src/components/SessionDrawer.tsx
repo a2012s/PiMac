@@ -38,10 +38,10 @@ export function SessionDrawer(): ReactElement | null {
         ) : null}
 
         <div className="drawer-actions">
-          <button type="button" className="btn primary small" onClick={() => void appModel.newSession()}>
+          <button type="button" className="btn primary small" data-testid="pi-new-session" onClick={() => void appModel.newSession()}>
             新建会话
           </button>
-          <button type="button" className="btn ghost small" onClick={() => void appModel.refreshSessions()}>
+          <button type="button" className="btn ghost small" data-testid="pi-refresh-sessions" onClick={() => void appModel.refreshSessions()}>
             刷新
           </button>
         </div>

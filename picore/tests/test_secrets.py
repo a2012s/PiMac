@@ -1,0 +1,346 @@
+"""B8：API Key 只存 Keychain 引用 + 受限注入（PiCore 侧）。
+
+覆盖四条验收：
+1. 写入后不出现在 ``state.json`` 与任何日志文件（含 ``audit.log``）；
+2. 非本机 / 带代理头的请求被拒；
+3. ``GET /api/secrets`` 不回明文（只回键名 + 尾 4 位掩码）；
+4. 删除后注入不再包含该键。
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from conftest import TOKEN
+from picore.api.http import create_app
+from picore.app import Engine
+from picore.errors import ErrorCode, PimacError
+from picore.secrets import (
+    ALLOWED_EXACT,
+    MAX_VALUE_LENGTH,
+    SecretStore,
+    is_allowed_name,
+    mask_value,
+)
+
+#: 刻意用形似真实 key 的值，便于在整棵数据目录里做明文扫描
+SECRET_VALUE = "sk-ant-api03-b8-test-do-not-log-ABCD1234"
+SECRET_TAIL = SECRET_VALUE[-4:]
+OTHER_VALUE = "sk-openai-b8-second-value-9876"
+
+
+# --------------------------------------------------------------------------
+# 小工具
+# --------------------------------------------------------------------------
+def _local_client(engine: Engine) -> TestClient:
+    """客户端地址必须是本机，否则 ``require_local`` 会直接拒绝。"""
+    return TestClient(create_app(engine, manage_lifecycle=False), client=("127.0.0.1", 51234))
+
+
+def _remote_client(engine: Engine) -> TestClient:
+    return TestClient(create_app(engine, manage_lifecycle=False), client=("10.9.8.7", 51234))
+
+
+def _files_containing(root: Path, needle: str) -> list[str]:
+    """扫描目录下所有文件，返回包含 needle 明文的文件路径（相对 root）。"""
+    hits: list[str] = []
+    if not root.exists():
+        return hits
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        data = path.read_bytes()
+        if needle.encode("utf-8") in data:
+            hits.append(str(path.relative_to(root)))
+    return hits
+
+
+# --------------------------------------------------------------------------
+# SecretStore 单元行为
+# --------------------------------------------------------------------------
+def test_allowed_exact_keys_cover_providers() -> None:
+    assert ALLOWED_EXACT == frozenset({"ANTHROPIC_API_KEY", "OPENAI_API_KEY"})
+    for name in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_AWS_API_KEY", "OPENAI_TEAM_API_KEY"):
+        assert is_allowed_name(name), name
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "PATH",
+        "API_KEY",
+        "ANTHROPIC_TOKEN",
+        "anthropic_api_key",
+        "FOO_ANTHROPIC_API_KEY",
+        "XOPENAI_API_KEY",
+        "",
+    ],
+)
+def test_rejects_names_outside_whitelist(name: str) -> None:
+    assert not is_allowed_name(name)
+
+
+def test_surrounding_whitespace_is_normalized_not_accepted_verbatim() -> None:
+    """首尾空白会被裁掉，键名本身仍必须合法。"""
+    store = SecretStore()
+    assert store.set(" ANTHROPIC_API_KEY\n", SECRET_VALUE) == "ANTHROPIC_API_KEY"
+    assert store.names() == ["ANTHROPIC_API_KEY"]
+
+
+def test_set_returns_normalized_name_and_masks_value() -> None:
+    store = SecretStore()
+    assert store.set("  ANTHROPIC_API_KEY  ", SECRET_VALUE) == "ANTHROPIC_API_KEY"
+    assert store.names() == ["ANTHROPIC_API_KEY"]
+    assert store.env() == {"ANTHROPIC_API_KEY": SECRET_VALUE}
+    assert store.masked_hint("ANTHROPIC_API_KEY") == f"***{SECRET_TAIL}"
+    snapshot = store.snapshot()
+    assert snapshot[0]["name"] == "ANTHROPIC_API_KEY"
+    assert snapshot[0]["masked"] == f"***{SECRET_TAIL}"
+    assert SECRET_VALUE not in json.dumps(snapshot)
+
+
+def test_set_rejects_illegal_value_without_echoing_it() -> None:
+    store = SecretStore()
+    with pytest.raises(PimacError) as excinfo:
+        store.set("ANTHROPIC_API_KEY", "sk-with-newline\nrest")
+    assert excinfo.value.code is ErrorCode.BAD_REQUEST
+    assert SECRET_VALUE not in json.dumps(excinfo.value.to_object())
+
+    with pytest.raises(PimacError):
+        store.set("ANTHROPIC_API_KEY", "x" * (MAX_VALUE_LENGTH + 1))
+    with pytest.raises(PimacError):
+        store.set("ANTHROPIC_API_KEY", "   ")
+    assert store.names() == []
+
+
+def test_env_is_a_copy_and_delete_drops_key() -> None:
+    store = SecretStore({"ANTHROPIC_API_KEY": SECRET_VALUE, "PATH": "/usr/bin"})
+    assert store.names() == ["ANTHROPIC_API_KEY"]  # PATH 被白名单过滤
+    exported = store.env()
+    exported["ANTHROPIC_API_KEY"] = "mutated"
+    assert store.env()["ANTHROPIC_API_KEY"] == SECRET_VALUE
+    assert store.delete("ANTHROPIC_API_KEY") is True
+    assert store.delete("ANTHROPIC_API_KEY") is False
+    assert store.env() == {}
+    assert store.masked_hint("ANTHROPIC_API_KEY") is None
+
+
+def test_mask_value_never_leaks_short_values() -> None:
+    assert mask_value("") == "***"
+    assert mask_value("ab") == "***"
+    assert mask_value("abcdefgh") == "***efgh"
+
+
+def test_store_is_thread_safe() -> None:
+    store = SecretStore()
+    errors: list[BaseException] = []
+
+    def worker(index: int) -> None:
+        try:
+            name = "ANTHROPIC_API_KEY" if index % 2 == 0 else "OPENAI_API_KEY"
+            for _ in range(50):
+                store.set(name, f"value-{index}-{_}")
+                store.env()
+                store.snapshot()
+        except BaseException as exc:  # pragma: no cover - 失败时用于定位
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == []
+    assert store.names() == ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
+
+
+# --------------------------------------------------------------------------
+# HTTP 端点：认证 + 本机判定
+# --------------------------------------------------------------------------
+def test_put_secret_requires_token(engine: Engine) -> None:
+    with _local_client(engine) as client:
+        response = client.put("/api/secrets", json={"name": "ANTHROPIC_API_KEY", "value": SECRET_VALUE})
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == ErrorCode.AUTH_MISSING_TOKEN.value
+    assert SECRET_VALUE not in response.text
+
+
+def test_put_secret_rejected_for_non_local_client(engine: Engine, auth_headers: dict[str, str]) -> None:
+    with _remote_client(engine) as client:
+        response = client.put(
+            "/api/secrets",
+            json={"name": "ANTHROPIC_API_KEY", "value": SECRET_VALUE},
+            headers=auth_headers,
+        )
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == ErrorCode.PAIR_NOT_LOCAL.value
+    assert SECRET_VALUE not in response.text
+    assert engine.secrets.names() == []
+
+
+def test_put_secret_rejected_when_proxy_headers_present(
+    engine: Engine, auth_headers: dict[str, str]
+) -> None:
+    with _local_client(engine) as client:
+        for header in ("X-Forwarded-For", "Forwarded", "X-Real-IP", "Tailscale-User-Login"):
+            response = client.put(
+                "/api/secrets",
+                json={"name": "ANTHROPIC_API_KEY", "value": SECRET_VALUE},
+                headers={**auth_headers, header: "1.2.3.4"},
+            )
+            assert response.status_code == 403, header
+            assert response.json()["error"]["code"] == ErrorCode.PAIR_NOT_LOCAL.value
+    assert engine.secrets.names() == []
+
+
+def test_delete_secret_rejected_for_non_local_client(
+    engine: Engine, auth_headers: dict[str, str]
+) -> None:
+    engine.store_secret("ANTHROPIC_API_KEY", SECRET_VALUE)
+    with _remote_client(engine) as client:
+        response = client.delete("/api/secrets/ANTHROPIC_API_KEY", headers=auth_headers)
+    assert response.status_code == 403
+    assert engine.secrets.names() == ["ANTHROPIC_API_KEY"]
+
+
+def test_put_secret_rejects_non_whitelisted_name(
+    engine: Engine, auth_headers: dict[str, str]
+) -> None:
+    with _local_client(engine) as client:
+        response = client.put(
+            "/api/secrets",
+            json={"name": "LD_PRELOAD", "value": SECRET_VALUE},
+            headers=auth_headers,
+        )
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == ErrorCode.BAD_REQUEST.value
+    assert error["details"]["name"] == "LD_PRELOAD"
+    assert SECRET_VALUE not in response.text
+    assert engine.secrets.names() == []
+
+
+# --------------------------------------------------------------------------
+# HTTP 端点：写入 / 查询 / 删除
+# --------------------------------------------------------------------------
+def test_put_then_get_never_returns_plaintext(engine: Engine, auth_headers: dict[str, str]) -> None:
+    with _local_client(engine) as client:
+        put = client.put(
+            "/api/secrets",
+            json={"name": "ANTHROPIC_API_KEY", "value": SECRET_VALUE},
+            headers=auth_headers,
+        )
+        assert put.status_code == 200
+        assert put.json() == {"name": "ANTHROPIC_API_KEY", "masked": f"***{SECRET_TAIL}"}
+        assert SECRET_VALUE not in put.text
+
+        listed = client.get("/api/secrets", headers=auth_headers)
+        assert listed.status_code == 200
+        payload = listed.json()
+        assert payload["count"] == 1
+        assert payload["items"][0]["name"] == "ANTHROPIC_API_KEY"
+        assert payload["items"][0]["masked"] == f"***{SECRET_TAIL}"
+        assert "updatedAt" in payload["items"][0]
+        assert SECRET_VALUE not in listed.text
+        assert SECRET_TAIL not in listed.text.replace(f"***{SECRET_TAIL}", "")
+
+
+def test_secret_never_lands_in_state_or_logs(engine: Engine, auth_headers: dict[str, str]) -> None:
+    with _local_client(engine) as client:
+        client.put(
+            "/api/secrets",
+            json={"name": "OPENAI_API_KEY", "value": OTHER_VALUE},
+            headers=auth_headers,
+        )
+        # 触发一次另外的审计写入，确认脱敏表对后续日志同样生效
+        client.get("/api/audit", headers=auth_headers)
+
+    # 强制落一次 state.json，确保检查的是真实文件而不是「文件不存在」
+    engine.state.save()
+    base = engine.settings.base_dir
+    assert (base / "state.json").exists()
+    assert _files_containing(base, OTHER_VALUE) == []
+
+    state = json.loads((base / "state.json").read_text(encoding="utf-8"))
+    assert OTHER_VALUE not in json.dumps(state)
+
+    audit_log = (base / "logs" / "audit.log").read_text(encoding="utf-8")
+    # 审计只记「谁、哪个键名、结果」，绝不记值
+    assert "OPENAI_API_KEY" in audit_log
+    assert "secret.set" in audit_log
+    assert OTHER_VALUE not in audit_log
+
+
+def test_delete_then_injection_no_longer_contains_key(
+    engine: Engine, auth_headers: dict[str, str], dirs: dict[str, Path]
+) -> None:
+    runtime = engine.supervisor.register(dirs["project"])
+    with _local_client(engine) as client:
+        client.put(
+            "/api/secrets",
+            json={"name": "ANTHROPIC_API_KEY", "value": SECRET_VALUE},
+            headers=auth_headers,
+        )
+        assert engine.secrets.env() == {"ANTHROPIC_API_KEY": SECRET_VALUE}
+        injected: dict[str, Any] = runtime.injected_secrets()
+        assert injected["ANTHROPIC_API_KEY"] == SECRET_VALUE
+        # 白名单之外的变量不得被注入
+        assert "PIMAC_TOKEN" not in injected
+        assert "PATH" not in injected
+        # 子进程真实收到的 env 里也只有白名单键
+        assert runtime._env()["ANTHROPIC_API_KEY"] == SECRET_VALUE  # noqa: SLF001 - 断言内部注入结果
+
+        removed = client.delete("/api/secrets/ANTHROPIC_API_KEY", headers=auth_headers)
+        assert removed.status_code == 200
+        assert removed.json() == {"name": "ANTHROPIC_API_KEY", "deleted": True}
+        assert "ANTHROPIC_API_KEY" not in runtime.injected_secrets()
+        assert "ANTHROPIC_API_KEY" not in runtime._env()  # noqa: SLF001
+        assert engine.secrets.env() == {}
+
+        again = client.delete("/api/secrets/ANTHROPIC_API_KEY", headers=auth_headers)
+        assert again.status_code == 200
+        assert again.json()["deleted"] is False
+
+    audit_log = (engine.settings.base_dir / "logs" / "audit.log").read_text(encoding="utf-8")
+    assert "secret.delete" in audit_log
+    assert SECRET_VALUE not in audit_log
+
+
+def test_delete_rejects_invalid_name(engine: Engine, auth_headers: dict[str, str]) -> None:
+    with _local_client(engine) as client:
+        response = client.delete("/api/secrets/not-a-key", headers=auth_headers)
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == ErrorCode.BAD_REQUEST.value
+
+
+def test_secrets_endpoints_are_registered_on_router(engine: Engine) -> None:
+    """走 OpenAPI 快照断言路由注册（新版 FastAPI 的子路由不扁平暴露）。"""
+    document = create_app(engine, manage_lifecycle=False).openapi()
+    paths = document["paths"]
+    assert {"get", "put"} <= set(paths["/api/secrets"])
+    assert "delete" in paths["/api/secrets/{name}"]
+    # 上送体字段固定为 name/value，且不带任何长度约束（避免校验错误回显明文）
+    properties = document["components"]["schemas"]["SecretBody"]["properties"]
+    assert set(properties) == {"name", "value"}
+    assert all(properties[key].get("type") == "string" for key in properties)
+
+
+def test_env_seed_is_picked_up(monkeypatch: pytest.MonkeyPatch, env: dict[str, Path]) -> None:
+    """老部署把 key 放在环境变量里：启动时收进内存（随后即可从环境里移除）。"""
+    monkeypatch.setenv("OPENAI_API_KEY", OTHER_VALUE)
+    instance = Engine.__new__(Engine)  # 不启动进程，只验证 SecretStore 预置逻辑
+    from picore.config import Settings
+
+    settings = Settings.from_env()
+    instance.secrets = SecretStore(
+        {name: value for name, value in settings._env.items() if is_allowed_name(name)}  # noqa: SLF001
+    )
+    assert instance.secrets.env() == {"OPENAI_API_KEY": OTHER_VALUE}
+    assert instance.secrets.masked_hint("OPENAI_API_KEY") == f"***{OTHER_VALUE[-4:]}"
+    assert TOKEN not in instance.secrets.values()

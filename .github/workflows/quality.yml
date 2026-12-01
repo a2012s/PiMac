@@ -1,0 +1,72 @@
+name: quality
+on: [push, pull_request]
+
+# 与 scripts/check-all.sh 一一对应：本地跑什么，这里就跑什么，别让"本地绿 CI 红"。
+#
+# 刻意不在 CI 跑 web/scripts/e2e-smoke.mjs：它要真实 Chrome + picore/.venv 里的
+# fake_pi，用 vite preview 起服务、puppeteer 点权限卡。runner 上装齐这套东西的成本
+# 和不确定性都远超收益，冒烟留给本地/发版前手动跑（node web/scripts/e2e-smoke.mjs）。
+# 同理，本文件里不出现任何本机专用路径（/opt/homebrew、/Applications 之类），
+# node 一律交给 actions/setup-node 解析。
+
+jobs:
+  arch:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '20' }
+      - run: node scripts/check-arch.mjs --strict
+      - run: node scripts/check-baseline-growth.mjs
+      - run: node scripts/check-dup.mjs --report-only
+
+  semgrep:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - run: pip install semgrep
+      - run: semgrep --config semgrep/pi-guard.yml --severity ERROR --error --quiet
+
+  picore:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - run: pip install -e ./picore[dev]
+      - run: cd picore && python -m pytest -q
+
+  swift:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - run: cd macos && swift build && swift test
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '20' }
+      # 三端契约测试共用 protocol/fixtures/messages.json，schema 改了就重生成，
+      # 本地 check-all.sh 卡的是同一道口子
+      - name: 协议样例与 schema 同步
+        run: node scripts/gen-protocol-fixtures.mjs --check
+      - run: cd web && npm ci
+      - run: cd web && npx tsc --noEmit
+      - run: cd web && npx vitest run
+      # 覆盖率只出报告、不设门槛（vitest.config.ts 里没有 thresholds），
+      # 因此这里不需要 --coverage 的阈值失败语义；报告存成 artifact 便于对比基线
+      - name: 覆盖率基线（report-only）
+        run: cd web && npx vitest run --coverage
+      - name: 打印覆盖率基线
+        if: always()
+        run: node web/scripts/coverage-baseline.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: web-coverage
+          path: web/coverage/
+          if-no-files-found: warn

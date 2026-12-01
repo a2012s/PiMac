@@ -90,7 +90,10 @@ export function FilesScreen(): ReactElement | null {
             </button>
             {state.changesLoading ? <span className="field-hint">读取中…</span> : null}
           </div>
-          {state.changes.length === 0 && !state.changesLoading ? <p className="field-hint">工作区没有未提交改动。</p> : null}
+          {state.changesError ? <p className="field-hint">{state.changesError}</p> : null}
+          {state.changes.length === 0 && !state.changesLoading && !state.changesError ? (
+            <p className="field-hint">工作区没有未提交改动。</p>
+          ) : null}
           <ul className="file-list">
             {state.changes.map((change) => (
               <li key={`${change.status}-${change.path}`}>

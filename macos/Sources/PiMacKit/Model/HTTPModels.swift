@@ -94,6 +94,33 @@ public struct TranscriptPayload: Decodable, Sendable {
     public let messages: [JSONValue]?
 }
 
+// MARK: - API Key（B8：只回键名 + 掩码，永不回明文）
+
+public struct SecretSummary: Decodable, Sendable, Equatable, Identifiable {
+    public let name: String
+    /// `***` + 尾 4 位。服务端刻意不回明文，客户端也不缓存明文。
+    public let masked: String?
+    public let updatedAt: Double?
+
+    public var id: String { name }
+
+    public var updatedDate: Date? {
+        updatedAt.map { Date(timeIntervalSince1970: $0) }
+    }
+}
+
+public struct SecretsPayload: Decodable, Sendable {
+    public let items: [SecretSummary]?
+    public let count: Int?
+}
+
+public struct SecretMutationPayload: Decodable, Sendable {
+    public let name: String?
+    public let masked: String?
+    /// 仅 DELETE 返回：是否真的删掉了一条。
+    public let deleted: Bool?
+}
+
 // MARK: - 文件系统
 
 public struct FileEntry: Decodable, Sendable, Equatable, Identifiable {

@@ -1,0 +1,2 @@
+[console_scripts]
+picore = picore.__main__:main

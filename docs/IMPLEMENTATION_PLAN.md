@@ -1,3 +1,14 @@
+---
+AIGC:
+    Label: "1"
+    ContentProducer: 001191440300708461136T1XGW3
+    ProduceID: 52d7cbed3339caa07e492f0e7eefab0d_c73651eaed2611f1a20652540072b1e8
+    ReservedCode1: QaGDBfXwlXe+A7re1DKqWojD3QCwDinuTJ2eQaOh1LnD1qjp6NCT4hQQ9vB/Lj2DrqgXdM+CmvpiI65A/rVAaTnAS8q24GaS8CBo3fePx/yA2pqOdO2ES4qW7Qm0OdqDlnaxu8RXQBvVUTCIk7VL8EyT+cZAevg+ug5WigSDRttKU3Re5SO6gTB2UPM=
+    ContentPropagator: 001191440300708461136T1XGW3
+    PropagateID: 52d7cbed3339caa07e492f0e7eefab0d_c73651eaed2611f1a20652540072b1e8
+    ReservedCode2: QaGDBfXwlXe+A7re1DKqWojD3QCwDinuTJ2eQaOh1LnD1qjp6NCT4hQQ9vB/Lj2DrqgXdM+CmvpiI65A/rVAaTnAS8q24GaS8CBo3fePx/yA2pqOdO2ES4qW7Qm0OdqDlnaxu8RXQBvVUTCIk7VL8EyT+cZAevg+ug5WigSDRttKU3Re5SO6gTB2UPM=
+---
+
 # PiMac 实现计划（依据 PRD v1.0 + 评审意见）
 
 ## 0. 本文件的作用
@@ -113,3 +124,4 @@ v0.1 交付判定：`picore` 单测通过；`swift build` 通过且 App 能连�
 
 - 本机 `pi` 未在 PATH 中：PiCore 必须支持 `PI_BIN` 环境变量与手动指定路径，并在缺失时给出 `PI_NOT_FOUND` 引导；开发/测试使用 `fake_pi`（一个 Python 脚本，模拟 pi --mode rpc 的 JSONL 协议）。
 - Swift 6.4 / Xcode 27，用 SPM 构建（不依赖 .xcodeproj，便于 CI 与命令行验证）。
+*（内容由AI生成，仅供参考）*

@@ -41,8 +41,11 @@ export function ConnectScreen(): ReactElement {
   return (
     <div className="screen connect-screen">
       <header className="brand">
-        <div className="brand-mark">PiMac</div>
-        <p className="brand-sub">手机端控制台 · 通过 PiCore 桥接连到你的 Mac</p>
+        <div className="brand-mark" aria-hidden="true">π</div>
+        <div className="brand-text">
+          <h1>PiMac 手机端</h1>
+          <p className="brand-sub">通过 PiCore 桥接连到你的 Mac</p>
+        </div>
       </header>
 
       <div className="tabs" role="tablist">
@@ -50,6 +53,7 @@ export function ConnectScreen(): ReactElement {
           type="button"
           role="tab"
           aria-selected={mode === 'token'}
+          data-testid="pi-tab-token"
           className={mode === 'token' ? 'tab active' : 'tab'}
           onClick={() => setMode('token')}
         >
@@ -59,6 +63,7 @@ export function ConnectScreen(): ReactElement {
           type="button"
           role="tab"
           aria-selected={mode === 'pair'}
+          data-testid="pi-tab-pair"
           className={mode === 'pair' ? 'tab active' : 'tab'}
           onClick={() => setMode('pair')}
         >
@@ -75,6 +80,7 @@ export function ConnectScreen(): ReactElement {
             autoCapitalize="none"
             autoCorrect="off"
             spellCheck={false}
+            data-testid="pi-address"
             placeholder="http://127.0.0.1:8787 或 https://mac.tailnet.ts.net"
             value={address}
             onChange={(event) => setAddress(event.target.value)}
@@ -92,6 +98,8 @@ export function ConnectScreen(): ReactElement {
               autoCapitalize="none"
               autoCorrect="off"
               spellCheck={false}
+              autoComplete="off"
+              data-testid="pi-token"
               placeholder="粘贴 PiMac 设置中的 token"
               value={token}
               onChange={(event) => setToken(event.target.value)}
@@ -106,6 +114,7 @@ export function ConnectScreen(): ReactElement {
               autoCapitalize="none"
               autoCorrect="off"
               spellCheck={false}
+              data-testid="pi-pair-code"
               placeholder="Mac 端 /api/pair/new 生成的一次性配对码"
               value={code}
               onChange={(event) => setCode(event.target.value)}
@@ -127,7 +136,7 @@ export function ConnectScreen(): ReactElement {
         {formError ? <p className="form-error">{formError}</p> : null}
         {state.statusDetail ? <p className="form-error">{state.statusDetail}</p> : null}
 
-        <button type="submit" className="btn primary block" disabled={busy}>
+        <button type="submit" className="btn primary block" data-testid="pi-connect" disabled={busy}>
           {busy ? '连接中…' : mode === 'token' ? '连接 PiCore' : '提交配对码'}
         </button>
 

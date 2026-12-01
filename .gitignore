@@ -10,3 +10,6 @@ picore/.pytest_cache/
 .DS_Store
 .fake-pi-sessions/
 *.bak
+web/dist/
+# 覆盖率报告是每台机器各自生成的基线产物，不入库
+web/coverage/
