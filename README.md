@@ -1,7 +1,13 @@
 # PiMac
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+[![Platform](https://img.shields.io/badge/platform-macOS%2014%2B-lightgrey.svg)](./macos/Package.swift)
+[![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](./picore/pyproject.toml)
+
 把 `pi --mode rpc` 这个命令行 Agent 包装成**只在本机可达**的 HTTP / WebSocket 桥，并配一个 macOS 原生壳与一个 Web PWA。
 三端共用一份字段级协议（`protocol/bridge.schema.json`），Python 侧是唯一的协议出口。
+
+> 这是面向开发者的本地工具，不是开箱即用的成品：需要自行安装 `pi` 可执行文件，并且当前产物只有 ad-hoc 签名（详见 [docs/DISTRIBUTION.md](./docs/DISTRIBUTION.md)）。
 
 ---
 
@@ -42,9 +48,9 @@
 以下都是**已知且有意保留**的边界，不要当 bug 提：
 
 1. **后台任务 / 长任务不在 v1 范围（扩展可用）**。`picore` 只实现了 prompt / steer / abort / get_messages / new_session / switch_session / compact / extension_ui_response（见 `picore/picore/rpc/commands.py`），没有后台任务命令与事件。该能力属于后续扩展，v1 不承诺。
-2. **未对真实 `pi` 二进制做过实测**。全部 RPC 结论来自 `picore/fake_pi/fake_pi.py`（模拟器，可用 `FAKE_PI_MODE` 注入 crash / no_ready / garbage / hang_turn / flood / exit_mid_turn）。已提供可选真机集成测试 `picore/tests/test_real_pi.py`（默认 skip，设置 `PIMAC_REAL_PI_BIN=/path/to/pi` 才执行，覆盖握手 / prompt 流式 / get_messages / 权限往返）；未跑过真机时，接入前仍须按 `docs/PI_RPC.md` §6 核对。
+2. **`pi` 需自行安装，本项目不附带也不分发它**。PiMac 在运行期以 `pi --mode rpc` 调用你本机已安装的 `pi`，仓库内只有纯 Python 的协议模拟器 `picore/fake_pi/`。`pi` 的使用与许可以其上游为准（见 [docs/DEPENDENCIES.md](./docs/DEPENDENCIES.md) §6）。此外**未对真实 `pi` 二进制做过实测**。全部 RPC 结论来自 `picore/fake_pi/fake_pi.py`（模拟器，可用 `FAKE_PI_MODE` 注入 crash / no_ready / garbage / hang_turn / flood / exit_mid_turn）。已提供可选真机集成测试 `picore/tests/test_real_pi.py`（默认 skip，设置 `PIMAC_REAL_PI_BIN=/path/to/pi` 才执行，覆盖握手 / prompt 流式 / get_messages / 权限往返）；未跑过真机时，接入前仍须按 `docs/PI_RPC.md` §6 核对。
 3. **数学公式不渲染**。`$...$` / `$$...$$` 一律降级为等宽纯文本（macOS `ChatModels.swift` 的 `MarkdownLite`、`ConversationView.swift` 的 `segmentView`，Web `markdown.tsx`），不引入 KaTeX。
-4. **不提供正式签名 / 公证 / DMG**。`deploy/make_app_bundle.sh` 可产出本机可双击运行的 `PiMac.app`，但只能用 ad-hoc 签名（`codesign --force --deep -s -`）；本机 `security find-identity -v -p codesigning` 为 0 个有效身份，因此**无法做开发者签名、notarytool 公证与票据装订**，产物不能分发给其他机器。DMG 打包仍是待完成项。
+4. **不提供正式签名 / 公证 / DMG**。`deploy/make_app_bundle.sh` 可产出本机可双击运行的 `PiMac.app`，但只能用 ad-hoc 签名（`codesign --force --deep -s -`）；本机 `security find-identity -v -p codesigning` 为 0 个有效身份，因此**无法做开发者签名、notarytool 公证与票据装订**，产物不能分发给其他机器。DMG 打包仍是待完成项。别人下载后会被 Gatekeeper 拦截，三种实际使用方式与补齐正式分发的步骤见 [docs/DISTRIBUTION.md](./docs/DISTRIBUTION.md)。
 5. **登录项与密钥存储已实现，但受签名条件限制**。登录项走 `SMAppService.mainApp.register()`（`macos/Sources/PiMacApp/Support/LoginItemController.swift`），ad-hoc 签名下少数系统版本会判为「需审批」或「未找到」，此时设置界面给出明确提示与 `deploy/dev.pimac.core.plist` 的 launchd 兜底命令；API Key 只存系统钥匙串（`macos/Sources/PiMacKit/Support/KeychainStore.swift`），服务端只留内存。
 6. **不面向公网**。服务默认只绑 `127.0.0.1`，配对接口只接受本机直连；不提供 TLS、不做多用户、不做远程暴露。
 7. **不做跨设备同步**。会话、设备、审计全部落在本机 `base_dir` 下。
@@ -76,7 +82,7 @@
 
 ## 4. 验收命令
 
-三条真实验收命令，均在仓库根 `/Users/gugu/Downloads/codes/agentsCodes/PiMac` 下执行：
+三条真实验收命令，均在仓库根目录下执行：
 
 ```bash
 # 1) Python 核心（133 个用例）
@@ -134,7 +140,7 @@ curl -s http://127.0.0.1:8787/api/providers -H "X-PiMac-Token: $TOKEN"      # �
 ### 5.3 打包可双击运行的 PiMac.app（B7）
 
 ```bash
-cd /Users/gugu/Downloads/codes/agentsCodes/PiMac
+cd /path/to/PiMac                     # 换成你的本地仓库路径
 bash deploy/make_app_bundle.sh          # 组装 + plutil 校验 + ad-hoc 签名，末尾打印产物绝对路径
 
 bash deploy/make_app_bundle.sh --help   # 查看 --skip-build / --output / --version
@@ -223,4 +229,27 @@ PiMac/
 | `docs/REVIEW_FIXES.md` | 评审 B1–B9 与其余必改项 → 真实文件:行号 的落地对照（含「未落地」标注） |
 | `docs/IMPLEMENTATION_PLAN.md` | 分层与规则真源 |
 | `docs/constraints.md` | 质量约束为什么存在、怎么被脚本机械保证 |
+| `docs/PROVIDERS.md` | provider 注册表：密钥型与配置型的区分、可注入键名清单 |
+| `docs/HUMAN-ACCEPTANCE.md` | 27 项机器测不了、必须人工过一遍的验收动作 |
+| `docs/DEPENDENCIES.md` | 各端依赖许可证盘点、与 MIT 的兼容性结论、`pi` 二进制的许可边界 |
+| `docs/DISTRIBUTION.md` | 签名 / 公证 / DMG 现状，别人下载被 Gatekeeper 拦时怎么处理 |
+| `CONTRIBUTING.md` | 环境准备、提交前必跑门禁、自答四问、PR 约定 |
+| `SECURITY.md` | `pi --mode rpc` 桥的安全边界，以及哪些情况不算漏洞 |
+| `CHANGELOG.md` | 版本变更记录（Keep a Changelog 格式） |
+| `CODE_OF_CONDUCT.md` | 贡献者行为准则 |
+| `AGENTS.md` | 工程约束入口：每条都对应一条会失败的机器检查 |
+
+---
+
+## 9. 参与贡献
+
+欢迎 issue 与 PR。开工前请读 [CONTRIBUTING.md](./CONTRIBUTING.md)：里面有环境准备、`bash scripts/check-all.sh` 全量门禁、以及提交前必须自答的四个问题。
+
+安全相关问题请走 [SECURITY.md](./SECURITY.md) 的私有通道，不要开公开 issue。
+
+## 10. 许可证
+
+本项目以 [MIT 许可证](./LICENSE) 发布，Copyright (c) 2026 a2012s。
+
+所有直接依赖均为 MIT / BSD-3-Clause / Apache-2.0 / PSF-2.0 等宽松许可，无 copyleft 依赖，详见 [docs/DEPENDENCIES.md](./docs/DEPENDENCIES.md)。`pi` 二进制不在本仓库内、不随本项目分发，其许可由上游决定。
 *（内容由AI生成，仅供参考）*

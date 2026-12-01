@@ -177,7 +177,7 @@
 
 ## 5. 复核方式
 
-以下命令均在本仓库根目录 `/Users/gugu/Downloads/codes/agentsCodes/PiMac` 下执行，与仓库实际一致：
+以下命令均在本仓库根目录下执行：
 
 ```bash
 # 1) Python 核心：133 个用例
@@ -187,7 +187,7 @@ cd picore && .venv/bin/python -m pytest -p no:cacheprovider
 cd macos && swift test
 
 # 3) 打包 PiMac.app（B7）：组装 + plutil + ad-hoc 签名，末尾打印 .app 绝对路径
-cd /Users/gugu/Downloads/codes/agentsCodes/PiMac && bash deploy/make_app_bundle.sh
+bash deploy/make_app_bundle.sh   # 在仓库根目录执行
 
 # 4) Web 端到端冒烟（需 Chrome，PATH 前置 Homebrew 规避系统 node 的 hardened runtime）
 cd web && PATH=/opt/homebrew/bin:$PATH node scripts/e2e-smoke.mjs
@@ -208,7 +208,7 @@ pgrep -fl "PiMac.app/Contents/MacOS/PiMac"
 以行号复核任一证据点：
 
 ```bash
-cd /Users/gugu/Downloads/codes/agentsCodes/PiMac
+cd /path/to/PiMac   # 换成你的本地仓库路径
 sed -n '98,120p;145,172p;182,186p' picore/picore/api/http.py   # B1 路由与本机校验
 sed -n '99,112p' picore/picore/api/auth.py                     # B1 require_local
 sed -n '14,35p' picore/picore/security.py                      # B1 代理头
