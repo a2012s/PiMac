@@ -48,8 +48,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Node 22：jsdom 31 / undici 8 用到 Node 22 才有的 zlib 接口，Node 20 上
+      # vitest 在收集阶段就抛 `TypeError: Cannot read properties of undefined
+      # (reading 'bind')`（undici/lib/interceptor/decompress.js），结果 no tests。
       - uses: actions/setup-node@v4
-        with: { node-version: '20' }
+        with: { node-version: '22' }
       # 三端契约测试共用 protocol/fixtures/messages.json，schema 改了就重生成，
       # 本地 check-all.sh 卡的是同一道口子
       - name: 协议样例与 schema 同步
