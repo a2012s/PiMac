@@ -3,6 +3,9 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS%2014%2B-lightgrey.svg)](./macos/Package.swift)
 [![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](./picore/pyproject.toml)
+[![Version](https://img.shields.io/badge/version-0.2.0-blue.svg)](./CHANGELOG.md)
+
+[English](./README.en.md) | 简体中文
 
 把 `pi --mode rpc` 这个命令行 Agent 包装成**只在本机可达**的 HTTP / WebSocket 桥，并配一个 macOS 原生壳与一个 Web PWA。
 三端共用一份字段级协议（`protocol/bridge.schema.json`），Python 侧是唯一的协议出口。
@@ -15,19 +18,24 @@
 
 ### picore（Python 核心服务，`picore/`）
 
+下表路径**均以 `/api` 为前缀**（WebSocket 是 `/api/ws`；根路径 `/` 与 `/static/*` 由内置静态托管提供，见本节末）。
+
 | 能力 | 入口 | 说明 |
 |---|---|---|
-| 健康与版本 | `GET /health`（免 token）、`GET /status`（需 token） | 返回 `serverVersion` / `protocolVersion` / `mode` / `piAvailable` / `piVersion` / `projects` / `connections` / `uptime`，`/status` 另附 `registries` / `pendingPermissions` / `auth` |
-| 设备配对 | `POST /pair/new`、`/pair/claim`、`/pair/approve`、`/pair/deny`、`GET /pair/status/{id}`、`/pair/pending` | 三段式：本机创建配对码 → 手机 claim 出 4 位校验码 → 本机 approve 才发 device token |
-| 设备管理 | `GET /devices`、`POST /devices/{id}/revoke` | token 只存哈希（`devices.py` 的 `hash_token`），列表不返回明文 |
-| 项目 | `GET /projects`、`POST /projects` | 项目清单与登记，项目目录即 `pi` 子进程的 cwd |
-| 会话 | `GET /sessions`、`GET /sessions/{id}`、`POST /sessions/{id}/delete`、`GET /sessions-trash` | 会话文件落在 sessions 根目录（`ensure_within` 校验）；删除是**移入 `_trash` 的软删除，不做物理删除** |
+| 健康与版本 | `GET /api/health`（免 token）、`GET /api/status`（需 token） | `health` 返回 `status` / `serverVersion` / `protocolVersion` / `mode` / `piBin` / `piAvailable` / `piVersion` / `gitAvailable` / `projects`（计数）/ `sessions`（计数）/ `connections` / `uptime` / `sessionsRoot`；`/status` 在同样字段上把 `projects` 换成运行态列表，另附 `registries` / `pendingPermissions` / `auth` |
+| 设备配对 | `POST /api/pair/new`、`/pair/claim`、`/pair/approve`、`/pair/deny`、`GET /api/pair/status/{id}`、`/pair/pending` | 三段式：本机创建配对码 → 手机 claim 出 4 位校验码 → 本机 approve 才发 device token |
+| 设备管理 | `GET /api/devices`、`POST /api/devices/{id}/revoke` | token 只存 sha256 摘要（`devices.py` 的 `hash_token`），列表不返回明文 |
+| 项目 | `GET /api/projects`、`POST /api/projects` | 项目清单与登记，项目目录即 `pi` 子进程的 cwd |
+| 会话 | `GET /api/sessions`、`GET /api/sessions/{id}`、`POST /api/sessions/{id}/delete`、`GET /api/sessions-trash`、`POST /api/sessions-trash/collect` | 会话文件落在 sessions 根目录（`ensure_within` 校验）；删除**只是移入 `_trash` 的软删除**；真正的物理清理由 `collect` 负责，支持 `dryRun` 预览，默认上限 30 天 / 500 条 / 512 MiB（`sessions.py` 的 `TRASH_MAX_AGE_DAYS` / `TRASH_MAX_ENTRIES` / `TRASH_MAX_BYTES`），超限时 `GET /api/sessions-trash` 返回的 `stats.overLimit` 为真 |
 | 流式对话 | `WS /api/ws` | 首帧必须 `hello`，服务端回 `hello.ack`（含 `capabilities`）；`stream.delta` 带 `seq`，断线用 `stream.resend` 按 `lastSeq` 续传 |
-| 权限卡片 | `GET /permissions`、`POST /permissions/{id}/answer`、`/close` + `ui.request` / `ui.resolved` 推送 | 同一 `permissionId` 重复到达只复用既有卡片，不重复投递 |
-| 文件浏览 | `GET /fs/list`、`/fs/file`、`/fs/excluded` | 单文件上限 2MB，越界路径拒绝 |
-| Git | `GET /git/changes`、`/git/diff`、`/git/worktrees`、`POST /git/worktrees/remove` | diff 行数上限 3000，git 子命令白名单 |
-| 命令风险识别 | `GET /translate/rules`、`POST /translate` | 41 条规则表（`picore/picore/translate/commands.json`），输出风险等级与理由，**不执行命令** |
-| 审计 | `GET /audit` | 每条敏感动作写 `logs/audit.log`（JSONL）：时间、argv、发起端、结果 |
+| 权限卡片 | `GET /api/permissions`、`POST /api/permissions/{id}/answer`、`/close` + `ui.request` / `ui.resolved` 推送 | 同一 `permissionId` 重复到达只复用既有卡片，不重复投递 |
+| 模型密钥与 provider | `PUT /api/secrets`、`GET /api/secrets`、`DELETE /api/secrets/{name}`、`GET /api/providers` | 21 家 provider 的注册表（`providers.py` 的 `PROVIDERS`）；密钥型只回尾 4 位掩码，配置型回明文。详见 §5.1 |
+| 文件浏览 | `GET /api/fs/list`、`/fs/file`、`/fs/excluded` | 单文件上限 2MB（`max_file_bytes`），越界路径拒绝 |
+| Git | `GET /api/git/changes`、`/git/diff`、`/git/worktrees`、`POST /api/git/worktrees/remove` | diff 行数上限 3000（`max_diff_lines`），git 子命令白名单 |
+| 命令风险识别 | `GET /api/translate/rules`、`POST /api/translate` | 41 条规则表（`picore/picore/translate/commands.json`），输出风险等级与理由，**不执行命令** |
+| 审计 | `GET /api/audit` | 每条敏感动作写 `logs/audit.log`（JSONL）：时间、argv、发起端、结果 |
+
+服务端同时也是一台静态文件服务器：`picore/picore/static/` 存在时，`/`、`/index.html`、`/manifest.webmanifest`、`/sw.js` 与 `/static/*` 会把 Web 构建产物直接送出去（`api/static.py`），所以 PWA 可以先挂在这台本机服务上装到手机桌面，不必另起前端服务。
 
 ### macOS 原生壳（`macos/`）
 
@@ -39,7 +47,9 @@
 ### Web PWA（`web/`）
 
 - React + Vite，零依赖 Markdown 渲染（零 KaTeX、零 WebView），`web/src/bridge/client.ts` 复用同一份 WS 协议。
-- 提供文件、会话抽屉、权限卡片、只读模式横幅。
+- 界面：连接页（`ConnectScreen`）、对话流（`ChatView` / `Composer`）、会话抽屉、文件、权限卡片、只读模式横幅；模型选择在 `hooks/useModel.ts`，网络错误统一在 `state/model.ts` 归一化。
+- 单测在 `web/tests/`（Vitest + Testing Library，jsdom 环境，126 个用例）：断线台账按 seq 重建、Markdown 与链接安全、协议样例、权限卡片与输入框交互。
+- 可装成 PWA：`public/manifest.webmanifest` + `public/sw.js`，构建产物既可自己 `npm run dev`，也可由 picore 静态托管（见上一节）。
 
 ---
 
@@ -47,7 +57,7 @@
 
 以下都是**已知且有意保留**的边界，不要当 bug 提：
 
-1. **后台任务 / 长任务不在 v1 范围（扩展可用）**。`picore` 只实现了 prompt / steer / abort / get_messages / new_session / switch_session / compact / extension_ui_response（见 `picore/picore/rpc/commands.py`），没有后台任务命令与事件。该能力属于后续扩展，v1 不承诺。
+1. **后台任务 / 长任务不在 v1 范围（扩展可用）**。`picore` 只实现了 prompt / steer / abort / get_messages / new_session / switch_session / compact / extension_ui_response（见 `picore/picore/rpc/commands.py`），没有后台任务命令与事件。该能力属于后续扩展，v1 不承诺。同理，会话删除只是移入 `_trash`，物理清理由 `POST /api/sessions-trash/collect` 手动触发（默认 `dryRun` 可先预览），没有定时任务、没有客户端按钮；超过 30 天 / 500 条 / 512 MiB 时只把 `stats.overLimit` 置真，不会自动删。
 2. **`pi` 需自行安装，本项目不附带也不分发它**。PiMac 在运行期以 `pi --mode rpc` 调用你本机已安装的 `pi`，仓库内只有纯 Python 的协议模拟器 `picore/fake_pi/`。`pi` 的使用与许可以其上游为准（见 [docs/DEPENDENCIES.md](./docs/DEPENDENCIES.md) §6）。此外**未对真实 `pi` 二进制做过实测**。全部 RPC 结论来自 `picore/fake_pi/fake_pi.py`（模拟器，可用 `FAKE_PI_MODE` 注入 crash / no_ready / garbage / hang_turn / flood / exit_mid_turn）。已提供可选真机集成测试 `picore/tests/test_real_pi.py`（默认 skip，设置 `PIMAC_REAL_PI_BIN=/path/to/pi` 才执行，覆盖握手 / prompt 流式 / get_messages / 权限往返）；未跑过真机时，接入前仍须按 `docs/PI_RPC.md` §6 核对。
 3. **数学公式不渲染**。`$...$` / `$$...$$` 一律降级为等宽纯文本（macOS `ChatModels.swift` 的 `MarkdownLite`、`ConversationView.swift` 的 `segmentView`，Web `markdown.tsx`），不引入 KaTeX。
 4. **不提供正式签名 / 公证 / DMG**。`deploy/make_app_bundle.sh` 可产出本机可双击运行的 `PiMac.app`，但只能用 ad-hoc 签名（`codesign --force --deep -s -`）；本机 `security find-identity -v -p codesigning` 为 0 个有效身份，因此**无法做开发者签名、notarytool 公证与票据装订**，产物不能分发给其他机器。DMG 打包仍是待完成项。别人下载后会被 Gatekeeper 拦截，三种实际使用方式与补齐正式分发的步骤见 [docs/DISTRIBUTION.md](./docs/DISTRIBUTION.md)。
@@ -59,15 +69,18 @@
 
 ## 3. 安全边界
 
+**威胁模型一句话**：这里防的是「网络侧的其他人」与「手机端未配对设备」，**不防同一登录用户下的其他进程**——同用户进程本来就能读 `base_dir`（`state.json` 已过滤敏感键、`logs/audit.log` 含 argv 但不含密钥）并直连 `127.0.0.1`。要不要接受这一点由你自己判断，判据见 `docs/HUMAN-ACCEPTANCE.md` 的 SM-01。
+
 | 边界 | 实现位置 |
 |---|---|
-| 除 `GET /health` 外，所有 HTTP 接口需 token（`authorization` / `X-PiMac-Token` / query `token`） | `picore/picore/api/auth.py` 的 `extract_token`、`authenticate_http` |
+| 除 `GET /api/health` 外，所有 HTTP 接口需 token（`authorization` / `X-PiMac-Token` / query `token`） | `picore/picore/api/auth.py` 的 `extract_token`、`authenticate_http` |
 | WS 握手同样走 token 校验，首帧必须 `hello`，否则 `BAD_REQUEST` | `picore/picore/api/ws.py`、`auth.py` 的 `authenticate_ws` |
 | 配对接口只接受本机直连：命中任何代理头即拒绝（`PAIR_NOT_LOCAL`） | `auth.py` 的 `require_local`、`security.py` 的 `PROXY_HEADERS` / `has_proxy_headers` |
 | 服务端以 `proxy_headers=False` 启动，不信任 `X-Forwarded-*` | `picore/picore/__main__.py` |
-| device token 只存 SHA-256 哈希，状态文件不落明文 | `devices.py` 的 `hash_token`、`DeviceRegistry._persist` |
+| device token 只存 SHA-256 摘要，状态文件不落明文 | `devices.py` 的 `hash_token`、`DeviceRegistry._persist` |
 | 状态文件序列化过滤 `token` / `deviceToken` / `apiKey` 等敏感键 | `config.py` 的 `SENSITIVE_STATE_KEYS`、`StateStore.save` |
-| 模型密钥只允许 `ANTHROPIC_API_KEY*` / `OPENAI_API_KEY*` 前缀注入子进程，不落盘不进日志 | `supervisor.py` 的 `injected_secrets`、`_env` |
+| `pi` 子进程**不全量继承宿主环境**：只透传最小可用系统集（`PATH` / `HOME` / `TMPDIR` / `LANG` 等），其余按键名丢弃并把丢弃的键名（不含值）写日志 | `envpolicy.py` 的 `PASSTHROUGH_EXACT` / `PASSTHROUGH_PREFIXES` / `build_child_env` / `describe_dropped`，调用点 `rpc/process.py` 的 `_log` |
+| 模型密钥注入只认 `providers.py` 的 `PROVIDERS` 注册表：精确键名 + `<FAMILY>_<X>_API_KEY` 变体（键名格式与长度校验），云账号凭据（`AWS_*` / `CLOUDFLARE_*`）默认关闭，需 `PIMAC_ALLOW_CLOUD_CREDENTIALS` 显式打开 | `providers.py` 的 `PROVIDERS` / `resolve` / `cloud_enabled`、`supervisor.py` 的 `injected_secrets`、`_env` |
 | 模型密钥客户端只存系统钥匙串（service `com.pimac.apikey`），界面只显示尾 4 位掩码 | `KeychainStore.swift` 的 `service`、`save(name:value:)` |
 | `/api/secrets` 三端点叠 `require_local` + token：`GET` 只回键名与 `***尾4位`，永不回明文 | `http.py` 的 `put_secret` / `list_secrets` / `delete_secret`、`secrets.py` 的 `SecretStore.set` / `masked_hint` |
 | 密钥只保存在 PiCore 进程内存，不写状态文件、不进审计 | `secrets.py` 的 `SecretStore`、`config.py` 的 `SENSITIVE_STATE_KEYS`、`StateStore.save` |
@@ -82,25 +95,28 @@
 
 ## 4. 验收命令
 
-三条真实验收命令，均在仓库根目录下执行：
+四条真实验收命令，均在仓库根目录下执行：
 
 ```bash
-# 1) Python 核心（133 个用例）
+# 1) Python 核心（267 个用例：263 通过 + 4 跳过；跳过的 4 个是需要真 pi 的 test_real_pi）
 cd picore && .venv/bin/python -m pytest -p no:cacheprovider
 
-# 2) macOS 客户端（38 个用例）
+# 2) macOS 客户端（54 个用例）
 cd macos && swift test
 
-# 3) Web 端到端冒烟（需 Chrome；PATH 前置 Homebrew 以规避系统 node 的 hardened runtime）
+# 3) Web 单测（9 个测试文件、126 个用例）
+cd web && npm test
+
+# 4) Web 端到端冒烟（需 Chrome；PATH 前置 Homebrew 以规避系统 node 的 hardened runtime）
 cd web && PATH=/opt/homebrew/bin:$PATH node scripts/e2e-smoke.mjs
 ```
 
 补充：
 
-- 三端一起跑：`bash scripts/check-all.sh`（架构约束 strict + 基线只减不增 + 重复代码报告 + pytest + swift build/test + `tsc --noEmit`）。
+- 三端一起跑：`bash scripts/check-all.sh`，依次是架构约束（`check-arch.mjs --strict`）→ 协议样例未漂移（`gen-protocol-fixtures.mjs --check`）→ 文档引用（`check-doc-refs.mjs --self-test`，含 32 份文档、82 处符号引用）→ 基线只减不增（`check-baseline-growth.mjs`）→ 重复代码报告（`check-dup.mjs --report-only`）→ semgrep 安全规则（只拦 ERROR 级；未安装 semgrep 时该步 rc=1）→ pytest → `swift build` + `swift test` → `tsc --noEmit` → `vitest run` → 覆盖率基线（`web/scripts/coverage-baseline.mjs`）。
 - 打包 `PiMac.app`：`bash deploy/make_app_bundle.sh`（组装 + `plutil -lint` + ad-hoc 签名，末尾打印绝对路径），细节见 §5.3。
 - Web 冒烟可单跑场景：`node scripts/e2e-smoke.mjs --only pair` / `--only reconnect` / `--only readonly` / `--only rw`；工作目录默认 `${TMPDIR}/pimac-web-e2e`，产物默认 `${WORK}/artifacts`。
-- 最近一次实测结果：pytest `133 passed`；`swift test` `Executed 38 tests, 0 failures`；`bash scripts/check-all.sh` 全部通过。
+- 最近一次实测（2026-12-01）：pytest `263 passed, 4 skipped`；`swift test` `Executed 54 tests, 0 failures`；`vitest run` `126 passed (9 files)`；`bash scripts/check-all.sh` 全绿。
 
 ---
 
@@ -175,7 +191,7 @@ PI_BIN="$(pwd)/fake_pi/fake_pi.py" .venv/bin/python -m picore --port 8787
 cd ../web && npm ci && npm run dev
 ```
 
-macOS 客户端：`cd macos && swift build && swift run PiMacApp`（首次需在应用内填入 base URL 与 token，或设置 `PIMAC_BASE_URL` / `PIMAC_TOKEN`）。
+macOS 客户端：`cd macos && swift build && swift run PiMacApp`（首次需在应用内填入 base URL 与 token，或直接给环境变量 `PIMAC_BASE_URL` / `PIMAC_TOKEN`，也可用 `PIMAC_TOKEN_FILE` 指向 `base_dir/token`；服务端侧认 `PIMAC_PORT` / `PIMAC_BASE_DIR` / `PI_BIN`，见 `macos/Sources/PiMacKit/Transport/BridgeConfiguration.swift` 与 `picore/picore/config.py`）。
 
 ---
 
@@ -185,37 +201,53 @@ macOS 客户端：`cd macos && swift build && swift run PiMacApp`（首次需在
 PiMac/
 ├── picore/                     Python 核心服务（fastapi + uvicorn）
 │   ├── picore/
-│   │   ├── __main__.py         CLI 入口：--host/--port/--base-dir/--pi-bin/--readonly/--print-token
+│   │   ├── __main__.py         CLI 入口：--host/--port/--base-dir/--pi-bin/--readonly/--print-token/--log-level
 │   │   ├── app.py              Engine 装配、tick 循环、health
-│   │   ├── config.py           Settings、状态文件、pi 启动规范（B3）
+│   │   ├── config.py           Settings、state.json（原子写 + .bak，过滤敏感键）、pi 启动规范（B3）
 │   │   ├── security.py         代理头、回环判定、Origin、ensure_within、redact
+│   │   ├── envpolicy.py        子进程环境白名单（PASSTHROUGH_EXACT / PASSTHROUGH_PREFIXES / build_child_env）
+│   │   ├── providers.py        provider 注册表（21 家，键名解析与云凭据开关）
+│   │   ├── errors.py           错误码与统一错误响应
 │   │   ├── audit.py            审计日志（JSONL）
-│   │   ├── api/                http.py / ws.py / auth.py / static.py
+│   │   ├── api/                http.py（路由）/ ws.py（WS）/ auth.py（token 与 require_local）/ static.py（静态托管）
 │   │   ├── rpc/                process.py（子进程）/ supervisor.py（项目运行时）/ commands.py / events.py
 │   │   ├── translate/          translate.py + commands.json（41 条风险规则）
 │   │   ├── devices.py          设备注册表（token 哈希）
 │   │   ├── pairing.py          配对状态机
 │   │   ├── permissions.py      权限卡片生命周期
-│   │   ├── sessions.py         会话存储
-│   │   ├── secrets.py          模型密钥内存表（白名单 + 掩码，B8）
+│   │   ├── sessions.py         会话存储与 _trash 回收站（512 MiB / 500 条 / 30 天上限）
+│   │   ├── secrets.py          模型密钥内存表（注册表白名单 + 掩码，B8）
 │   │   ├── stream.py           流式片段与下标
 │   │   └── workspace.py        文件浏览 / git / 命令审计（B9）
-│   ├── fake_pi/fake_pi.py      pi --mode rpc 模拟器（可注入故障）
-│   ├── tests/                  conftest + 测试文件（e2e_ws / pairing_devices / schema / secrets / security_config / stream_sessions / translate）
+│   ├── fake_pi/fake_pi.py      pi --mode rpc 模拟器（`FAKE_PI_MODE` 可注入 6 种故障，默认 normal）
+│   ├── tests/                  conftest + e2e_ws / env_policy / pairing_devices / pairing_recycle / providers /
+│   │                           real_pi / schema / schema_fixtures / secrets / security_config / stream_sessions /
+│   │                           translate / trash_api / trash_collect
 │   └── pyproject.toml
 ├── macos/                      Swift 客户端（SwiftPM，macOS 14+）
-│   ├── Sources/PiMacKit/       Transport / Domain / Model / Support（纯逻辑，不 import SwiftUI；Support/KeychainStore.swift 为密钥存储，B8）
-│   ├── Sources/PiMacApp/       SwiftUI 壳：AppModel、Views/、Support/LoginItemController.swift（登录项，B7）
-│   ├── Sources/PiMacSmoke/     冒烟入口
-│   └── Tests/PiMacKitTests/    DomainTests / KeychainStoreTests
+│   ├── Sources/PiMacKit/       Domain（PermissionCenter / SessionStore / WorkspaceStore）、Model（BridgeMessages /
+│   │                           BridgeModels / ChatModels / HTTPModels / PermissionModels）、Support（JSONValue /
+│   │                           KeychainStore（B8）/ PiLog / WebSocketOpenCenter）、Transport（BridgeClient /
+│   │                           BridgeConfiguration / BridgeEvents / PiCoreHTTPClient）
+│   ├── Sources/PiMacApp/       SwiftUI 壳：AppModel / PiMacApp / Views（Conversation / Files / Changes /
+│   │                           PermissionCard / Settings / CommandPalette / Root）/ Support/LoginItemController（B7）
+│   ├── Sources/PiMacSmoke/     冒烟入口 main.swift
+│   └── Tests/PiMacKitTests/    DomainTests / KeychainStoreTests / ProtocolFixtureTests
 ├── web/                        React + Vite PWA
-│   ├── src/                    bridge/ components/ lib/ state/ hooks/
-│   └── scripts/e2e-smoke.mjs   Puppeteer 端到端冒烟
+│   ├── src/                    App.tsx / main.tsx / bridge/client.ts / components/ / lib/（connection / http /
+│   │                           ledger / markdown / safeHref）/ hooks/useModel.ts / state/model.ts / protocol.ts / styles.css
+│   ├── tests/                  Composer / PermissionCard / connection / ledger / markdown / markdown.links /
+│   │                           protocol-fixture / safeHref / transcript（+ setup.ts），共 126 个用例
+│   ├── public/                 manifest.webmanifest / sw.js / icons/
+│   └── scripts/                e2e-smoke.mjs（Puppeteer）/ coverage-baseline.mjs
 ├── protocol/bridge.schema.json 协议字段级定义（47 个 $defs，34 个错误码）
-├── scripts/                    check-all.sh / check-arch.mjs / check-baseline-growth.mjs / check-dup.mjs
+├── scripts/                    check-all.sh / check-arch.mjs / check-baseline-growth.mjs / check-dup.mjs /
+│                               check-doc-refs.mjs / gen-protocol-fixtures.mjs / git-hooks
 ├── deploy/                     make_app_bundle.sh（组装 PiMac.app，B7）/ dev.pimac.core.plist（launchd 兜底）/ build.sh（三端构建）
-├── docs/                       PROTOCOL.md / PI_RPC.md / REVIEW_FIXES.md / IMPLEMENTATION_PLAN.md / constraints.md
-└── .github/workflows/quality.yml
+├── docs/                       PROTOCOL.md / PI_RPC.md / REVIEW_FIXES.md / IMPLEMENTATION_PLAN.md / constraints.md 等 9 份
+├── semgrep/pi-guard.yml        自定义安全规则（check-all 里只拦 ERROR 级）
+├── design/logo/                图标源文件（三端图标由此导出）
+└── .github/                    workflows/quality.yml + ISSUE_TEMPLATE/ + pull_request_template.md
 ```
 
 ---
@@ -224,6 +256,7 @@ PiMac/
 
 | 文档 | 内容 |
 |---|---|
+| `README.en.md` | 本文件的英文版（内容与中文版对齐） |
 | `docs/PROTOCOL.md` | 逐帧协议说明（信封、握手、流式、权限、错误码），行号指向实现 |
 | `docs/PI_RPC.md` | `pi --mode rpc` 命令/事件核对表、未验证项与降级策略、真机接入清单 |
 | `docs/REVIEW_FIXES.md` | 评审 B1–B9 与其余必改项 → 真实文件:行号 的落地对照（含「未落地」标注） |
@@ -252,4 +285,3 @@ PiMac/
 本项目以 [MIT 许可证](./LICENSE) 发布，Copyright (c) 2026 a2012s。
 
 所有直接依赖均为 MIT / BSD-3-Clause / Apache-2.0 / PSF-2.0 等宽松许可，无 copyleft 依赖，详见 [docs/DEPENDENCIES.md](./docs/DEPENDENCIES.md)。`pi` 二进制不在本仓库内、不随本项目分发，其许可由上游决定。
-*（内容由AI生成，仅供参考）*
