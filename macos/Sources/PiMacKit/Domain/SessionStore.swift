@@ -241,7 +241,9 @@ public final class SessionStore: ObservableObject {
                 )
             }
         case BridgeEventName.toolEnd:
-            let status: ChatStatus = payload.error == nil ? .done : .failed
+            // 以 pi 的 isError 为准；JSON null 的 error 不是错误（只有非 null 才算失败）。
+            let failed = payload.isError ?? (payload.error.map { !$0.isNull } ?? false)
+            let status: ChatStatus = failed ? .failed : .done
             if let existing = messages[targetIndex].toolRuns.firstIndex(where: { $0.toolCallId == payload.toolCallId }) {
                 messages[targetIndex].toolRuns[existing].status = status
                 if let result = ToolSummarizer.resultSummary(result: payload.result, error: payload.error) {

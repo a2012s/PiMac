@@ -146,10 +146,43 @@ public enum ToolSummarizer {
 
     public static func resultSummary(result: JSONValue?, error: JSONValue?) -> String? {
         if let error, !error.isNull {
-            return "错误：" + error.compactDescription(limit: 120)
+            return "错误：" + error.compactDescription(limit: 200)
         }
         guard let result, !result.isNull else { return nil }
+        if let text = textContent(from: result), !text.isEmpty {
+            return truncated(text, limit: 2000)
+        }
         return result.compactDescription(limit: 120)
+    }
+
+    /// 从 pi 的工具结果里提取可读文本：`{content:[{type:"text",text:...}]}` 或裸字符串/数组。
+    private static func textContent(from result: JSONValue) -> String? {
+        if let text = result.stringValue { return text }
+        let blocks: [JSONValue]
+        if let array = result.arrayValue {
+            blocks = array
+        } else if let content = result["content"] {
+            if let text = content.stringValue { return text }
+            guard let array = content.arrayValue else { return nil }
+            blocks = array
+        } else {
+            return nil
+        }
+        let texts = blocks.compactMap { block -> String? in
+            if let text = block.stringValue { return text }
+            guard let object = block.objectValue else { return nil }
+            let type = object["type"]?.stringValue ?? "text"
+            guard type == "text" || type == "output_text" else { return nil }
+            return object["text"]?.stringValue
+        }
+        guard !texts.isEmpty else { return nil }
+        return texts.joined(separator: "\n")
+    }
+
+    private static func truncated(_ text: String, limit: Int) -> String {
+        guard text.count > limit else { return text }
+        let end = text.index(text.startIndex, offsetBy: limit)
+        return String(text[..<end]) + "…"
     }
 
     private static func oneLine(_ text: String, limit: Int) -> String {

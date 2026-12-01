@@ -496,6 +496,7 @@ class ProjectRuntime:
                         "args": tool["args"],
                         "result": tool["result"],
                         "error": tool["error"],
+                        "isError": tool["isError"],
                     },
                 }
             )

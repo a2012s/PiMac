@@ -200,6 +200,8 @@ public struct ToolExecutionPayload: Sendable, Equatable {
     public let args: JSONValue?
     public let result: JSONValue?
     public let error: JSONValue?
+    /// pi 原生的失败标记。缺失时为 nil（老服务端只发 error），由调用方回退判定。
+    public let isError: Bool?
 
     public init?(payload: JSONValue?) {
         guard let object = payload?.objectValue else { return nil }
@@ -210,6 +212,7 @@ public struct ToolExecutionPayload: Sendable, Equatable {
         args = object["args"]
         result = object["result"]
         error = object["error"]
+        isError = object["isError"]?.boolValue
     }
 }
 

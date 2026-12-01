@@ -194,6 +194,31 @@ def test_invalid_messages_are_rejected(validator: Draft202012Validator) -> None:
             validator.validate(message)
 
 
+def test_tool_execution_end_requires_is_error(validator: Draft202012Validator) -> None:
+    payload = {
+        "toolCallId": "call-1",
+        "name": "bash",
+        "args": {"command": "cat README.md"},
+        "result": {"content": [{"type": "text", "text": "ok"}]},
+        "isError": False,
+    }
+    validator.validate(_base(type="event", projectId="p1", event="tool_execution_end", payload=payload))
+
+    missing = {key: value for key, value in payload.items() if key != "isError"}
+    with pytest.raises(ValidationError):
+        validator.validate(_base(type="event", projectId="p1", event="tool_execution_end", payload=missing))
+
+    # 其它 tool 阶段不强制 isError，避免把 start/update 误收口
+    validator.validate(
+        _base(
+            type="event",
+            projectId="p1",
+            event="tool_execution_start",
+            payload={"toolCallId": "call-2", "name": "bash", "args": {"command": "ls"}},
+        )
+    )
+
+
 def test_ui_request_payload_variants(validator: Draft202012Validator) -> None:
     for kind, payload in (
         ("select", {"kind": "select", "title": "允许执行？", "options": [{"label": "允许", "value": "yes"}], "defaultIndex": 0}),

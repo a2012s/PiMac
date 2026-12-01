@@ -84,13 +84,20 @@ def extract_tool_event(event: Mapping[str, Any]) -> dict[str, Any] | None:
     args = event.get("args") or event.get("arguments") or tool_call.get("arguments") or {}
     if not isinstance(args, Mapping):
         args = {"raw": args}
+    error = event.get("error")
+    # pi 的 tool_execution_end 只带布尔 isError，不带 error；老服务端/假 pi 可能仍用 error。
+    # 优先透传 isError，缺失时退回“error 非 null 即失败”，避免把成功误判成失败。
+    is_error = event.get("isError")
+    if is_error is None:
+        is_error = error is not None
     return {
         "phase": msg_type.replace("tool_execution_", ""),
         "toolCallId": str(event.get("toolCallId") or event.get("tool_call_id") or tool_call.get("id") or ""),
         "name": str(event.get("name") or event.get("toolName") or tool_call.get("name") or ""),
         "args": dict(args),
         "result": event.get("result"),
-        "error": event.get("error"),
+        "error": error,
+        "isError": bool(is_error),
     }
 
 

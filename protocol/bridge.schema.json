@@ -1501,6 +1501,28 @@
       "allOf": [
         {
           "$ref": "#/$defs/envelope"
+        },
+        {
+          "if": {
+            "properties": {
+              "event": {
+                "const": "tool_execution_end"
+              }
+            },
+            "required": [
+              "event"
+            ]
+          },
+          "then": {
+            "required": [
+              "payload"
+            ],
+            "properties": {
+              "payload": {
+                "$ref": "#/$defs/toolExecutionEndPayload"
+              }
+            }
+          }
         }
       ],
       "required": [
@@ -1541,6 +1563,42 @@
           "additionalProperties": true
         }
       }
+    },
+    "toolExecutionEndPayload": {
+      "title": "tool_execution_end 载荷（pi 的 isError 透传）",
+      "type": "object",
+      "required": [
+        "toolCallId",
+        "name",
+        "result",
+        "isError"
+      ],
+      "properties": {
+        "toolCallId": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "args": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "result": {},
+        "error": {
+          "type": [
+            "object",
+            "string",
+            "null"
+          ],
+          "additionalProperties": true
+        },
+        "isError": {
+          "type": "boolean",
+          "description": "pi 判定本次工具执行是否失败；客户端不得把 error=null 当作失败。"
+        }
+      },
+      "additionalProperties": true
     },
     "fsEntry": {
       "type": "object",

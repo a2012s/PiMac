@@ -11,7 +11,9 @@ on: [push, pull_request]
 
 jobs:
   arch:
-    runs-on: macos-14
+    # macos-14 镜像已于 2026-11-02 退役（GitHub 官方 changelog），该标签不再有 runner，
+    # job 会一直排队直到被取消（现象：steps=0、runner_name 为空）。改用 macos-15。
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -39,7 +41,7 @@ jobs:
       - run: cd picore && python -m pytest -q
 
   swift:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - run: cd macos && swift build && swift test

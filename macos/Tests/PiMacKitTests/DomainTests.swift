@@ -197,6 +197,72 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertEqual(store.messages.filter { $0.permissionIds.contains("perm-9") }.count, 1)
         XCTAssertFalse(store.messages.first { $0.text == "第一轮" }?.permissionIds.contains("perm-9") ?? true)
     }
+
+    /// 回归：JSON null 的 error 不是错误；以 pi 的 isError=false 判定成功（红叉误报）。
+    func testToolEndWithNullErrorAndIsErrorFalseIsDone() {
+        let store = SessionStore()
+        store.startTurn(TurnStarted(projectId: "p1", turnId: "t1", sessionId: nil, messageId: nil, startedAt: nil))
+        store.applyToolEvent(toolEnd(isError: .bool(false), error: .null))
+
+        let run = try! XCTUnwrap(store.messages.last?.toolRuns.last)
+        XCTAssertEqual(run.status, .done)
+        XCTAssertEqual(run.detail, "ok", "detail 应提取 content[].text，而不是原始 JSON")
+    }
+
+    func testToolEndWithIsErrorTrueIsFailed() {
+        let store = SessionStore()
+        store.startTurn(TurnStarted(projectId: "p1", turnId: "t1", sessionId: nil, messageId: nil, startedAt: nil))
+        store.applyToolEvent(toolEnd(isError: .bool(true), result: .object(["content": .array([.object(["type": .string("text"), "text": .string("boom")])])])))
+
+        let run = try! XCTUnwrap(store.messages.last?.toolRuns.last)
+        XCTAssertEqual(run.status, .failed)
+        XCTAssertEqual(run.detail, "boom")
+    }
+
+    /// 老服务端只发 error：非 null 仍判失败，null 或缺省判成功。
+    func testLegacyToolEndWithoutIsErrorFallsBackToErrorPresence() {
+        let store = SessionStore()
+        store.startTurn(TurnStarted(projectId: "p1", turnId: "t1", sessionId: nil, messageId: nil, startedAt: nil))
+        store.applyToolEvent(toolEnd(error: .string("boom")))
+        XCTAssertEqual(store.messages.last?.toolRuns.last?.status, .failed)
+
+        store.applyToolEvent(toolEnd())
+        XCTAssertEqual(store.messages.last?.toolRuns.last?.status, .done)
+    }
+
+    func testResultSummaryExtractsTextBlocksAndSkipsNonText() {
+        let result = JSONValue.object([
+            "content": .array([
+                .object(["type": .string("text"), "text": .string("第一行")]),
+                .object(["type": .string("image"), "data": .string("...")]),
+                .object(["type": .string("text"), "text": .string("第二行")]),
+            ])
+        ])
+        XCTAssertEqual(ToolSummarizer.resultSummary(result: result, error: .null), "第一行\n第二行")
+    }
+
+    private func toolEnd(
+        isError: JSONValue? = nil,
+        error: JSONValue? = nil,
+        result: JSONValue? = nil
+    ) -> EventMessage {
+        var payload: [String: JSONValue] = [
+            "toolCallId": "call-1",
+            "name": "bash",
+            "args": .object(["command": .string("cat README.md")]),
+            "result": result ?? .object([
+                "content": .array([.object(["type": .string("text"), "text": .string("ok")])])
+            ]),
+        ]
+        if let isError { payload["isError"] = isError }
+        if let error { payload["error"] = error }
+        return EventMessage(
+            projectId: "p1",
+            turnId: "t1",
+            event: BridgeEventName.toolEnd,
+            payload: .object(payload)
+        )
+    }
 }
 
 @MainActor
