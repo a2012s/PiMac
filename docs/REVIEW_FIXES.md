@@ -1,14 +1,3 @@
----
-AIGC:
-    Label: "1"
-    ContentProducer: 001191440300708461136T1XGW3
-    ProduceID: 52d7cbed3339caa07e492f0e7eefab0d_c6a94b82ed2611f1961f525400f8a581
-    ReservedCode1: warX6Ez8rwCaPNTXIL31tV8KAW1cYL1Y0lhSL5kd8cOawfpC8LlBNZlfnVJhX8O2M7OeInYHxzDlZB6JacgOBbdAl21LrpHMW343tgEwpN2bnqbQq+fF5h2hbtwE07UzyUIgd3GOZuAZSeecF0RRfwHyY8tsAlf6v6ix3kTAsoETS3UNiB8OllP/TSY=
-    ContentPropagator: 001191440300708461136T1XGW3
-    PropagateID: 52d7cbed3339caa07e492f0e7eefab0d_c6a94b82ed2611f1961f525400f8a581
-    ReservedCode2: warX6Ez8rwCaPNTXIL31tV8KAW1cYL1Y0lhSL5kd8cOawfpC8LlBNZlfnVJhX8O2M7OeInYHxzDlZB6JacgOBbdAl21LrpHMW343tgEwpN2bnqbQq+fF5h2hbtwE07UzyUIgd3GOZuAZSeecF0RRfwHyY8tsAlf6v6ix3kTAsoETS3UNiB8OllP/TSY=
----
-
 # 评审意见落地对照表（B1–B9 与其余必改项）
 
 本文件把评审意见中的 9 个阻断项（B1–B9）与其余必改项，逐条映射到仓库中的真实文件与行号。

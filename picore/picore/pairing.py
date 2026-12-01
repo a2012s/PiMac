@@ -65,12 +65,14 @@ class PairingManager:
         approve_window: float = 5.0,
         clock: Callable[[], float] = time.time,
         max_attempts: int = 5,
+        max_pairings: int = 256,
     ) -> None:
         self._devices = devices
         self._ttl = ttl
         self._approve_window = approve_window
         self._clock = clock
         self._max_attempts = max_attempts
+        self._max_pairings = max_pairings
         self._lock = threading.RLock()
         self._pairings: dict[str, Pairing] = {}
 
@@ -86,6 +88,43 @@ class PairingManager:
             elif pairing.verify_deadline is not None and pairing.verify_deadline <= now and pairing.state == "claimed":
                 pairing.state = "expired"
                 pairing.token = None
+        self._prune(now)
+
+    _FINAL_STATES = frozenset({"approved", "denied", "consumed", "expired"})
+
+    def _prune(self, now: float | None = None) -> None:
+        """删除"终态 + 已过保留期"的配对对象。
+
+        评审 P2 指出的另一半问题：``_purge`` 只把 ``state`` 改成 ``expired``，
+        对象本身永不从 ``_pairings`` 里移除，长跑（尤其反复点"生成配对码"）会让字典
+        无限增长，也让"按池聚合"的计数逻辑把历史对象的陈旧计数算进当前判定。
+
+        保留期取 ``ttl``（默认 300s）：终态对象在 ``expires_at + ttl`` 之后才删，
+        给客户端留出读取状态/错误提示的窗口，又不会长期驻留。
+        """
+        now = self._clock() if now is None else now
+        keep_before = now - self._ttl
+        for pairing_id, pairing in list(self._pairings.items()):
+            if pairing.state in self._FINAL_STATES and pairing.expires_at <= keep_before:
+                del self._pairings[pairing_id]
+        overflow = len(self._pairings) - self._max_pairings
+        if overflow <= 0:
+            return
+        # 兜底上限：仍超限时按创建时间从旧到新淘汰终态对象；活跃对象（created/claimed）
+        # 永远最后考虑，宁可暂时超限也不打断正在进行的配对。
+        finals = sorted(
+            (p for p in self._pairings.values() if p.state in self._FINAL_STATES),
+            key=lambda p: p.created_at,
+        )
+        for pairing in finals[:overflow]:
+            self._pairings.pop(pairing.pairing_id, None)
+
+    def _active_created(self) -> Pairing | None:
+        """当前唯一处于 "created" 的配对（``new_code`` 保证同时只留一条）。"""
+        for pairing in self._pairings.values():
+            if pairing.state == "created":
+                return pairing
+        return None
 
     def _get(self, pairing_id: str) -> Pairing:
         pairing = self._pairings.get(pairing_id)
@@ -110,6 +149,8 @@ class PairingManager:
                 expires_at=now + self._ttl,
             )
             self._pairings[pairing.pairing_id] = pairing
+            # 新增之后再裁一次，保证 _pairings 规模连同刚建的这条一起不超上限
+            self._prune(now)
             return pairing
 
     def renew(self, pairing_id: str) -> Pairing:
@@ -138,14 +179,22 @@ class PairingManager:
                 # 码是真实发过的，但已过期 / 已使用 / 已撤销
                 raise PimacError(ErrorCode.PAIR_EXPIRED, "配对码已失效或已被使用，请重新生成。")
             if target is None:
-                # 统计失败次数，防止暴力枚举
-                for pairing in self._pairings.values():
-                    if pairing.state == "created":
-                        pairing.attempts += 1
-                if any(p.attempts > self._max_attempts for p in self._pairings.values()):
-                    for pairing in self._pairings.values():
-                        if pairing.state == "created":
-                            pairing.state = "expired"
+                # 失败次数**只记到当前活跃码这一条**上（评审 P2）。
+                # 旧实现是"给所有 created 加 1，再用 any() 遍历整个池子（含历史 expired
+                # 对象）判定是否超限"，于是上一轮已经作废的计数会跨码累积，把新生成的码
+                # 无辜判死；聚合对象数也无上限。现在语义清晰：错够 max_attempts 次，
+                # 当前这条码作废，用户重新生成即可，与历史无关。
+                active = self._active_created()
+                if active is not None:
+                    active.attempts += 1
+                    if active.attempts > self._max_attempts:
+                        active.state = "expired"
+                        active.token = None
+                        raise PimacError(
+                            ErrorCode.PAIR_BAD_CODE,
+                            "配对码错误次数过多，本次配对码已作废，请重新生成。",
+                            details={"attempts": active.attempts, "maxAttempts": self._max_attempts},
+                        )
                 raise PimacError(ErrorCode.PAIR_BAD_CODE, "配对码无效或已使用。")
             target.state = "claimed"
             target.device_name = device_name or device_kind

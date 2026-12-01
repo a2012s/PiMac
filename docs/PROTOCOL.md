@@ -1,20 +1,9 @@
----
-AIGC:
-    Label: "1"
-    ContentProducer: 001191440300708461136T1XGW3
-    ProduceID: 52d7cbed3339caa07e492f0e7eefab0d_c59241f1ed2611f1961f525400f8a581
-    ReservedCode1: 1zINqOPd/2UA5bh/j0/RC1NPdHxJJA1dueB9IrH7LDpBLP7Kqu2AATOkGEpLlmIuDKYFOqLofpBkSi5KiYxu2Oh+8zWvoyQ/QDq+9dUnvAUz5Lkc99O0bGQOllsO3ACjJM4Y/fpE0XlrOKOI0f2MOknVxmpX9ByZQ9y8LAvXDdhAanXgmNz2sclAtDc=
-    ContentPropagator: 001191440300708461136T1XGW3
-    PropagateID: 52d7cbed3339caa07e492f0e7eefab0d_c59241f1ed2611f1961f525400f8a581
-    ReservedCode2: 1zINqOPd/2UA5bh/j0/RC1NPdHxJJA1dueB9IrH7LDpBLP7Kqu2AATOkGEpLlmIuDKYFOqLofpBkSi5KiYxu2Oh+8zWvoyQ/QDq+9dUnvAUz5Lkc99O0bGQOllsO3ACjJM4Y/fpE0XlrOKOI0f2MOknVxmpX9ByZQ9y8LAvXDdhAanXgmNz2sclAtDc=
----
-
 # PiMac Bridge 协议 v1.0
 
 本文是机器可读定义 `protocol/bridge.schema.json` 的**文字说明**，面向实现者与排查者。
 
 - 真源：`protocol/bridge.schema.json`（`x-protocol-version = "1.0"`、`x-protocol-major = 1`）。本文与 schema 冲突时以 schema 为准，并应提 PR 修正本文。
-- 服务端常量：`picore/picore/config.py:25`（`PROTOCOL_VERSION = "1.0"`）、`picore/picore/config.py:24`（`SERVER_VERSION = "0.1.0"`）。
+- 服务端常量：`picore/picore/config.py`（`PROTOCOL_VERSION = "1.0"`）、`picore/picore/config.py`（`SERVER_VERSION = "0.1.0"`）。
 - 一致性门禁：`picore/tests/test_schema.py` 校验 schema 中每条消息都能被服务端归一化接收，`picore/tests/test_security_config.py` 校验错误码枚举与 schema 的 `errorCode` 枚举逐字一致。
 - 客户端实现参照：macOS 侧 `macos/Sources/PiMacKit/Transport/BridgeClient.swift`，Web 侧 `web/src/bridge/client.ts` 与 `web/src/protocol.ts`。
 
@@ -24,31 +13,31 @@ AIGC:
 
 | 项目 | 取值 | 实现位置 |
 |---|---|---|
-| WebSocket | `GET /api/ws?token=<token>`（同源，无子路径） | `picore/picore/api/ws.py:105` |
-| HTTP API | 前缀 `/api`，路由清单见 §1.3 | `picore/picore/api/http.py:71` |
+| WebSocket | `GET /api/ws?token=<token>`（同源，无子路径） | `picore/picore/api/ws.py` |
+| HTTP API | 前缀 `/api`，路由清单见 §1.3 | `picore/picore/api/http.py` |
 | 自检页与静态资源 | `GET /`、`/manifest.webmanifest`、`/sw.js`、`/static/<path>` | `picore/picore/api/static.py` |
 | 编码 | 单条 JSON 对象（非 JSON-RPC 批量数组），UTF-8 | `picore/picore/api/ws.py:_parse` |
 
 ### 1.1 鉴权
 
-Token 提取顺序（`picore/picore/api/auth.py:36` `extract_token`）：
+Token 提取顺序（`picore/picore/api/auth.py` `extract_token`）：
 
 1. `Authorization: Bearer <token>`
 2. `X-PiMac-Token: <token>`（大小写两种拼写都接受）
 3. query string `?token=<token>`
 
-Token 校验顺序（`picore/picore/api/auth.py:53` `_resolve`）：
+Token 校验顺序（`picore/picore/api/auth.py` `_resolve`）：
 
-1. 先按**设备 token** 校验（`DeviceRegistry.verify`，`picore/picore/devices.py:103`，常数时间比较，跳过已吊销设备）；
-2. 再按**静态 token** 校验（`security.constant_time_equals`，`picore/picore/security.py:25`）；
+1. 先按**设备 token** 校验（`DeviceRegistry.verify`，`picore/picore/devices.py`，常数时间比较，跳过已吊销设备）；
+2. 再按**静态 token** 校验（`security.constant_time_equals`，`picore/picore/security.py`）；
 3. 无 token 时：仅当 `Settings.readonly` 为真且未配置静态 token，才允许匿名只读连接（`token_source="anonymous"`），否则抛 `AUTH_MISSING_TOKEN`；
 4. token 存在但不匹配任何来源 → `AUTH_BAD_TOKEN`。
 
-`authenticate_http`（`picore/picore/api/auth.py:80`）与 `authenticate_ws`（`picore/picore/api/auth.py:88`）共用同一 `_resolve`，因此 HTTP 与 WS 的认证口径一致（该一致性由 `picore/tests/test_pairing_devices.py` 覆盖）。
+`authenticate_http`（`picore/picore/api/auth.py`）与 `authenticate_ws`（`picore/picore/api/auth.py`）共用同一 `_resolve`，因此 HTTP 与 WS 的认证口径一致（该一致性由 `picore/tests/test_pairing_devices.py` 覆盖）。
 
 ### 1.2 Origin 校验
 
-`security.check_origin`（`picore/picore/security.py:59`）语义：
+`security.check_origin`（`picore/picore/security.py`）语义：
 
 - 无 `Origin` 头 → 通过（原生客户端不带 Origin，由 token 兜底）；
 - `Origin: null` → 拒绝，抛 `ORIGIN_REJECTED`；
@@ -58,27 +47,27 @@ Token 校验顺序（`picore/picore/api/auth.py:53` `_resolve`）：
 
 | 方法 | 路径 | 鉴权 | 说明 |
 |---|---|---|---|
-| GET | `/health` | 无 | 健康检查（`http.py:79`） |
-| GET | `/status` | token | 服务端状态（`http.py:83`） |
-| POST | `/pair/new` | token + 本机 | 见 §7（`http.py:98`） |
-| POST | `/pair/claim` | 一次性 code | 见 §7（`http.py:119`） |
-| GET | `/pair/status/{pairing_id}` | 无 | 见 §7（`http.py:145`） |
-| POST | `/pair/approve` | token + 本机 | 见 §7（`http.py:149`） |
-| POST | `/pair/deny` | token + 本机 | `http.py:167` |
-| GET | `/pair/pending` | token + 本机 | `http.py:182` |
-| GET | `/devices` | token | `http.py:189` |
-| POST | `/devices/{device_id}/revoke` | token | `http.py:193` |
-| GET/POST | `/projects` | token | `http.py:208` / `http.py:212` |
-| GET | `/sessions`、`/sessions/{id}`、`/sessions-trash` | token | `http.py:231` / `236` / `262` |
-| POST | `/sessions/{id}/delete` | token | `http.py:240` |
-| GET | `/fs/list`、`/fs/file`、`/fs/excluded` | token | `http.py:267` / `271` / `285` |
-| GET | `/git/changes`、`/git/diff`、`/git/worktrees` | token | `http.py:290` / `294` / `303` |
-| POST | `/git/worktrees/remove` | token | `http.py:307` |
-| GET | `/permissions` | token | `http.py:313` |
-| POST | `/permissions/{permission_id}/answer` | token | `http.py:317` |
-| POST | `/permissions/{permission_id}/close` | token | `http.py:331` |
-| GET | `/audit` | token | `http.py:338` |
-| GET | `/translate/rules`、POST `/translate` | token | `http.py:342` / `346` |
+| GET | `/health` | 无 | 健康检查（`http.py`） |
+| GET | `/status` | token | 服务端状态（`http.py`） |
+| POST | `/pair/new` | token + 本机 | 见 §7（`http.py`） |
+| POST | `/pair/claim` | 一次性 code | 见 §7（`http.py`） |
+| GET | `/pair/status/{pairing_id}` | 无 | 见 §7（`http.py`） |
+| POST | `/pair/approve` | token + 本机 | 见 §7（`http.py`） |
+| POST | `/pair/deny` | token + 本机 | `http.py` |
+| GET | `/pair/pending` | token + 本机 | `http.py` |
+| GET | `/devices` | token | `http.py` |
+| POST | `/devices/{device_id}/revoke` | token | `http.py` |
+| GET/POST | `/projects` | token | `http.py` / `http.py` |
+| GET | `/sessions`、`/sessions/{id}`、`/sessions-trash` | token | `http.py` / `236` / `262` |
+| POST | `/sessions/{id}/delete` | token | `http.py` |
+| GET | `/fs/list`、`/fs/file`、`/fs/excluded` | token | `http.py` / `271` / `285` |
+| GET | `/git/changes`、`/git/diff`、`/git/worktrees` | token | `http.py` / `294` / `303` |
+| POST | `/git/worktrees/remove` | token | `http.py` |
+| GET | `/permissions` | token | `http.py` |
+| POST | `/permissions/{permission_id}/answer` | token | `http.py` |
+| POST | `/permissions/{permission_id}/close` | token | `http.py` |
+| GET | `/audit` | token | `http.py` |
+| GET | `/translate/rules`、POST `/translate` | token | `http.py` / `346` |
 
 ---
 
@@ -86,9 +75,9 @@ Token 校验顺序（`picore/picore/api/auth.py:53` `_resolve`）：
 
 ### 2.1 首帧必须是 hello
 
-服务端接受连接后**先鉴权再 accept**：鉴权失败时先 `accept()`、发一帧 `error`、再以 `4401` 关闭（`picore/picore/api/ws.py:110`）。这样做的原因是握手早期 `_sender_loop` 尚未消费队列，若走队列发错误帧会被取消，客户端表现为"连上了但一直没响应"。
+服务端接受连接后**先鉴权再 accept**：鉴权失败时先 `accept()`、发一帧 `error`、再以 `4401` 关闭（`picore/picore/api/ws.py`）。这样做的原因是握手早期 `_sender_loop` 尚未消费队列，若走队列发错误帧会被取消，客户端表现为"连上了但一直没响应"。
 
-`accept` 之后，服务端在 **15 秒**内等待首帧文本（`picore/picore/api/ws.py:130`）。超时或非 JSON、或 `type != "hello"` → `BAD_REQUEST` 并以 `4400` 关闭（`ws.py:133`，经 `_reject`，`ws.py:223`）。
+`accept` 之后，服务端在 **15 秒**内等待首帧文本（`picore/picore/api/ws.py`）。超时或非 JSON、或 `type != "hello"` → `BAD_REQUEST` 并以 `4400` 关闭（`ws.py`，经 `_reject`，`ws.py`）。
 
 ### 2.2 hello 字段
 
@@ -96,10 +85,10 @@ Token 校验顺序（`picore/picore/api/auth.py:53` `_resolve`）：
 
 | 字段 | 类型 | 必填 | 服务端实际处理 |
 |---|---|---|---|
-| `type` | `"hello"` | 是 | 强制校验（`ws.py:132`） |
-| `id` | string | 是（schema） | 原样回填到 `hello.ack.id`（`ws.py:148`） |
-| `protocolVersion` | string | 是（schema） | **为空则跳过版本校验**；非空则只比较主版本（`ws.py:136`） |
-| `clientKind` | `"mac" \| "phone" \| "pwa" \| "test"` | 是（schema） | 缺失时按 `"unknown"` 记录，不拒绝（`ws.py:153`） |
+| `type` | `"hello"` | 是 | 强制校验（`ws.py`） |
+| `id` | string | 是（schema） | 原样回填到 `hello.ack.id`（`ws.py`） |
+| `protocolVersion` | string | 是（schema） | **为空则跳过版本校验**；非空则只比较主版本（`ws.py`） |
+| `clientKind` | `"mac" \| "phone" \| "pwa" \| "test"` | 是（schema） | 缺失时按 `"unknown"` 记录，不拒绝（`ws.py`） |
 | `deviceId` | string | 否 | 仅记录 |
 | `clientVersion` | string | 否 | 仅记录 |
 | `capabilities` | `{string: bool}` | 否 | 仅记录，用于客户端自描述 |
@@ -108,13 +97,13 @@ Token 校验顺序（`picore/picore/api/auth.py:53` `_resolve`）：
 
 ### 2.3 版本协商规则
 
-- 协商粒度是**主版本**：`_major(client_protocol) != PROTOCOL_MAJOR`（`ws.py:136`，`PROTOCOL_MAJOR = "1"` 见 `ws.py:31`）。`1.0`、`1.3` 均视为兼容，`2.0` 不兼容。
+- 协商粒度是**主版本**：`_major(client_protocol) != PROTOCOL_MAJOR`（`ws.py`，`PROTOCOL_MAJOR = "1"` 见 `ws.py`）。`1.0`、`1.3` 均视为兼容，`2.0` 不兼容。
 - 不兼容 → `PROTOCOL_VERSION_UNSUPPORTED`（HTTP 映射 400），`details` 带 `{"client": ..., "server": "1.0"}`，随后 `4400` 关闭。
 - 服务端**不做**向下/向上兼容转换：主版本不同直接拒绝，由客户端提示升级。
 
 ### 2.4 hello.ack
 
-成功响应（`ws.py:146`）：
+成功响应（`ws.py`）：
 
 | 字段 | 说明 |
 |---|---|
@@ -128,9 +117,9 @@ Token 校验顺序（`picore/picore/api/auth.py:53` `_resolve`）：
 | `capabilities` | 服务端能力开关，见下 |
 | `ts` | 服务端时间戳（秒，浮点） |
 
-服务端能力集合 `SERVER_CAPABILITIES`（`ws.py:22`）固定为 `session`、`turn`、`stream`、`ui`、`fs`、`git` 六项，均为 `true`。
+服务端能力集合 `SERVER_CAPABILITIES`（`ws.py`）固定为 `session`、`turn`、`stream`、`ui`、`fs`、`git` 六项，均为 `true`。
 
-客户端侧握手超时为 **10 秒**（`macos/Sources/PiMacKit/Transport/BridgeClient.swift:32`）。超时后客户端置 `handshakeTimedOut = true` 并唤醒挂起的 ack 等待者（`BridgeClient.swift:291`），避免"连接成功但永不 ack"导致重连停摆。
+客户端侧握手超时为 **10 秒**（`macos/Sources/PiMacKit/Transport/BridgeClient.swift`）。超时后客户端置 `handshakeTimedOut = true` 并唤醒挂起的 ack 等待者（`BridgeClient.swift`），避免"连接成功但永不 ack"导致重连停摆。
 
 ---
 
@@ -154,36 +143,36 @@ Token 校验顺序（`picore/picore/api/auth.py:53` `_resolve`）：
 
 ### 3.1 客户端 → 服务端请求与响应映射
 
-`_dispatch`（`picore/picore/api/ws.py:238`）实现如下：
+`_dispatch`（`picore/picore/api/ws.py`）实现如下：
 
 | 请求 `type` | 必带 `projectId` | 只读模式拦截 | 响应 |
 |---|---|---|---|
-| `ping` | 否 | 否 | `pong`（`ws.py:253`） |
-| `sys.health` | 否 | 否 | `sys.health`（`ws.py:256`） |
-| `prompt` | 是 | 是 | `result`，`action="prompt"`，含 `turnId`（`ws.py:265`） |
-| `steer` | 是 | 是 | `result`，`action="steer"`，含 `requestId`（`ws.py:273`） |
-| `abort` | 是 | 是 | `result`，`action="abort"`（`ws.py:279`） |
-| `get_messages` | 是 | 否 | `messages.result`（`ws.py:285`） |
-| `new_session` | 是 | 是 | `result`，含 `sessionId`（`ws.py:298`） |
-| `switch_session` | 是 | 是 | `result`，含 `sessionId`（`ws.py:304`） |
-| `compact` | 是 | 是 | `result`，`action="compact"`（`ws.py:310`） |
-| `stream.resend` | 是 | 否 | `stream.resend`（`ws.py:316`） |
-| `ui.response` | 是 | 否 | `result`，`action="ui.response"`（`ws.py:326`） |
+| `ping` | 否 | 否 | `pong`（`ws.py`） |
+| `sys.health` | 否 | 否 | `sys.health`（`ws.py`） |
+| `prompt` | 是 | 是 | `result`，`action="prompt"`，含 `turnId`（`ws.py`） |
+| `steer` | 是 | 是 | `result`，`action="steer"`，含 `requestId`（`ws.py`） |
+| `abort` | 是 | 是 | `result`，`action="abort"`（`ws.py`） |
+| `get_messages` | 是 | 否 | `messages.result`（`ws.py`） |
+| `new_session` | 是 | 是 | `result`，含 `sessionId`（`ws.py`） |
+| `switch_session` | 是 | 是 | `result`，含 `sessionId`（`ws.py`） |
+| `compact` | 是 | 是 | `result`，`action="compact"`（`ws.py`） |
+| `stream.resend` | 是 | 否 | `stream.resend`（`ws.py`） |
+| `ui.response` | 是 | 否 | `result`，`action="ui.response"`（`ws.py`） |
 
 规则：
 
-- 除 `ping` / `sys.health` 外，缺 `projectId` → `BAD_REQUEST`（`ws.py:260`）。
-- 只读模式下 `prompt` / `steer` / `abort` / `new_session` / `switch_session` / `compact` 六类一律抛 `READ_ONLY_MODE`（`ws.py:262`）。这是**服务端拒绝**，不是前端灰化按钮。
-- 未知 `type` → `BAD_REQUEST`，`details.type` 给出原值（`ws.py:342`）。
-- 所有响应帧统一带 `replyTo`（= 请求 `id`）、`id`、`ts`，若请求带 `projectId` 则回填（`ws.py:246`）。
+- 除 `ping` / `sys.health` 外，缺 `projectId` → `BAD_REQUEST`（`ws.py`）。
+- 只读模式下 `prompt` / `steer` / `abort` / `new_session` / `switch_session` / `compact` 六类一律抛 `READ_ONLY_MODE`（`ws.py`）。这是**服务端拒绝**，不是前端灰化按钮。
+- 未知 `type` → `BAD_REQUEST`，`details.type` 给出原值（`ws.py`）。
+- 所有响应帧统一带 `replyTo`（= 请求 `id`）、`id`、`ts`，若请求带 `projectId` 则回填（`ws.py`）。
 
 ### 3.2 兼容别名
 
-`TYPE_ALIASES`（`ws.py:35`）接受驼峰写法：`getMessages → get_messages`、`newSession → new_session`、`switchSession → switch_session`。仅为兼容早期客户端，新代码应使用下划线形式。
+`TYPE_ALIASES`（`ws.py`）接受驼峰写法：`getMessages → get_messages`、`newSession → new_session`、`switchSession → switch_session`。仅为兼容早期客户端，新代码应使用下划线形式。
 
 ### 3.3 错误帧
 
-`{"type": "error", "id": <新生成>, "error": {"code", "message", "details"?, "retryable"?}, "ts"}`（`ws.py:214`）。`error.code` 取值见 §6。
+`{"type": "error", "id": <新生成>, "error": {"code", "message", "details"?, "retryable"?}, "ts"}`（`ws.py`）。`error.code` 取值见 §6。
 
 ---
 
@@ -193,9 +182,9 @@ Token 校验顺序（`picore/picore/api/auth.py:53` `_resolve`）：
 
 - 作用域是三元组 `(projectId, turnId, messageId)`，每条 assistant 消息独立计数（`picore/picore/stream.py` `StreamAggregator._state`）。
 - 从 **1** 开始，每次真正发出 `stream.delta` 时自增 1（`stream.py` `_emit`），不跳号、不复用。
-- 合批阈值：每 **24ms** 或累积 **≥20 字符**冲刷一帧（`picore/picore/config.py:82`、`config.py:83`）；`agent_settled` 与流结束时强制 `flush`，保证尾巴不丢。
+- 合批阈值：每 **24ms** 或累积 **≥20 字符**冲刷一帧（`picore/picore/config.py`、`config.py`）；`agent_settled` 与流结束时强制 `flush`，保证尾巴不丢。
 - `stream.delta` 字段：`type`、`id`、`projectId`、`turnId`、`messageId`、`seq`、`text`、`kind`（`text` / `thinking` / `tool`）。
-- 每消息保留最近 **8192** 条片段（`config.py:84` `stream_ring_size`，`_state` 以该值构造 `deque(maxlen=...)`），超出后淘汰最旧片段。
+- 每消息保留最近 **8192** 条片段（`config.py` `stream_ring_size`，`_state` 以该值构造 `deque(maxlen=...)`），超出后淘汰最旧片段。
 
 ### 4.2 客户端三条义务
 
@@ -215,21 +204,21 @@ Token 校验顺序（`picore/picore/api/auth.py:53` `_resolve`）：
 
 **路径 A：hello.lastSeq 被动补发（重连即补）**
 
-触发条件（`picore/picore/api/ws.py:162`）：
+触发条件（`picore/picore/api/ws.py`）：
 
 1. hello 带 `projectId`；
 2. `lastSeq` 是非空 `dict`；
 3. 该 `projectId` 已有 runtime（`supervisor.find`）；
 4. 能解析出 `turnId`：优先 hello 的 `turnId`，否则取 runtime 当前 turn。
 
-满足则服务端在 `hello.ack` **之后**把 `stream.resend` 帧逐条推入发送队列（`ws.py:166` → `stream.resend_for_last_seqs`），一帧一消息。
+满足则服务端在 `hello.ack` **之后**把 `stream.resend` 帧逐条推入发送队列（`ws.py` → `stream.resend_for_last_seqs`），一帧一消息。
 
 **路径 B：客户端主动请求**
 
 请求 `{"type": "stream.resend", "projectId", "turnId"?, "messageId", "lastSeq"? | "fromSeq"?}`：
 
-- `turnId` 缺失时取 runtime 当前 turn；`turnId` 与 `messageId` 任一为空 → `BAD_REQUEST`（`ws.py:323`）；
-- `fromSeq = int(lastSeq or fromSeq or 0)`（`ws.py:321`），即两个字段名等价，优先 `lastSeq`；
+- `turnId` 缺失时取 runtime 当前 turn；`turnId` 与 `messageId` 任一为空 → `BAD_REQUEST`（`ws.py`）；
+- `fromSeq = int(lastSeq or fromSeq or 0)`（`ws.py`），即两个字段名等价，优先 `lastSeq`；
 - 响应 `stream.resend`：`fromSeq` 回显客户端给的值，`deltas` 为 `seq >= fromSeq+1` 的片段，按 seq 升序，最多 1000 条（`stream.py` `resend` 的 `limit`）；
 - `truncated` 判定：`ring[0].seq > fromSeq+1`（`stream.py`）。
 
@@ -243,11 +232,11 @@ macOS 侧静默看门狗在服务端无响应约 **43 秒**时触发重连（`Br
 
 ### 5.1 归一化来源
 
-pi 侧发来的是 `extension_ui_request`，PiCore 统一归一化为 `ui.request`（`picore/picore/rpc/events.py:106` `normalize_ui_request`）：
+pi 侧发来的是 `extension_ui_request`，PiCore 统一归一化为 `ui.request`（`picore/picore/rpc/events.py` `normalize_ui_request`）：
 
 - `kind` 可能来自 `method`、`kind`、`uiType` 任意字段（小写化）；
-- `kind` 为空或等于 `permission` 时（老版本把权限确认与选择统一叫 permission），按"有无 `options`"推断：有 → `select`，无 → `confirm`（`events.py:111`）；
-- `kind` 仍不在 `UI_KINDS = {select, confirm, input, editor}`（`events.py:21`）内，或 `select` 拿不到任何合法 option → `normalize_ui_request` 返回 `None`（`events.py:114`、`events.py:121`），服务端不发 `ui.request`，改发 `event` 且 `event="ui.unsupported"`，同时写审计（`picore/picore/rpc/supervisor.py:494` `_open_permission`）。
+- `kind` 为空或等于 `permission` 时（老版本把权限确认与选择统一叫 permission），按"有无 `options`"推断：有 → `select`，无 → `confirm`（`events.py`）；
+- `kind` 仍不在 `UI_KINDS = {select, confirm, input, editor}`（`events.py`）内，或 `select` 拿不到任何合法 option → `normalize_ui_request` 返回 `None`（`events.py`、`events.py`），服务端不发 `ui.request`，改发 `event` 且 `event="ui.unsupported"`，同时写审计（`picore/picore/rpc/supervisor.py` `_open_permission`）。
 
 ### 5.2 四种 payload
 
@@ -269,17 +258,17 @@ pending ──answer──▶ answered
    └──超时───────────────▶ expired
 ```
 
-- 默认超时 `ui_request_timeout = 120.0` 秒（`picore/picore/config.py:86`），到点由 housekeeping 置 `expired` 并广播 `ui.resolved`。
-- `answer`（`picore/picore/permissions.py:158`）：状态非 `pending` 时抛 `UI_REQUEST_CLOSED`（`permissions.py:161`），因此**重复作答必然失败**——客户端必须先去重。
-- `close_turn`（`permissions.py:193`）：turn 结束时关闭该 turn 下全部 pending 卡。
+- 默认超时 `ui_request_timeout = 120.0` 秒（`picore/picore/config.py`），到点由 housekeeping 置 `expired` 并广播 `ui.resolved`。
+- `answer`（`picore/picore/permissions.py`）：状态非 `pending` 时抛 `UI_REQUEST_CLOSED`（`permissions.py`），因此**重复作答必然失败**——客户端必须先去重。
+- `close_turn`（`permissions.py`）：turn 结束时关闭该 turn 下全部 pending 卡。
 - `to_dict()` 恒为 `type="ui.request"`，`to_resolved()` 恒为 `type="ui.resolved"`，因此同一对象在开卡与销卡时类型不同，客户端不能按 `id` 混用。
 
 ### 5.4 幂等要求（同一 permissionId 重复投递）
 
 服务端双保险：
 
-1. `_open_permission` 先查 `permissions.find(permission_id)`，命中即 `return`，不建卡、不广播（`supervisor.py:526`，注释："同一 permissionId 已在册：只投递一次，重复事件不再建卡、不再广播。"）；
-2. `PermissionCenter.open` 本身也幂等：命中已有记录直接返回既有对象，且**不触发** `on_open` 回调（`permissions.py:98`）。
+1. `_open_permission` 先查 `permissions.find(permission_id)`，命中即 `return`，不建卡、不广播（`supervisor.py`，注释："同一 permissionId 已在册：只投递一次，重复事件不再建卡、不再广播。"）；
+2. `PermissionCenter.open` 本身也幂等：命中已有记录直接返回既有对象，且**不触发** `on_open` 回调（`permissions.py`）。
 
 客户端同样必须去重：macOS `PermissionCenter` 按 `permissionId` 全局去重；Web `AppModel` 收到 `ui.request` 先判断是否已跟踪，仅首次入列才触发自动作答。
 
@@ -291,13 +280,13 @@ pending ──answer──▶ answered
 {"type": "ui.response", "id": "...", "projectId": "...", "permissionId": "perm_...", "answer": {"value": "...", "index": 0, "text": "...", "cancelled": false}}
 ```
 
-服务端兼容两种形态：带 `answer` 对象，或平铺 `value` / `index` / `text` / `cancelled`（`ws.py:329`）。服务端 `permissions.answer()` 校验决策合法性（`validate_decision`，逐字比对选项 value），随后 `runtime.deliver_permission` 把 `extension_ui_response` 写回 pi 子进程，并广播 `ui.resolved`。
+服务端兼容两种形态：带 `answer` 对象，或平铺 `value` / `index` / `text` / `cancelled`（`ws.py`）。服务端 `permissions.answer()` 校验决策合法性（`validate_decision`，逐字比对选项 value），随后 `runtime.deliver_permission` 把 `extension_ui_response` 写回 pi 子进程，并广播 `ui.resolved`。
 
 ---
 
 ## 6. 错误码
 
-枚举定义唯一处：`picore/picore/errors.py:13`（`ErrorCode`）。HTTP 映射见 `errors.py:52`（`HTTP_STATUS`）。
+枚举定义唯一处：`picore/picore/errors.py`（`ErrorCode`）。HTTP 映射见 `errors.py`（`HTTP_STATUS`）。
 
 | 错误码 | HTTP | 语义 / 触发点 |
 |---|---|---|
@@ -346,17 +335,17 @@ pending ──answer──▶ answered
 
 | 端点 | 谁调用 | 服务端守卫 | 请求体 | 响应 | 实现 |
 |---|---|---|---|---|---|
-| `POST /pair/new` | Mac App | **token + 本机** | `{deviceName?}` | `{pairingId, code, expiresAt, createdAt, qrPayload}` | `http.py:98` |
-| `POST /pair/claim` | 手机 / PWA | 仅凭一次性 `code`（**无 token、无本机校验**） | `{code, deviceName?, deviceKind?}` | `{pairingId, verifyCode, deadlineAt}` | `http.py:119` |
-| `GET /pair/status/{pairing_id}` | 手机 / PWA | 无 | — | 见 §7.3 | `http.py:145` |
-| `POST /pair/approve` | Mac App | **token + 本机** | `{pairingId, verifyCode?}` | `{pairingId, state, deviceId}` | `http.py:149` |
+| `POST /pair/new` | Mac App | **token + 本机** | `{deviceName?}` | `{pairingId, code, expiresAt, createdAt, qrPayload}` | `http.py` |
+| `POST /pair/claim` | 手机 / PWA | 仅凭一次性 `code`（**无 token、无本机校验**） | `{code, deviceName?, deviceKind?}` | `{pairingId, verifyCode, deadlineAt}` | `http.py` |
+| `GET /pair/status/{pairing_id}` | 手机 / PWA | 无 | — | 见 §7.3 | `http.py` |
+| `POST /pair/approve` | Mac App | **token + 本机** | `{pairingId, verifyCode?}` | `{pairingId, state, deviceId}` | `http.py` |
 
 职责边界要点：
 
-- **发起与批准只能在本机做**：`/pair/new`、`/pair/approve`、`/pair/deny`、`/pair/pending` 走 `authenticate_http` + `require_local`（`http.py:99`、`http.py:151`），即"谁能在 Mac 面前操作，谁才能批准设备"。这解决了评审 B1 的"配对流程与配对接口只对本机开放冲突"。
-- **手机侧只做领取**：`/pair/claim` 不需要 token（手机此时还没有 token），凭 128bit `code` 换取 `pairingId + 4 位 verifyCode`，并把 `pair.pending` 广播给本机已连接的 Mac App（`http.py:137`）。
-- **一次一码**：`claim` 首用即失效（`picore/picore/pairing.py:124`），重复 claim 抛 `PAIR_BAD_CODE`。
-- **批准窗口 5 秒**：`pair_approve_window = 5.0`（`config.py:89`），`verifyCode` 错误最多 5 次，超限作废；码本身 TTL `pairing_ttl = 300.0` 秒（`config.py:88`）。
+- **发起与批准只能在本机做**：`/pair/new`、`/pair/approve`、`/pair/deny`、`/pair/pending` 走 `authenticate_http` + `require_local`（`http.py`、`http.py`），即"谁能在 Mac 面前操作，谁才能批准设备"。这解决了评审 B1 的"配对流程与配对接口只对本机开放冲突"。
+- **手机侧只做领取**：`/pair/claim` 不需要 token（手机此时还没有 token），凭 128bit `code` 换取 `pairingId + 4 位 verifyCode`，并把 `pair.pending` 广播给本机已连接的 Mac App（`http.py`）。
+- **一次一码**：`claim` 首用即失效（`picore/picore/pairing.py`），重复 claim 抛 `PAIR_BAD_CODE`。
+- **批准窗口 5 秒**：`pair_approve_window = 5.0`（`config.py`），`verifyCode` 错误最多 5 次，超限作废；码本身 TTL `pairing_ttl = 300.0` 秒（`config.py`）。
 
 ### 7.2 状态机
 
@@ -364,27 +353,27 @@ pending ──answer──▶ answered
 
 ### 7.3 token 一次性交付
 
-`GET /pair/status/{id}`（`pairing.py:188`）：
+`GET /pair/status/{id}`（`pairing.py`）：
 
 - `state="claimed"` → 返回 `verifyCode` 与 `expiresAt`，供手机显示 4 位校验码；
 - `state="approved"` 且未交付过 → 返回 `token`、`deviceId`，**同时**把 `token_delivered` 置真、`token` 置空、`state` 改为 `consumed`。因此第二次查询拿不到 token，明文 token 只在第一次响应里出现一次，且不落 `state.json`（`Settings.SENSITIVE_STATE_KEYS` 见 `picore/picore/config.py`）。
-- device token 形态：`secrets.token_urlsafe(32)` ⇒ 43 字符（`picore/picore/devices.py:90`），落盘只存 `sha256` 摘要（`devices.py` `register`）。
+- device token 形态：`secrets.token_urlsafe(32)` ⇒ 43 字符（`picore/picore/devices.py`），落盘只存 `sha256` 摘要（`devices.py` `register`）。
 
 ### 7.4 代理头判定（B1 核心）
 
 `picore/picore/security.py`：
 
 ```python
-PROXY_HEADERS = ("x-forwarded-for", "forwarded", "x-real-ip", "tailscale-user-login")   # security.py:14
+PROXY_HEADERS = ("x-forwarded-for", "forwarded", "x-real-ip", "tailscale-user-login")   # security.py 的 PROXY_HEADERS
 
-def request_is_local(host, headers, local_hosts) -> bool:                                 # security.py:52
+def request_is_local(host, headers, local_hosts) -> bool:                                 # security.py 的 request_is_local
     if has_proxy_headers(headers):
         return False          # 只要出现任一代理头，一律按"非本机"
     return is_local_host(host, local_hosts)
 ```
 
 - `is_local_host` 接受 `127.0.0.0/8`、`::1`、`::ffff:127.0.0.1`，并剥离 IPv6 方括号。
-- `require_local`（`auth.py:102`）在拒绝对带代理头的请求时，`details.reason = "proxy-headers"`；否则 `reason = "not-local"`，两者都映射 `PAIR_NOT_LOCAL`(403)。
+- `require_local`（`auth.py`）在拒绝对带代理头的请求时，`details.reason = "proxy-headers"`；否则 `reason = "not-local"`，两者都映射 `PAIR_NOT_LOCAL`(403)。
 - `uvicorn` 以 `proxy_headers=False` 启动（`picore/picore/__main__.py`），避免 uvicorn 自行改写客户端地址造成"看起来是本机"。
 - **`tailscale serve` 场景**：由于 `Tailscale-User-Login` 属于 `PROXY_HEADERS`，经 tailscale 反代访问时 `/pair/*` 必然被判非本机，配对不可用。这是设计选择（宁可拒绝，不可误判），手机侧配对应走 §7.1 的 `claim`（不经 Mac 的 HTTP 端口），或在 Mac 本机完成批准。
 
@@ -412,6 +401,6 @@ macOS token 解析优先级：`PIMAC_TOKEN` > `PIMAC_TOKEN_FILE` > `<baseDir>/to
 
 1. 任何字段变更**先改** `protocol/bridge.schema.json`，协议字段只允许在 schema 中定义一次（`AGENTS.md` 铁律）。
 2. 跑 `cd picore && .venv/bin/python -m pytest -q`（含 `test_schema.py` 的 schema↔实现一致性校验）。
-3. 破坏性变更提升 `x-protocol-major` 与 `PROTOCOL_MAJOR`（`picore/picore/api/ws.py:31`），并同步 `PROTOCOL_VERSION`（`picore/picore/config.py:25`）。
+3. 破坏性变更提升 `x-protocol-major` 与 `PROTOCOL_MAJOR`（`picore/picore/api/ws.py`），并同步 `PROTOCOL_VERSION`（`picore/picore/config.py`）。
 4. 同步本文档与两端类型定义；两端均编译通过后提交。
 *（内容由AI生成，仅供参考）*

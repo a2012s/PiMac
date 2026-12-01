@@ -1,14 +1,3 @@
----
-AIGC:
-    Label: "1"
-    ContentProducer: 001191440300708461136T1XGW3
-    ProduceID: 52d7cbed3339caa07e492f0e7eefab0d_c4e66e97ed2611f1a20652540072b1e8
-    ReservedCode1: XH1FUSzIImpQCFXQgvEe8XH1CUe6qmW2q4U64YKn+K26X5+u/TL5ni1n/EW/MNf1GmJ0xWHqHbfr5DakzI0lerMyMbrrAetuHEw5g82qvDevhjc7qW9KNCJ1cCrR6AachFwoKGMBSwEBYTgro+mL40M4cS1nX9KQALznwaO36Z8jNvnxKE+lhZHUaWU=
-    ContentPropagator: 001191440300708461136T1XGW3
-    PropagateID: 52d7cbed3339caa07e492f0e7eefab0d_c4e66e97ed2611f1a20652540072b1e8
-    ReservedCode2: XH1FUSzIImpQCFXQgvEe8XH1CUe6qmW2q4U64YKn+K26X5+u/TL5ni1n/EW/MNf1GmJ0xWHqHbfr5DakzI0lerMyMbrrAetuHEw5g82qvDevhjc7qW9KNCJ1cCrR6AachFwoKGMBSwEBYTgro+mL40M4cS1nX9KQALznwaO36Z8jNvnxKE+lhZHUaWU=
----
-
 # PiMac
 
 把 `pi --mode rpc` 这个命令行 Agent 包装成**只在本机可达**的 HTTP / WebSocket 桥，并配一个 macOS 原生壳与一个 Web PWA。
@@ -24,7 +13,7 @@ AIGC:
 |---|---|---|
 | 健康与版本 | `GET /health`（免 token）、`GET /status`（需 token） | 返回 `serverVersion` / `protocolVersion` / `mode` / `piAvailable` / `piVersion` / `projects` / `connections` / `uptime`，`/status` 另附 `registries` / `pendingPermissions` / `auth` |
 | 设备配对 | `POST /pair/new`、`/pair/claim`、`/pair/approve`、`/pair/deny`、`GET /pair/status/{id}`、`/pair/pending` | 三段式：本机创建配对码 → 手机 claim 出 4 位校验码 → 本机 approve 才发 device token |
-| 设备管理 | `GET /devices`、`POST /devices/{id}/revoke` | token 只存哈希（`devices.py:16`），列表不返回明文 |
+| 设备管理 | `GET /devices`、`POST /devices/{id}/revoke` | token 只存哈希（`devices.py` 的 `hash_token`），列表不返回明文 |
 | 项目 | `GET /projects`、`POST /projects` | 项目清单与登记，项目目录即 `pi` 子进程的 cwd |
 | 会话 | `GET /sessions`、`GET /sessions/{id}`、`POST /sessions/{id}/delete`、`GET /sessions-trash` | 会话文件落在 sessions 根目录（`ensure_within` 校验）；删除是**移入 `_trash` 的软删除，不做物理删除** |
 | 流式对话 | `WS /api/ws` | 首帧必须 `hello`，服务端回 `hello.ack`（含 `capabilities`）；`stream.delta` 带 `seq`，断线用 `stream.resend` 按 `lastSeq` 续传 |
@@ -54,7 +43,7 @@ AIGC:
 
 1. **后台任务 / 长任务不在 v1 范围（扩展可用）**。`picore` 只实现了 prompt / steer / abort / get_messages / new_session / switch_session / compact / extension_ui_response（见 `picore/picore/rpc/commands.py`），没有后台任务命令与事件。该能力属于后续扩展，v1 不承诺。
 2. **未对真实 `pi` 二进制做过实测**。全部 RPC 结论来自 `picore/fake_pi/fake_pi.py`（模拟器，可用 `FAKE_PI_MODE` 注入 crash / no_ready / garbage / hang_turn / flood / exit_mid_turn）。已提供可选真机集成测试 `picore/tests/test_real_pi.py`（默认 skip，设置 `PIMAC_REAL_PI_BIN=/path/to/pi` 才执行，覆盖握手 / prompt 流式 / get_messages / 权限往返）；未跑过真机时，接入前仍须按 `docs/PI_RPC.md` §6 核对。
-3. **数学公式不渲染**。`$...$` / `$$...$$` 一律降级为等宽纯文本（macOS `ChatModels.swift:183`、`ConversationView.swift:271`，Web `markdown.tsx:2,9`），不引入 KaTeX。
+3. **数学公式不渲染**。`$...$` / `$$...$$` 一律降级为等宽纯文本（macOS `ChatModels.swift` 的 `MarkdownLite`、`ConversationView.swift` 的 `segmentView`，Web `markdown.tsx`），不引入 KaTeX。
 4. **不提供正式签名 / 公证 / DMG**。`deploy/make_app_bundle.sh` 可产出本机可双击运行的 `PiMac.app`，但只能用 ad-hoc 签名（`codesign --force --deep -s -`）；本机 `security find-identity -v -p codesigning` 为 0 个有效身份，因此**无法做开发者签名、notarytool 公证与票据装订**，产物不能分发给其他机器。DMG 打包仍是待完成项。
 5. **登录项与密钥存储已实现，但受签名条件限制**。登录项走 `SMAppService.mainApp.register()`（`macos/Sources/PiMacApp/Support/LoginItemController.swift`），ad-hoc 签名下少数系统版本会判为「需审批」或「未找到」，此时设置界面给出明确提示与 `deploy/dev.pimac.core.plist` 的 launchd 兜底命令；API Key 只存系统钥匙串（`macos/Sources/PiMacKit/Support/KeychainStore.swift`），服务端只留内存。
 6. **不面向公网**。服务默认只绑 `127.0.0.1`，配对接口只接受本机直连；不提供 TLS、不做多用户、不做远程暴露。
@@ -66,21 +55,21 @@ AIGC:
 
 | 边界 | 实现位置 |
 |---|---|
-| 除 `GET /health` 外，所有 HTTP 接口需 token（`authorization` / `X-PiMac-Token` / query `token`） | `picore/picore/api/auth.py:36`、`:80` |
-| WS 握手同样走 token 校验，首帧必须 `hello`，否则 `BAD_REQUEST` | `picore/picore/api/ws.py`、`auth.py:88` |
-| 配对接口只接受本机直连：命中任何代理头即拒绝（`PAIR_NOT_LOCAL`） | `auth.py:102-111`、`security.py:14,32` |
+| 除 `GET /health` 外，所有 HTTP 接口需 token（`authorization` / `X-PiMac-Token` / query `token`） | `picore/picore/api/auth.py` 的 `extract_token`、`authenticate_http` |
+| WS 握手同样走 token 校验，首帧必须 `hello`，否则 `BAD_REQUEST` | `picore/picore/api/ws.py`、`auth.py` 的 `authenticate_ws` |
+| 配对接口只接受本机直连：命中任何代理头即拒绝（`PAIR_NOT_LOCAL`） | `auth.py` 的 `require_local`、`security.py` 的 `PROXY_HEADERS` / `has_proxy_headers` |
 | 服务端以 `proxy_headers=False` 启动，不信任 `X-Forwarded-*` | `picore/picore/__main__.py` |
-| device token 只存 SHA-256 哈希，状态文件不落明文 | `devices.py:16,80` |
-| 状态文件序列化过滤 `token` / `deviceToken` / `apiKey` 等敏感键 | `config.py:33,215` |
-| 模型密钥只允许 `ANTHROPIC_API_KEY*` / `OPENAI_API_KEY*` 前缀注入子进程，不落盘不进日志 | `supervisor.py:119`（`injected_secrets`）、`:136`（`_env`） |
-| 模型密钥客户端只存系统钥匙串（service `com.pimac.apikey`），界面只显示尾 4 位掩码 | `KeychainStore.swift:170,184` |
-| `/api/secrets` 三端点叠 `require_local` + token：`GET` 只回键名与 `***尾4位`，永不回明文 | `http.py:371,382,389`、`secrets.py:120,157` |
-| 密钥只保存在 PiCore 进程内存，不写状态文件、不进审计 | `secrets.py:72`（`SecretStore`）、`config.py:33,215` |
-| 文件路径必须落在项目根内，越界抛错 | `security.py:99`（`ensure_within`），调用点 `sessions.py:127,145` |
-| 本地命令 argv 直传、不经过 shell，凭空拼接即视为缺陷 | `workspace.py:92` |
-| 敏感动作逐条审计（配对、启停、写文件、git 变更、命令翻译） | `audit.py:74`，落 `logs/audit.log` |
-| 命令风险分级不执行：只给等级与理由 | `translate/translate.py:24,211` |
-| 只读模式：`--readonly` 下写操作被 `require_writable` 拒绝 | `auth.py:114` |
+| device token 只存 SHA-256 哈希，状态文件不落明文 | `devices.py` 的 `hash_token`、`DeviceRegistry._persist` |
+| 状态文件序列化过滤 `token` / `deviceToken` / `apiKey` 等敏感键 | `config.py` 的 `SENSITIVE_STATE_KEYS`、`StateStore.save` |
+| 模型密钥只允许 `ANTHROPIC_API_KEY*` / `OPENAI_API_KEY*` 前缀注入子进程，不落盘不进日志 | `supervisor.py` 的 `injected_secrets`、`_env` |
+| 模型密钥客户端只存系统钥匙串（service `com.pimac.apikey`），界面只显示尾 4 位掩码 | `KeychainStore.swift` 的 `service`、`save(name:value:)` |
+| `/api/secrets` 三端点叠 `require_local` + token：`GET` 只回键名与 `***尾4位`，永不回明文 | `http.py` 的 `put_secret` / `list_secrets` / `delete_secret`、`secrets.py` 的 `SecretStore.set` / `masked_hint` |
+| 密钥只保存在 PiCore 进程内存，不写状态文件、不进审计 | `secrets.py` 的 `SecretStore`、`config.py` 的 `SENSITIVE_STATE_KEYS`、`StateStore.save` |
+| 文件路径必须落在项目根内，越界抛错 | `security.py` 的 `ensure_within`，调用点 `sessions.py` 的 `session_path` / `list_sessions` |
+| 本地命令 argv 直传、不经过 shell，凭空拼接即视为缺陷 | `workspace.py` 的 `_run`（argv 直传不去 shell） |
+| 敏感动作逐条审计（配对、启停、写文件、git 变更、命令翻译） | `audit.py` 的 `AuditLog.record`，落 `logs/audit.log` |
+| 命令风险分级不执行：只给等级与理由 | `translate/translate.py` 的 `RISK_ORDER`、`translate_command` |
+| 只读模式：`--readonly` 下写操作被 `require_writable` 拒绝 | `auth.py` 的 `require_writable` |
 | 单实例：`picore.lock` 抢占，避免两个守护进程共用 base_dir | `picore/picore/__main__.py` |
 
 ---
@@ -113,11 +102,11 @@ cd web && PATH=/opt/homebrew/bin:$PATH node scripts/e2e-smoke.mjs
 
 ### 5.1 配置模型密钥（B8）
 
-- **设置入口**：macOS 应用菜单「设置…」（快捷键 ⌘,）打开设置面板 →「API Key」区域。面板打开时会先 `syncSecrets()` 拉取服务端状态（`macos/Sources/PiMacApp/AppModel.swift:294`），已配置项只显示掩码。
-- **只存 Keychain**：输入后先写系统钥匙串（service 固定 `com.pimac.apikey`，`macos/Sources/PiMacKit/Support/KeychainStore.swift:170,184`），再把同一个值 `PUT /api/secrets` 推给本机 PiCore；应用不写明文配置、不回填输入框。钥匙串不可用（`errSecMissingEntitlement` / `errSecInteractionNotAllowed`）时给出降级提示，不崩溃。
-- **服务端仅内存**：`picore/picore/secrets.py:72` 的 `SecretStore` 是纯内存表，进程重启即失效，需要重新推送；不写状态文件、不写审计日志明文（`config.py:33,215` 仍对敏感键脱敏）。
-- **只回尾 4 位掩码**：`GET /api/secrets` 仅返回键名与 `***` + 末 4 位（例如 `***9876`），`secrets.py:157 masked_hint` 负责生成；界面与 HTTP 响应都不会出现明文。替换与删除在同一面板完成（`DELETE /api/secrets/{name}`）。
-- **注入范围受限**：只有 spawn `pi` 子进程时，白名单键（`ANTHROPIC_API_KEY*` / `OPENAI_API_KEY*`）才进入该子进程环境（`supervisor.py:119`）；PiCore 自身环境与其它进程不受影响。
+- **设置入口**：macOS 应用菜单「设置…」（快捷键 ⌘,）打开设置面板 →「API Key」区域。面板打开时会先 `syncSecrets()` 拉取服务端状态（`macos/Sources/PiMacApp/AppModel.swift` 的 `syncSecrets`），已配置项只显示掩码。
+- **只存 Keychain**：输入后先写系统钥匙串（service 固定 `com.pimac.apikey`，`macos/Sources/PiMacKit/Support/KeychainStore.swift` 的 `service`、`save(name:value:)`），再把同一个值 `PUT /api/secrets` 推给本机 PiCore；应用不写明文配置、不回填输入框。钥匙串不可用（`errSecMissingEntitlement` / `errSecInteractionNotAllowed`）时给出降级提示，不崩溃。
+- **服务端仅内存**：`picore/picore/secrets.py` 的 `SecretStore` 是纯内存表，进程重启即失效，需要重新推送；不写状态文件、不写审计日志明文（`config.py` 的 `SENSITIVE_STATE_KEYS`、`StateStore.save` 仍对敏感键脱敏）。
+- **只回尾 4 位掩码**：`GET /api/secrets` 仅返回键名与 `***` + 末 4 位（例如 `***9876`），`secrets.py` 的 `masked_hint` 负责生成；界面与 HTTP 响应都不会出现明文。替换与删除在同一面板完成（`DELETE /api/secrets/{name}`）。
+- **注入范围受限**：只有 spawn `pi` 子进程时，白名单键（`ANTHROPIC_API_KEY*` / `OPENAI_API_KEY*`）才进入该子进程环境（`supervisor.py` 的 `injected_secrets`）；PiCore 自身环境与其它进程不受影响。
 - 三个端点都叠了 token 认证 + `require_local`（只接受本机直连），命中任何代理头即 403；路径补脚本或 CI 场景可直接走 HTTP：
 
 ```bash
@@ -133,7 +122,7 @@ curl -s -X DELETE http://127.0.0.1:8787/api/secrets/ANTHROPIC_API_KEY -H "X-PiMa
 ### 5.2 开机自动启动（B7）
 
 - 开关位置：设置面板「开机自动启动」→「登录 macOS 时自动启动 PiMac」。
-- 实现：`SMAppService.mainApp.register()` / `unregister()`（`macos/Sources/PiMacApp/Support/LoginItemController.swift:54,58,60`），注册后可在「系统设置 > 通用 > 登录项」中看到并关闭。
+- 实现：`SMAppService.mainApp.register()` / `unregister()`（`macos/Sources/PiMacApp/Support/LoginItemController.swift` 的 `setEnabled`），注册后可在「系统设置 > 通用 > 登录项」中看到并关闭。
 - **必须从 .app 启动**：`swift run PiMacApp` 是裸二进制，`Bundle.main` 无 `.app` 后缀，开关会明确提示「先打包」，不会静默失败。
 - **需审批**：ad-hoc 签名下系统可能返回 `.requiresApproval`，界面显示「登录项待系统批准」并提供「打开登录项设置」按钮；点击后到系统设置里手动允许即可。
 - **兜底**：若 `register()` 抛错或长期待审批，界面给出可复制的 launchd 兜底命令——把 `deploy/dev.pimac.core.plist` 里的 `__REPO_ROOT__` / `__HOME__` 替换后装进 `~/Library/LaunchAgents/`，再 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.pimac.core.plist`。该 plist 只常驻 Python 核心服务（`KeepAlive.SuccessfulExit=false`），不替代应用登录项。

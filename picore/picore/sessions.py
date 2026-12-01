@@ -22,6 +22,13 @@ SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 DEFAULT_ROOT = Path.home() / ".pi" / "agent" / "sessions"
 TRASH_DIRNAME = "_trash"
 
+# _trash 回收站阈值（评审 P3）：删除只做"移入 _trash"，此前既没有容量可见性，
+# 也没有任何回收手段，长期使用后 _trash 只增不减。这里给三个默认上限，接口对
+# 外暴露"当前占用 / 是否超限"，并提供显式 GC（默认 dry-run）。
+TRASH_MAX_BYTES = 512 * 1024 * 1024  # 512 MiB
+TRASH_MAX_ENTRIES = 500
+TRASH_MAX_AGE_DAYS = 30
+
 
 @dataclass(slots=True)
 class SessionSummary:
@@ -211,6 +218,96 @@ class SessionStore:
             stat = path.stat()
             entries.append({"path": str(path), "size": stat.st_size, "updatedAt": stat.st_mtime})
         return entries
+
+    def trash_stats(self) -> dict[str, Any]:
+        """_trash 当前占用与阈值，供 UI 提示"回收站该清了"（评审 P3）。"""
+        entries = self.trash_entries()
+        total = sum(int(entry["size"]) for entry in entries)
+        oldest = min((entry["updatedAt"] for entry in entries), default=None)
+        newest = max((entry["updatedAt"] for entry in entries), default=None)
+        return {
+            "count": len(entries),
+            "bytes": total,
+            "oldestAt": oldest,
+            "newestAt": newest,
+            "overLimit": total > TRASH_MAX_BYTES or len(entries) > TRASH_MAX_ENTRIES,
+            "limits": {
+                "maxBytes": TRASH_MAX_BYTES,
+                "maxEntries": TRASH_MAX_ENTRIES,
+                "maxAgeDays": TRASH_MAX_AGE_DAYS,
+            },
+        }
+
+    def collect_trash(
+        self,
+        *,
+        dry_run: bool = True,
+        max_age_days: int = TRASH_MAX_AGE_DAYS,
+        max_entries: int = TRASH_MAX_ENTRIES,
+        max_bytes: int = TRASH_MAX_BYTES,
+    ) -> dict[str, Any]:
+        """_trash 简易 GC（评审 P3）。
+
+        规则（按最旧优先）：
+        1. 超过 ``max_age_days`` 的条目删除；
+        2. 剩余条目若仍超过 ``max_entries`` 或 ``max_bytes``，继续从最旧的删到不超限。
+
+        **默认 ``dry_run=True``**：只回报"将会删掉什么"，不做任何物理删除；调用方必须
+        显式传 ``dry_run=False`` 才会真删。删除对象仅限 ``_trash`` 目录内的一层
+        ``*.jsonl``，且逐个过 ``ensure_within``，不会碰到活动会话文件。
+        活动会话不在 ``_trash`` 里（``list_sessions`` 用非递归 glob），因此 GC 不会
+        影响任何可见会话。
+        """
+        trash = self.root / TRASH_DIRNAME
+        entries = self.trash_entries()
+        now = self._clock()
+        age_cutoff = now - max(float(max_age_days), 0.0) * 86400.0
+
+        # 最旧在前，保证"先删最老的"
+        ordered = sorted(entries, key=lambda entry: (entry["updatedAt"], entry["path"]))
+        victims: list[dict[str, Any]] = []
+        survivors: list[dict[str, Any]] = []
+        for entry in ordered:
+            if entry["updatedAt"] <= age_cutoff:
+                victims.append(entry)
+            else:
+                survivors.append(entry)
+
+        kept_bytes = sum(int(entry["size"]) for entry in survivors)
+        while survivors and (len(survivors) > max_entries or kept_bytes > max_bytes):
+            dropped = survivors.pop(0)
+            victims.append(dropped)
+            kept_bytes -= int(dropped["size"])
+
+        removed: list[dict[str, Any]] = []
+        if not dry_run and trash.exists():
+            for entry in victims:
+                path = ensure_within(trash, Path(entry["path"]))
+                if path.parent != Path(os.path.realpath(trash)):
+                    # 只处理 _trash 一层下的文件
+                    continue
+                if path.suffix != ".jsonl":
+                    continue
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    # 与并发删除撞上，忽略
+                    continue
+                removed.append(entry)
+
+        removed_for_report = victims if dry_run else removed
+        return {
+            "dryRun": dry_run,
+            "scannedCount": len(entries),
+            "scannedBytes": sum(int(entry["size"]) for entry in entries),
+            "removed": removed_for_report,
+            "removedCount": len(removed_for_report),
+            "freedBytes": sum(int(entry["size"]) for entry in removed_for_report),
+            "keptCount": len(survivors),
+            "keptBytes": kept_bytes,
+            "limits": {"maxBytes": max_bytes, "maxEntries": max_entries, "maxAgeDays": max_age_days},
+            "stats": self.trash_stats(),
+        }
 
     # ---- 转录读取 -------------------------------------------------------
     def read_transcript(self, session_id: str, limit: int = 500) -> dict[str, Any]:

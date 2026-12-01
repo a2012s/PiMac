@@ -33,6 +33,8 @@ step "架构约束（strict，无基线兜底）" node scripts/check-arch.mjs --
 # 协议样例必须与 protocol/bridge.schema.json 同步：三端契约测试都读这份文件，
 # 漂移了就得重生成，否则三端会一起"绿着错"
 step "协议样例与 schema 同步" node scripts/gen-protocol-fixtures.mjs --check
+# 文档里的行号锚点代码一动就错，改成符号名后由这个脚本守住（--self-test 顺带证明规则没失效）
+step "文档引用（符号名 + 规则自检）" node scripts/check-doc-refs.mjs --self-test
 step "基线只许减少" node scripts/check-baseline-growth.mjs
 step "重复代码（仅报告）" node scripts/check-dup.mjs --report-only
 if command -v semgrep >/dev/null 2>&1; then

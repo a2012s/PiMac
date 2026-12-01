@@ -44,12 +44,12 @@
 
 | 位置 | 形态 | 结论 |
 |---|---|---|
-| `picore/picore/rpc/process.py:249` | `except queue.Full: pass` | 保留。STOP 信号塞不进队列时直接走 killpg，行为等价 |
-| `picore/picore/rpc/process.py:273` | 日志写入 `except OSError: pass` | 保留。日志失败不该拖垮进程停止流程 |
-| `web/src/bridge/client.ts:71` | 空 catch（注释：已关闭，忽略） | 保留 |
-| `web/src/bridge/client.ts:217` | 空 catch（注释：忽略） | 保留 |
-| `web/src/lib/connection.ts:70` | 空 catch（注释：隐私模式 localStorage 不可写） | 保留，且这是设计说明 |
-| `web/src/lib/connection.ts:78` | 空 catch（注释：同上） | 保留 |
+| `picore/picore/rpc/process.py` | `except queue.Full: pass` | 保留。STOP 信号塞不进队列时直接走 killpg，行为等价 |
+| `picore/picore/rpc/process.py` | 日志写入 `except OSError: pass` | 保留。日志失败不该拖垮进程停止流程 |
+| `web/src/bridge/client.ts` | 空 catch（注释：已关闭，忽略） | 保留 |
+| `web/src/bridge/client.ts` | 空 catch（注释：忽略） | 保留 |
+| `web/src/lib/connection.ts` | 空 catch（注释：隐私模式 localStorage 不可写） | 保留，且这是设计说明 |
+| `web/src/lib/connection.ts` | 空 catch（注释：同上） | 保留 |
 
 这 6 条全部落在"尽力而为"路径上，且都有注释说明后果。**新增一条落在核心链路上就是 bug。**
 
@@ -79,7 +79,7 @@ semgrep 12 条规则用正例/反例夹具验证（夹具必须是 git 仓库—
 
 ### 写测试时抓到的真 bug（已修）
 
-`SeqLedger.lastSeqMap()` 取的是"最大 seq"，而 `picore/picore/stream.py:161-167` 的补发契约写的是"**连续到手**的最大 seq，`lastSeq < n` 即表示 `lastSeq+1..n` 全缺"。
+`SeqLedger.lastSeqMap()` 取的是"最大 seq"，而 `picore/picore/stream.py` 的补发契约写的是"**连续到手**的最大 seq，`lastSeq < n` 即表示 `lastSeq+1..n` 全缺"。
 
 后果：收到 seq 1 和 3（重连乱序/丢包很常见）时客户端上报 3，服务端认为 1..3 都到了，**seq 2 永远不会补发，正文静默缺一段**。
 

@@ -44,6 +44,19 @@ class PairDenyBody(BaseModel):
     pairingId: str
 
 
+class TrashCollectBody(BaseModel):
+    """_trash 回收（评审 P3）。
+
+    ``dryRun`` 默认 True：只回报将被删除的条目，不落任何删除动作；要真删必须显式传
+    ``False``（客户端需二次确认后才会这么传）。
+    """
+
+    dryRun: bool = True
+    maxAgeDays: int = Field(default=30, ge=0, le=3650)
+    maxEntries: int = Field(default=500, ge=1, le=100000)
+    maxBytes: int = Field(default=512 * 1024 * 1024, ge=0)
+
+
 class ProjectBody(BaseModel):
     path: str
 
@@ -281,7 +294,46 @@ def create_http_router(engine) -> APIRouter:
 
     @router.get("/sessions-trash")
     def session_trash(context: AuthContext = Depends(auth)) -> dict[str, Any]:
-        return {"items": engine.sessions.trash_entries()}
+        # stats 是新增字段（评审 P3）：客户端可用它提示"回收站已超限，建议清理"，
+        # 不读这个字段的旧客户端不受影响。
+        return {
+            "items": engine.sessions.trash_entries(),
+            "stats": engine.sessions.trash_stats(),
+        }
+
+    @router.post("/sessions-trash/collect")
+    async def session_trash_collect(
+        body: TrashCollectBody | None = Body(default=None),
+        context: AuthContext = Depends(auth),
+    ) -> dict[str, Any]:
+        require_writable(context)
+        payload = body or TrashCollectBody()
+        result = await asyncio.to_thread(
+            engine.sessions.collect_trash,
+            dry_run=payload.dryRun,
+            max_age_days=payload.maxAgeDays,
+            max_entries=payload.maxEntries,
+            max_bytes=payload.maxBytes,
+        )
+        engine.audit.record(
+            actor=context.device_kind or "mac",
+            action="sessions.trash.collect",
+            argv=[
+                "sessions",
+                "trash",
+                "collect",
+                f"--dry-run={str(payload.dryRun).lower()}",
+                f"--max-age-days={payload.maxAgeDays}",
+            ],
+            project=None,
+            result="ok",
+            detail={
+                "dryRun": result["dryRun"],
+                "removedCount": result["removedCount"],
+                "freedBytes": result["freedBytes"],
+            },
+        )
+        return result
 
     # ---- 文件 -----------------------------------------------------------
     @router.get("/fs/list")

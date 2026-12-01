@@ -1,14 +1,3 @@
----
-AIGC:
-    Label: "1"
-    ContentProducer: 001191440300708461136T1XGW3
-    ProduceID: 52d7cbed3339caa07e492f0e7eefab0d_c73651eaed2611f1a20652540072b1e8
-    ReservedCode1: QaGDBfXwlXe+A7re1DKqWojD3QCwDinuTJ2eQaOh1LnD1qjp6NCT4hQQ9vB/Lj2DrqgXdM+CmvpiI65A/rVAaTnAS8q24GaS8CBo3fePx/yA2pqOdO2ES4qW7Qm0OdqDlnaxu8RXQBvVUTCIk7VL8EyT+cZAevg+ug5WigSDRttKU3Re5SO6gTB2UPM=
-    ContentPropagator: 001191440300708461136T1XGW3
-    PropagateID: 52d7cbed3339caa07e492f0e7eefab0d_c73651eaed2611f1a20652540072b1e8
-    ReservedCode2: QaGDBfXwlXe+A7re1DKqWojD3QCwDinuTJ2eQaOh1LnD1qjp6NCT4hQQ9vB/Lj2DrqgXdM+CmvpiI65A/rVAaTnAS8q24GaS8CBo3fePx/yA2pqOdO2ES4qW7Qm0OdqDlnaxu8RXQBvVUTCIk7VL8EyT+cZAevg+ug5WigSDRttKU3Re5SO6gTB2UPM=
----
-
 # PiMac 实现计划（依据 PRD v1.0 + 评审意见）
 
 ## 0. 本文件的作用
