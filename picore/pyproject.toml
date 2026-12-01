@@ -7,7 +7,12 @@ name = "picore"
 version = "0.2.0"
 description = "PiMac 本地桥接守护进程：把 pi --mode rpc 包装成带认证的本地 HTTP/WebSocket 服务"
 readme = "README.md"
+license = "MIT"
 requires-python = ">=3.11"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: MacOS :: MacOS X",
+]
 dependencies = [
     "fastapi>=0.110",
     "uvicorn>=0.23",

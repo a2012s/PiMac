@@ -4,6 +4,13 @@
   "version": "1.0.0",
   "type": "module",
   "description": "PiMac 手机端 PWA：连接 PiCore、会话切换、流式对话、权限审批、Diff 与文件只读浏览",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/a2012s/PiMac.git",
+    "directory": "web"
+  },
+  "homepage": "https://github.com/a2012s/PiMac#readme",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
