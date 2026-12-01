@@ -16,3 +16,7 @@ web/coverage/
 # e2e 冒烟与单测的产物（截图 / 日志），每次跑都会重新生成，不入库
 web/e2e-artifacts*/
 web/vitest-coverage.log
+
+# Python 打包生成物：pip install -e / build 时自动生成，内容随版本变化，不入库
+*.egg-info/
+picore/build/
