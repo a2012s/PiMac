@@ -210,6 +210,19 @@ class SecretStore:
         with self._lock:
             return self._values.get(resolved.name)
 
+    def probe_value(self, name: str) -> str | None:
+        """取 secret 型键的明文，**仅供本进程内的探活请求使用**。
+
+        与 ``plain_value`` 严格分工：那个只服务 config 型的对外回显，这个只落进
+        ``Authorization`` / ``x-api-key`` 头里发出去。返回值**不得**进入任何响应体、
+        日志、异常信息或审计明细 —— 调用方用完即弃。
+        """
+        resolved = resolve(name)
+        if resolved is None or resolved.kind != KIND_SECRET:
+            return None
+        with self._lock:
+            return self._values.get(resolved.name)
+
     def snapshot(self) -> list[dict[str, Any]]:
         """对外可见的键清单。
 

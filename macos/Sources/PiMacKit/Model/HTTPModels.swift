@@ -122,6 +122,32 @@ public struct SecretsPayload: Decodable, Sendable {
     public let count: Int?
 }
 
+/// 「测试连接」的回执（`POST /api/secrets/probe`）。
+///
+/// 后端只发一次 GET（不消耗模型额度），把结果压成这几个字段：
+/// - `outcome`：`verified` / `rate_limited` / `no_models_api` / `unauthorized` /
+///   `blocked` / `server_error` / `unreachable` / `unsupported`；
+/// - `ok`：这次测试是否通过（`rate_limited` 也算通过 —— 认证已经过了）；
+/// - `keyVerified`：**密钥本身**是否被对方认可。`no_models_api` 时是 false，
+///   因为对方不提供可探的端点，测不出来，不等于密钥错了。
+public struct SecretProbeResult: Decodable, Sendable, Equatable {
+    public let name: String?
+    public let provider: String?
+    public let outcome: String?
+    public let ok: Bool?
+    public let status: Int?
+    public let latencyMs: Int?
+    public let keyVerified: Bool?
+    /// 探活打到的地址（已去掉任何查询串里的密钥）。
+    public let endpoint: String?
+    public let message: String?
+    public let note: String?
+    /// `input`（测输入框里的值）/ `stored`（测 PiCore 内存里已存的那个）。
+    public let source: String?
+
+    public var succeeded: Bool { ok == true }
+}
+
 public struct SecretMutationPayload: Decodable, Sendable {
     public let name: String?
     public let kind: String?

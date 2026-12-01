@@ -58,6 +58,7 @@ def test_catalog_matches_pi_environment_variables() -> None:
         "opencode",
         "kimi",
         "xiaomi",
+        "bailian",  # 自定义 provider（models.json 引用），不在 pi --help 清单里
     ):
         assert expected in ids, expected
     assert "cloudflare" not in ids
@@ -92,6 +93,30 @@ def test_openai_official_key_is_configurable() -> None:
         providers.TIER_STANDARD,
     )
     assert providers.is_injectable("OPENAI_API_KEY") is True
+
+
+def test_custom_provider_bailian_is_secret_and_narrow() -> None:
+    """自定义 provider（阿里云百炼 Token Plan）：能入库能注入，但键面刻意收窄。
+
+    这条键不在 ``pi --help`` 清单里，靠 ``~/.pi/agent/models.json`` 的 ``apiKey``
+    引用环境变量名才生效。它必须走 standard 档（否则云凭据开关会顺手挡掉），
+    且不开放家族变体——多一个没人读的键就多一处「看起来配好了」。
+    """
+    resolved = providers.resolve("BAILIAN_API_KEY")
+    assert resolved is not None
+    assert (resolved.kind, resolved.provider, resolved.tier) == (
+        providers.KIND_SECRET,
+        "bailian",
+        providers.TIER_STANDARD,
+    )
+    assert providers.is_allowed_name("BAILIAN_API_KEY") is True
+    assert providers.is_injectable("BAILIAN_API_KEY") is True
+    # 刻意不收：家族变体 + BASE_URL（pi 读 models.json 的 baseUrl，不读环境变量）
+    assert providers.resolve("BAILIAN_STAGING_API_KEY") is None
+    assert providers.resolve("BAILIAN_BASE_URL") is None
+    # 值校验走 secret 口径（长度上限、非空、无控制字符）
+    value, kind = providers.validate_value("BAILIAN_API_KEY", "  sk-sp-test-value  ")
+    assert (value, kind) == ("sk-sp-test-value", providers.KIND_SECRET)
 
 
 @pytest.mark.parametrize(

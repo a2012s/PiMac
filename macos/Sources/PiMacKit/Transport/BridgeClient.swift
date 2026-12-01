@@ -25,7 +25,7 @@ public actor BridgeClient {
             url: URL,
             token: String,
             clientKind: String = "mac",
-            clientVersion: String = "0.2.0",
+            clientVersion: String = "0.3.0",
             protocolVersion: String = "1.0",
             deviceId: String = "mac-unknown",
             capabilities: [String: Bool] = ["session": true, "turn": true, "stream": true, "ui": true, "fs": true],
@@ -155,7 +155,8 @@ public actor BridgeClient {
                 throw BridgeFailure(code: "WS_CLOSED", message: "PiCore 主动关闭了连接。")
             } catch {
                 if Task.isCancelled { break }
-                let failure = (error as? BridgeFailure) ?? BridgeFailure(code: "WS_ERROR", message: error.localizedDescription)
+                let failure = (error as? BridgeFailure)
+                    ?? BridgeFailure(code: "WS_ERROR", message: "连不上 PiCore 后端（\(error.localizedDescription)）。")
                 PiLog.warn("连接失败：\(failure.code) \(failure.message)", "bridge")
                 continuation.yield(.handshakeFailed(failure))
                 attempt += 1
@@ -391,10 +392,16 @@ public actor BridgeClient {
             }
 
         case "stream.delta":
-            guard let delta = try? decoder.decode(StreamDelta.self, from: data) else { return }
+            guard let delta = try? decoder.decode(StreamDelta.self, from: data) else {
+                PiLog.warn("stream.delta 解码失败：\(String(data: data, encoding: .utf8)?.prefix(200) ?? "<binary>")", "bridge")
+                return
+            }
             if let accepted = accept(delta) {
                 observedDeltas += 1
+                PiLog.info("收到 delta messageId=\(accepted.messageId) seq=\(accepted.seq) kind=\(accepted.kind) len=\(accepted.text.count)", "bridge")
                 continuation.yield(.streamDelta(accepted))
+            } else {
+                PiLog.warn("delta 被判重丢弃 messageId=\(delta.messageId) seq=\(delta.seq) 已记录=\(highestSeq[delta.messageId] ?? 0)", "bridge")
             }
 
         case "stream.resend":
@@ -444,6 +451,20 @@ public actor BridgeClient {
         case "event":
             if let event = try? decoder.decode(EventMessage.self, from: data) {
                 continuation.yield(.event(event))
+            }
+
+        case "usage.message":
+            if let report = try? decoder.decode(MessageUsageReport.self, from: data) {
+                continuation.yield(.usageMessage(report))
+            } else {
+                PiLog.warn("usage.message 解码失败：\(String(data: data, encoding: .utf8)?.prefix(200) ?? "<binary>")", "bridge")
+            }
+
+        case "usage.session":
+            if let report = try? decoder.decode(SessionUsageReport.self, from: data) {
+                continuation.yield(.usageSession(report))
+            } else {
+                PiLog.warn("usage.session 解码失败：\(String(data: data, encoding: .utf8)?.prefix(200) ?? "<binary>")", "bridge")
             }
 
         case "session.created", "session.switched":

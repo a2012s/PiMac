@@ -26,6 +26,10 @@ from ..envpolicy import build_child_env, describe_dropped
 from ..errors import ErrorCode, PimacError
 from ..security import redact
 
+#: 就绪握手的请求 id。pi 的 rpc 模式启动后静默等命令，必须由我们主动要一帧；
+#: 该 id 的响应在 ``_handle_line`` 里由本模块消费，不会作为事件外抛给上层。
+READY_PROBE_ID = "picore-ready-probe"
+
 
 @dataclass(slots=True)
 class ProcessStats:
@@ -126,6 +130,16 @@ class PiProcess:
         self._writer.start()
         self._stderr_reader.start()
 
+        # 就绪握手：真实 pi 的 rpc 模式启动后**不主动输出任何帧**（纯 stdin 驱动），
+        # 只有测试替身 fake_pi 会先发 agent_ready。若只等 stdout，双方会互等满
+        # ready_timeout，然后误报 PI_SPAWN_FAILED。这里主动发一条只读 get_state
+        # 把第一帧要出来；该响应在 _handle_line 里被本类消费，不外抛给上层。
+        try:
+            self.send({"type": "get_state", "id": READY_PROBE_ID})
+        except PimacError:
+            # 写不进去（管道已断）时不在这里报错：进程退出会让 wait_ready 直接失败
+            pass
+
     def wait_ready(self, timeout: float | None = None) -> bool:
         timeout = self.ready_timeout if timeout is None else timeout
         return self.ready.wait(timeout)
@@ -189,6 +203,10 @@ class PiProcess:
             return
         if not self.ready.is_set():
             self.ready.set()
+        if payload.get("id") == READY_PROBE_ID:
+            # 握手响应：只用于置位 ready / 证明通道活着，不当事件上抛
+            self._log(f"ready probe ok: {text[:200]}")
+            return
         self._on_message(payload)
 
     # ---- stderr ---------------------------------------------------------

@@ -49,6 +49,7 @@ curl -s http://127.0.0.1:8787/api/secrets -H "X-PiMac-Token: $TOKEN"
 | Xiaomi MiMo（`xiaomi`，standard） | `XIAOMI_API_KEY`（secret）<br>`XIAOMI_TOKEN_PLAN_CN_API_KEY`（secret）<br>`XIAOMI_TOKEN_PLAN_AMS_API_KEY`（secret）<br>`XIAOMI_TOKEN_PLAN_SGP_API_KEY`（secret） | secret | Token Plan 分中国 / 阿姆斯特丹 / 新加坡三个区域 |
 | Cloudflare Workers AI / AI Gateway（`cloudflare`，cloud） | `CLOUDFLARE_API_KEY`（secret）<br>`CLOUDFLARE_ACCOUNT_ID`（config）<br>`CLOUDFLARE_GATEWAY_ID`（config） | secret/config | 云账号凭据，默认关闭；account id 与 gateway id 都是必填配套项 |
 | Amazon Bedrock（`bedrock`，cloud） | `AWS_BEARER_TOKEN_BEDROCK`（secret）<br>`AWS_SECRET_ACCESS_KEY`（secret）<br>`AWS_PROFILE`（config）<br>`AWS_ACCESS_KEY_ID`（config）<br>`AWS_REGION`（config） | secret/config | 云账号凭据，默认关闭；优先用 bearer token，其次 profile / 静态密钥 |
+| 阿里云百炼 Token Plan（`bailian`，standard） | `BAILIAN_API_KEY`（secret） | secret | **自定义 provider**：pi 内置清单里没有百炼，键名靠 `models.json` 的 `apiKey` 引用生效（见 §5.1）；key 形如 `sk-sp-...`，由 Token Plan 控制台「我的订阅」生成 |
 
 云凭据开关状态： 未开启（需要 PIMAC_ALLOW_CREDENTIALS=1 才会出现在清单里）
 
@@ -64,7 +65,69 @@ curl -s http://127.0.0.1:8787/api/secrets -H "X-PiMac-Token: $TOKEN"
 
 真实 `pi` 不读 `OPENAI_BASE_URL`，收下它只会让人误以为「指向第三方兼容端点」生效了，属于典型的「看起来配好了、实际没生效」。要让 `pi` 走 OpenAI 兼容的第三方端点（vLLM、LiteLLM、各类中转），正确做法是在 `pi` 自己的 `models.json` 里定义 provider 并指向该端点；PiMac 侧只需要把该 provider 要求的 API Key 键名补进注册表，别在环境变量上打补丁。`pi` 的 `models.json` 具体字段以 `pi` 自身文档为准。
 
-## 6. 验证
+## 5.1 自定义 provider：阿里云百炼 Token Plan
+
+`pi --help` 不是注册表的唯一来源。`pi` 的 `~/.pi/agent/models.json` 可以定义任意 OpenAI 兼容 provider，且其 `apiKey` 字段支持三种写法：字面密钥、`!命令`、以及**环境变量名**（此时 `pi` 用这个名字去 `process.env` 取值，走的是它自己模型注册表里的值解析函数）。最后一种就是 PiMac 能接管的形态：
+
+```text
+PiMac 钥匙串 ──注入子进程 env──▶ BAILIAN_API_KEY ──models.json 引用──▶ pi 请求百炼
+```
+
+`models.json` 侧写法（`apiKey` 写变量名，不写明文 key）：
+
+```json
+{
+  "providers": {
+    "bailian": {
+      "name": "Aliyun Bailian Token Plan",
+      "baseUrl": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+      "api": "openai-completions",
+      "apiKey": "BAILIAN_API_KEY",
+      "models": [{ "id": "qwen3.8-flash", "name": "Qwen3.8 Flash" }]
+    }
+  }
+}
+```
+
+要点：
+
+- **端点**：Token Plan 用的是专属端点 `token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`，不是百炼通用站 `dashscope.aliyuncs.com/compatible-mode/v1`，两者 key 不通用。
+- **区域**：其他区域只换主机名（`token-plan.<region>.maas.aliyuncs.com`）；探活固定打北京站，改了区域时探活结果只能作参考。
+- **只有 `BAILIAN_API_KEY` 进注册表**，刻意不收 `BAILIAN_BASE_URL`：`pi` 读 `models.json` 的 `baseUrl`，不读这个环境变量（同 §5 的坑）。
+- **key 形态**：`sk-sp-...`，在 Token Plan 控制台「我的订阅」生成；探活走 `GET /compatible-mode/v1/models`，无 key 实测回 401，说明该端点会校验密钥。
+
+## 6. 测试连接（探活）
+
+设置面板的「测试连接」按钮，或直接调 `POST /api/secrets/probe`，只做一件事：拿这把 key 向目标 provider 的模型列表端点发一次 `GET`，看对方是放行、拒绝还是根本连不上。**不调模型、不计费**，用于「粘贴完 key 想先确认没贴错」。
+
+```bash
+TOKEN=$(cat "$HOME/Library/Application Support/PiMac/token")
+# value 传明文：测「刚粘的这串」，此时不写钥匙串
+curl -s -X POST http://127.0.0.1:8787/api/secrets/probe \
+  -H "X-PiMac-Token: $TOKEN" -H 'content-type: application/json' \
+  -d '{"name":"OPENAI_API_KEY","value":"sk-..."}'
+# 省略 value：测 PiCore 内存里已存的那个（回执 source 为 "stored"）
+curl -s -X POST http://127.0.0.1:8787/api/secrets/probe \
+  -H "X-PiMac-Token: $TOKEN" -H 'content-type: application/json' \
+  -d '{"name":"OPENAI_API_KEY"}'
+```
+
+回执字段：`name` / `provider` / `outcome` / `ok` / `status` / `latencyMs` / `keyVerified` / `endpoint` / `message` / `note` / `source`。判定口径（`picore/picore/probes.py` 的 `PROBE_TARGETS` 覆盖 19 家，另 3 家写明为什么探不了）：
+
+| `outcome` | 含义 | 界面 |
+| --- | --- | --- |
+| `verified` | 200/有模型列表，密钥有效 | 绿 |
+| `rate_limited` | 429：认证已过，只是此刻被限流，**仍算可用** | 橙 |
+| `unauthorized` | 401/403：密钥无效、过期或贴错 | 红 |
+| `server_error` | 5xx：对方服务端故障 | 红 |
+| `unreachable` | DNS 失败 / 超时（8 秒）：网络或代理问题 | 红 |
+| `blocked` | 3xx：不跟随重定向，防止明文被带去别处 | 红 |
+| `no_models_api` | 400/404/405/422：对方没有可探的接口，**判定不了、不等于密钥无效** | 问号 |
+| `unsupported` | 该键不适用：Azure（端点由 `*_BASE_URL` 决定）、Cloudflare、Bedrock 账号型凭据 | 问号 |
+
+`unsupported` / `no_models_api` 这两种刻意不说成「失败」：拿不到证据就不下结论，只能保存后在对话里发一句话实测。明文只出现在请求体与出站请求头，不进响应、日志与审计（审计只记键名、结论、状态码）；客户端也不把它写进钥匙串。
+
+## 7. 验证
 
 ```bash
 TOKEN=$(cat "$HOME/Library/Application Support/PiMac/token")
@@ -72,9 +135,9 @@ curl -s http://127.0.0.1:8787/api/providers -H "X-PiMac-Token: $TOKEN"   # 清�
 curl -s http://127.0.0.1:8787/api/secrets  -H "X-PiMac-Token: $TOKEN"   # secret 只回掩码，config 回明文
 ```
 
-服务端行为由 `picore/tests/test_providers.py`（注册表、变体、tier、值校验）与 `picore/tests/test_secrets.py`（掩码、注入边界）钉住；客户端分类逻辑由 `macos/Tests/PiMacKitTests/KeychainStoreTests.swift` 的 `APIKeyNamesTests` 钉住。
+服务端行为由 `picore/tests/test_providers.py`（注册表、变体、tier、值校验）与 `picore/tests/test_secrets.py`（掩码、注入边界）钉住，探活由 `picore/tests/test_probe.py`（端点表、各 outcome 判定、三闸门、明文不落盘）钉住；客户端分类逻辑由 `macos/Tests/PiMacKitTests/KeychainStoreTests.swift` 的 `APIKeyNamesTests` 钉住，探活回执解析由 `macos/Tests/PiMacKitTests/SecretProbeTests.swift` 钉住。
 
-## 7. 常见坑
+## 8. 常见坑
 
 - **`400 键名不在白名单`**：键名不在注册表。自定义变体只允许「注册表里已有的家族前缀 + `_API_KEY`」，不要随手编 `OPENAI_BASE_URL` 这类键。
 - **`403`**：缺 token，或请求经过了代理（`require_local` 只接受本机直连）。

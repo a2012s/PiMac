@@ -94,8 +94,10 @@ final class APIKeyNamesTests: XCTestCase {
         XCTAssertTrue(APIKeyNames.isAllowed("OPENAI_API_KEY"))
         XCTAssertTrue(APIKeyNames.isAllowed("ANTHROPIC_AWS_API_KEY"))
         XCTAssertTrue(APIKeyNames.isAllowed("  ANTHROPIC_API_KEY  "), "首尾空白应被归一化后再判定")
+        XCTAssertTrue(APIKeyNames.isAllowed("BAILIAN_API_KEY"), "自定义 provider（百炼）应可入库")
 
         XCTAssertFalse(APIKeyNames.isAllowed("ANTHROPIC_BASE_URL"), "非 _API_KEY 后缀不得通过")
+        XCTAssertFalse(APIKeyNames.isAllowed("BAILIAN_BASE_URL"), "百炼端点走 models.json，不收环境变量")
         XCTAssertFalse(APIKeyNames.isAllowed("PATH"))
         XCTAssertFalse(APIKeyNames.isAllowed("DYLD_INSERT_LIBRARIES"))
         XCTAssertFalse(APIKeyNames.isAllowed("GOOGLE_API_KEY"), "未授权前缀不得通过")
@@ -190,13 +192,26 @@ final class KeychainStoreTests: XCTestCase {
         XCTAssertTrue(store.listKeys().isEmpty)
     }
 
-    func testRejectsEmptyOrPaddedValue() {
+    func testRejectsEmptyOrWhitespaceOnlyValue() {
         let backend = FakeKeychainBackend()
         let store = KeychainStore(serviceName: "test.pimac.apikey", backend: backend)
 
         XCTAssertFalse(store.save(name: "ANTHROPIC_API_KEY", value: "").isSuccess)
-        XCTAssertFalse(store.save(name: "ANTHROPIC_API_KEY", value: "  sk-ant-padded  ").isSuccess)
+        XCTAssertFalse(store.save(name: "ANTHROPIC_API_KEY", value: "   \n\t ").isSuccess)
         XCTAssertEqual(backend.putCount, 0)
+    }
+
+    func testPaddedValueIsTrimmedInsteadOfRejected() {
+        // 回归：从控制台复制密钥几乎必然带尾随换行，旧实现直接判 errSecParam，
+        // 界面回「密钥值格式不受支持」，而服务端其实是 strip 后照收。
+        let backend = FakeKeychainBackend()
+        let store = KeychainStore(serviceName: "test.pimac.apikey", backend: backend)
+
+        let outcome = store.save(name: "BAILIAN_API_KEY", value: "  sk-sp-abc.def-123\n")
+        XCTAssertTrue(outcome.isSuccess)
+        XCTAssertEqual(store.load(name: "BAILIAN_API_KEY"), "sk-sp-abc.def-123", "入库值必须是裁剪后的")
+        // 内部夹换行仍要拒绝：那不是密钥，是粘贴事故
+        XCTAssertFalse(store.save(name: "BAILIAN_API_KEY", value: "sk-sp-abc\ndef").isSuccess)
     }
 
     func testDeleteMissingItemIsTreatedAsSuccess() {

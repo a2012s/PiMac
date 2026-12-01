@@ -140,6 +140,23 @@ public struct PiCoreHTTPClient: Sendable {
         return payload.items ?? []
     }
 
+    /// 测试一个密钥是否真的能连通（`POST /api/secrets/probe`）。
+    ///
+    /// `value` 传 nil / 空串表示「测 PiCore 内存里已存的那个」——对应「已保存，想复核一下」
+    /// 的场景；传明文则是「先试试我刚粘的这串」，此时**不会**写入钥匙串。
+    /// 后端只发一次 GET，不产生模型调用费用。
+    public func probeSecret(name: String, value: String?) async throws -> SecretProbeResult {
+        struct ProbeBody: Encodable {
+            let name: String
+            let value: String?
+        }
+        let body = try JSONEncoder().encode(ProbeBody(name: name, value: value))
+        return try await send(
+            SecretProbeResult.self,
+            request: request(path: "api/secrets/probe", method: "POST", body: body)
+        )
+    }
+
     /// 查询受支持的 provider 清单（键名 + 分类 + 分组，不含任何值）。
     ///
     /// 客户端的输入框分组与「哪些键是配置、哪些是密钥」都以服务端为准，

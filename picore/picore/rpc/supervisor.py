@@ -85,6 +85,9 @@ class ProjectRuntime:
         self.last_error: str | None = None
         self.pending_tools: dict[str, dict[str, Any]] = {}
         self.spawn_count = 0
+        # pi 当前模型与上下文窗口：来自 get_state，用于把 usage 换算成「占上下文多少 %」
+        self.model_id: str = ""
+        self.context_window: int = 0
 
     # ---- 基本信息 -------------------------------------------------------
     @property
@@ -188,6 +191,8 @@ class ProjectRuntime:
                 self.state = STATE_CRASHED
                 self.last_error = exc.code.value
             raise
+        # 就绪握手由 PiProcess.start() 负责（它 spawn 后立即发一条只读 get_state）：
+        # 真实 pi 的 rpc 模式启动后不主动输出任何帧，只等 stdout 会互等到超时。
         ready = process.wait_ready(self.settings.spawn_timeout if timeout is None else timeout)
         if not ready:
             tail = list(process.stderr_tail)
@@ -200,6 +205,16 @@ class ProjectRuntime:
                 f"pi 在 {self.settings.spawn_timeout:.0f}s 内未就绪。",
                 details={"stderrTail": tail, "argv": argv},
             )
+        # 记下当前模型与上下文窗口：前端要用它把 usage 显示成「8.8k / 131k（6.7%）」，
+        # 这是 pi 自己 footer 的口径。取不到就留空，不影响主流程。
+        try:
+            state = self._rpc.request({"type": "get_state"}, timeout=min(3.0, self.settings.spawn_timeout))
+            model = (state.get("data") or {}).get("model") or {}
+            self.model_id = str(model.get("id") or "")
+            self.context_window = int(model.get("contextWindow") or 0)
+        except (PimacError, AttributeError, TypeError, ValueError):
+            self.model_id = ""
+            self.context_window = 0
         self._audit.record(
             actor="picore",
             action="pi.spawn",
@@ -450,8 +465,11 @@ class ProjectRuntime:
             if delta is None:
                 return
             turn_id = self.turn.turn_id if self.turn else "outside-turn"
+            # 真实 pi 的 message_update 不带 message id，按轮次造一个稳定 id，
+            # 否则各轮共用一个 id 会被客户端当成重复 seq 丢弃。
+            message_id = self._turn_scoped_message_id(delta["messageId"])
             batches = self._stream.feed(
-                self.project_id, turn_id, delta["messageId"], delta["text"], delta["kind"]
+                self.project_id, turn_id, message_id, delta["text"], delta["kind"]
             )
             for batch in batches:
                 self._publish(batch)
@@ -501,11 +519,85 @@ class ProjectRuntime:
             )
             return
 
-        if msg_type == "agent_settled":
+        if msg_type == "message_end":
+            # assistant 消息收口：把 pi 的 usage 单独广播一帧，前端用来在消息下方显示
+            # ↑输入 ↓输出 R缓存 $成本（pi TUI footer 的同一份数据）。
+            self._publish_message_usage(message)
+            self._publish(event_utils.normalize_event({**message, "projectId": self.project_id}))
+            return
+
+        if msg_type in {"agent_settled", "agent_end"}:
+            # fake_pi 发 agent_settled；真实 pi 0.74 的末尾是 turn_end → agent_end，
+            # 没有 agent_settled。只认前者会让真机上的 turn 永远停在 busy。
+            # agent_end 还带整份 messages，顺手算出会话级累计用量（口径同 pi footer）。
+            if msg_type == "agent_end":
+                self._publish_session_usage(message.get("messages"))
             self._finish_turn(reason="settled")
             return
 
         self._publish(event_utils.normalize_event({**message, "projectId": self.project_id}))
+
+    def _turn_scoped_message_id(self, raw: str) -> str:
+        """真实 pi 的事件不带 message id，统一按轮次造一个稳定的 id。
+
+        不能沿用 ``message-unknown``：客户端按 messageId 记 seq 去重，而
+        StreamAggregator 的 seq 每轮从 1 重算，共用 id 会让第二轮起被判成重复整段丢弃。
+        """
+        candidate = (raw or "").strip()
+        if candidate and candidate != "message-unknown":
+            return candidate
+        turn_id = self.turn.turn_id if self.turn else "outside-turn"
+        return f"{turn_id}-assistant"
+
+    def _publish_message_usage(self, event: Mapping[str, Any]) -> None:
+        """把单条 assistant 消息的 token 用量广播出去（前端画在消息底部）。"""
+        usage = event_utils.extract_usage(event)
+        if usage is None:
+            return
+        self._publish(
+            {
+                "type": "usage.message",
+                "projectId": self.project_id,
+                "turnId": self.turn.turn_id if self.turn else "outside-turn",
+                "messageId": self._turn_scoped_message_id(str(usage.get("messageId") or "")),
+                "model": usage["model"] or self.model_id,
+                "provider": usage["provider"],
+                "stopReason": usage["stopReason"],
+                "usage": usage["usage"],
+                "contextWindow": self.context_window,
+            }
+        )
+
+    def _publish_session_usage(self, messages: Any) -> None:
+        """会话级累计用量 + 上下文占用百分比（对口 pi footer 的 ``↑ ↓ R W $ 6.7%/131k``）。"""
+        totals = event_utils.sum_usage(messages)
+        # 上下文占用看「最近一次请求的 prompt 体量」：input + 命中的缓存读写，
+        # 不是把历史累加（累加会轻易超过窗口，那是总计不是占用）。
+        last_context_tokens = 0
+        if isinstance(messages, (list, tuple)):
+            for message in messages:
+                if not isinstance(message, Mapping) or str(message.get("role", "")) != "assistant":
+                    continue
+                usage = message.get("usage")
+                if not isinstance(usage, Mapping):
+                    continue
+                last_context_tokens = sum(
+                    int(usage.get(key) or 0) for key in ("input", "cacheRead", "cacheWrite")
+                )
+        context_window = self.context_window
+        percent = round(min(100.0, last_context_tokens / context_window * 100), 1) if context_window else 0.0
+        self._publish(
+            {
+                "type": "usage.session",
+                "projectId": self.project_id,
+                "sessionId": self.session_id or "",
+                "model": self.model_id,
+                "contextWindow": context_window,
+                "contextTokens": last_context_tokens,
+                "contextPercent": percent,
+                "usage": totals,
+            }
+        )
 
     def _finish_turn(self, *, reason: str) -> None:
         with self._lock:

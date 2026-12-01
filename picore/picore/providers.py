@@ -34,6 +34,18 @@ Environment Variables 段，见 ``dist/cli/args.js``）：
 ``OPENAI_BASE_URL`` 独立出现 0 次（只有 ``AZURE_OPENAI_BASE_URL``）、
 ``ANTHROPIC_BASE_URL`` 为 0 次。注册表只收 pi 真会读的键——放一个 pi 不读的键，
 只会平白扩大"把密钥指向第三方网关"的攻击面。
+
+## 自定义 provider（第二类来源）
+
+``pi --help`` 不是唯一来源。``pi`` 允许在 ``~/.pi/agent/models.json`` 里定义任意
+OpenAI 兼容 provider，其 ``apiKey`` 字段可以写**环境变量名**——此时 ``pi`` 用它去
+``process.env`` 取值（``dist/core/model-registry.js`` 的 ``resolveConfigValueUncached``）。
+所以键名只要满足两点就能端到端生效：由 PiMac 注入子进程环境变量 + 被 models.json
+的 ``apiKey`` 引用。当前登记的是阿里云百炼 Token Plan（``BAILIAN_API_KEY``），它
+没有官方 ``--help`` 条目，属于这条路。
+
+刻意**不收** ``BAILIAN_BASE_URL``：``pi`` 读的是 models.json 里的 ``baseUrl``，不读这个
+环境变量；收了等于让人以为改了环境变量就能换端点（同 ``OPENAI_BASE_URL`` 的坑）。
 """
 
 from __future__ import annotations
@@ -191,6 +203,20 @@ PROVIDERS: tuple[Provider, ...] = (
         tier=TIER_CLOUD,
         families=("AWS",),
         note="云账号凭据，默认关闭；优先用 bearer token，其次 profile / 静态密钥",
+    ),
+    # ---- 自定义 provider（不在 pi --help 清单内，靠 models.json 的 apiKey 引用）----
+    Provider(
+        id="bailian",
+        label="阿里云百炼 Token Plan",
+        secrets=("BAILIAN_API_KEY",),
+        # 刻意不收变体：这套键名只服务 models.json 里的一个 provider 定义，
+        # 放开 <FAMILY>_<X>_API_KEY 只会多出一堆没人读的键。
+        families=(),
+        note=(
+            "自定义 provider：pi 内置清单不含百炼，需在 ~/.pi/agent/models.json 里定义 "
+            "provider（baseUrl 指向 OpenAI 兼容端点），并把 apiKey 写成 “BAILIAN_API_KEY” "
+            "引用本环境变量，PiMac 才能把钥匙串里的 key 注入 pi 子进程"
+        ),
     ),
 )
 

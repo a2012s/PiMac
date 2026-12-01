@@ -19,9 +19,10 @@ from .api.ws import ConnectionManager
 from .audit import AuditLog
 from .config import PROTOCOL_VERSION, SERVER_VERSION, Settings, StateStore
 from .devices import DeviceRegistry
-from .errors import PimacError
+from .errors import ErrorCode, PimacError
 from .pairing import PairingManager
 from .permissions import PermissionCenter, PermissionRequest
+from .probes import run_probe
 from .providers import KIND_CONFIG, KIND_SECRET, kind_of
 from .rpc.supervisor import Supervisor
 from .secrets import SecretStore, collect_from_env
@@ -258,6 +259,44 @@ class Engine:
         明文回显——用户必须能确认 key 会被发到哪个域名。
         """
         return self.secrets.snapshot()
+
+    def probe_secret(self, name: str, value: str | None = None, *, actor: str = "picore") -> dict[str, Any]:
+        """探活一个密钥：``value`` 为空时用内存里已存的那个。
+
+        用户的心智是"我刚粘了个 key，想先试试通不通再决定存不存"，所以这里
+        优先测调用方递进来的明文；没有才回退到内存里的已存值。审计只记键名、
+        结论与状态码，**不记值**，值同时注册进脱敏表。
+        """
+        key = (name or "").strip()
+        candidate = (value or "").strip()
+        source = "input"
+        if not candidate:
+            stored = self.secrets.probe_value(key)
+            candidate = (stored or "").strip()
+            source = "stored"
+        if not candidate:
+            raise PimacError(
+                ErrorCode.BAD_REQUEST,
+                message="没有可测试的密钥：输入框为空，PiCore 内存里也没有这个键。",
+                details={"name": key},
+            )
+
+        result = run_probe(key, candidate)
+        # 先把值登记进脱敏表，再记审计——顺序反了万一 result 里带出明文就漏了。
+        self.audit.add_secret(candidate)
+        self.audit.record(
+            actor=actor,
+            action="secret.probe",
+            argv=["secrets", "probe", key],
+            detail={
+                "name": key,
+                "source": source,
+                "outcome": result.get("outcome"),
+                "status": result.get("status"),
+            },
+        )
+        result["source"] = source
+        return result
 
     def _secret_view(self, name: str) -> dict[str, Any]:
         """单个键的对外视图（写/删成功后的回执）。"""

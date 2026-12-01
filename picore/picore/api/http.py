@@ -93,6 +93,17 @@ class SecretBody(BaseModel):
     value: str
 
 
+class SecretProbeBody(BaseModel):
+    """探活请求体。
+
+    ``value`` 可空：空表示"测内存里已存的那个"，不空表示"先试试我刚粘的这串"。
+    同样不加长度/正则约束，理由与 ``SecretBody`` 一致。
+    """
+
+    name: str
+    value: str | None = None
+
+
 def _secret_actor(context: AuthContext) -> str:
     """审计主体标识：设备 id 优先，其次 token 来源，绝不记录 token 明文。"""
     if context.device_id:
@@ -439,6 +450,24 @@ def create_http_router(engine) -> APIRouter:
         # 否则用户没法确认 key 会被发到哪个域名。见 ``SecretStore.snapshot``。
         items = engine.secret_snapshot()
         return {"items": items, "count": len(items)}
+
+    @router.post("/secrets/probe")
+    async def probe_secret(
+        request: Request,
+        body: SecretProbeBody,
+        context: AuthContext = Depends(auth),
+    ) -> dict[str, Any]:
+        """测试一个密钥能不能连通。只发 GET，不消耗模型额度。
+
+        端点来自 ``probes.PROBE_TARGETS`` 常量表，**不接受客户端传 URL**，
+        因此没有 SSRF 面；判定口径见 ``probes`` 模块文档。
+        """
+        require_local(request, settings)
+        # 探活会主动外联，按写操作处理：只读模式下不给用。
+        require_writable(context)
+        return await asyncio.to_thread(
+            engine.probe_secret, body.name, body.value, actor=_secret_actor(context)
+        )
 
     @router.get("/providers")
     def list_providers(request: Request, context: AuthContext = Depends(auth)) -> dict[str, Any]:

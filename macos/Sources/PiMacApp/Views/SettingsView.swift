@@ -34,6 +34,22 @@ struct SettingsView: View {
         APIKeyNames.kind(of: effectiveName) == .config
     }
 
+    /// 正在探活当前键（状态放在 model 里，切分组 / 切键名时不会串）。
+    private var isProbing: Bool {
+        model.probingNames.contains(APIKeyNames.normalize(effectiveName))
+    }
+
+    /// 有输入值，或 PiCore 内存里已存了这个键，才谈得上「测试」。
+    private var canProbe: Bool {
+        if !secretValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        let name = APIKeyNames.normalize(effectiveName)
+        return model.apiKeyStatuses.contains { $0.name == name && $0.onServer }
+    }
+
+    private var currentProbeResult: SecretProbeResult? {
+        model.probeResults[APIKeyNames.normalize(effectiveName)]
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
@@ -64,6 +80,64 @@ struct SettingsView: View {
             await model.refreshSecretStatuses()
             model.refreshLaunchAtLogin()
         }
+        // 输入一变，上一次的绿灯就作废——避免换了 key 还挂着旧结论。
+        .onChange(of: secretValue) { _, _ in
+            model.clearProbeResult(name: effectiveName)
+        }
+    }
+
+    // MARK: - 测试连接结果
+
+    /// 探活结论行。
+    ///
+    /// 三种语义分开渲染，不把「测不出来」说成「失败」：
+    /// 成功（绿/橙）、明确失败（红）、对方没这个接口所以判定不了（问号）。
+    private func probeRow(_ result: SecretProbeResult) -> some View {
+        let outcome = result.outcome ?? "unknown"
+        let symbol: String
+        let tint: Color
+        switch outcome {
+        case "verified":
+            symbol = "checkmark.circle.fill"
+            tint = .green
+        case "rate_limited":
+            // 认证已经过了，只是此刻被限流。
+            symbol = "checkmark.circle.fill"
+            tint = .orange
+        case "unauthorized", "server_error", "unreachable", "blocked":
+            symbol = "xmark.circle.fill"
+            tint = .red
+        default:
+            symbol = "questionmark.circle"
+            tint = .secondary
+        }
+
+        return HStack(alignment: .top, spacing: 6) {
+            Image(systemName: symbol)
+                .foregroundStyle(tint)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(result.message ?? outcome)
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let detail = probeDetail(result) {
+                    Text(detail)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func probeDetail(_ result: SecretProbeResult) -> String? {
+        var parts: [String] = []
+        if let endpoint = result.endpoint { parts.append(endpoint) }
+        if let status = result.status { parts.append("HTTP \(status)") }
+        if let latency = result.latencyMs { parts.append("\(latency) ms") }
+        if result.source == "stored" { parts.append("测的是 PiCore 已存的值") }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private var header: some View {
@@ -132,9 +206,7 @@ struct SettingsView: View {
                 .padding(.vertical, 2)
             }
             if let error = model.secretsSyncError {
-                Text("与服务端同步失败：\(error)")
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
+                ErrorNotice(message: "与服务端同步失败：\(error)", compact: true)
             }
         }
     }
@@ -195,6 +267,18 @@ struct SettingsView: View {
 
             HStack(spacing: 10) {
                 Button {
+                    Task { await probe() }
+                } label: {
+                    if isProbing {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Label("测试连接", systemImage: "bolt.horizontal.circle")
+                    }
+                }
+                .disabled(isProbing || isWorking || !canProbe)
+                .help("用当前输入框里的 key 发一次只读请求（不消耗模型额度）；输入框为空时测 PiCore 内存里已存的那个。")
+
+                Button {
                     Task { await save() }
                 } label: {
                     if isWorking {
@@ -206,13 +290,20 @@ struct SettingsView: View {
                 .keyboardShortcut(.defaultAction)
                 .disabled(isWorking || secretValue.isEmpty)
 
-                Button("清空输入") { secretValue = "" }
-                    .disabled(secretValue.isEmpty)
+                Button("清空输入") {
+                    secretValue = ""
+                    model.clearProbeResult(name: effectiveName)
+                }
+                .disabled(secretValue.isEmpty)
 
                 Spacer()
                 Text(APIKeyNames.isAllowed(effectiveName) ? "键名合法" : "键名不在白名单")
                     .font(.caption2)
                     .foregroundStyle(APIKeyNames.isAllowed(effectiveName) ? Color.secondary : Color.orange)
+            }
+
+            if let result = currentProbeResult {
+                probeRow(result)
             }
         }
     }
@@ -297,6 +388,15 @@ struct SettingsView: View {
     private func reload() async {
         await model.refreshProviderCatalog()
         await model.refreshSecretStatuses()
+    }
+
+    /// 测连接：只走 PiCore 的一次 GET，不落盘、不消耗模型额度。
+    private func probe() async {
+        // 请求层面的失败（PiCore 没起 / 只读模式）才占用顶部提示；
+        // key 本身无效属于探活结论，由 probeRow 渲染。
+        let failure = await model.probeAPIKey(name: effectiveName, value: secretValue)
+        statusMessage = failure
+        statusIsError = failure != nil
     }
 
     private func save() async {

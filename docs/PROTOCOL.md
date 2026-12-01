@@ -3,7 +3,7 @@
 本文是机器可读定义 `protocol/bridge.schema.json` 的**文字说明**，面向实现者与排查者。
 
 - 真源：`protocol/bridge.schema.json`（`x-protocol-version = "1.0"`、`x-protocol-major = 1`）。本文与 schema 冲突时以 schema 为准，并应提 PR 修正本文。
-- 服务端常量：`picore/picore/config.py`（`PROTOCOL_VERSION = "1.0"`）、`picore/picore/config.py`（`SERVER_VERSION = "0.2.0"`）。
+- 服务端常量：`picore/picore/config.py`（`PROTOCOL_VERSION = "1.0"`）、`picore/picore/config.py`（`SERVER_VERSION = "0.3.0"`）。
 - 一致性门禁：`picore/tests/test_schema.py` 校验 schema 中每条消息都能被服务端归一化接收，`picore/tests/test_security_config.py` 校验错误码枚举与 schema 的 `errorCode` 枚举逐字一致。
 - 客户端实现参照：macOS 侧 `macos/Sources/PiMacKit/Transport/BridgeClient.swift`，Web 侧 `web/src/bridge/client.ts` 与 `web/src/protocol.ts`。
 
@@ -109,7 +109,7 @@ Token 校验顺序（`picore/picore/api/auth.py` `_resolve`）：
 |---|---|
 | `type` | 固定 `"hello.ack"` |
 | `id` | 回显 hello 的 `id` |
-| `serverVersion` | `SERVER_VERSION`，当前 `0.2.0` |
+| `serverVersion` | `SERVER_VERSION`，当前 `0.3.0` |
 | `protocolVersion` | `PROTOCOL_VERSION`，当前 `1.0` |
 | `piVersion` | 探测到的 pi 版本；未安装为 `null` |
 | `mode` | `"full"` 或 `"readonly"`（由 `Settings.readonly` 决定） |
@@ -131,6 +131,7 @@ Token 校验顺序（`picore/picore/api/auth.py` `_resolve`）：
 |---|---|
 | handshake | `hello`、`hello.ack`、`ping`、`pong` |
 | stream | `stream.delta`、`stream.resend` |
+| usage | `usage.message`、`usage.session` |
 | turn | `turn.started`、`turn.ended` |
 | session | `session.created`、`session.switched`、`session.compacted`、`session.deleted`、`session.list`、`messages.result` |
 | ui | `ui.request`、`ui.response`、`ui.resolved` |
@@ -185,6 +186,18 @@ Token 校验顺序（`picore/picore/api/auth.py` `_resolve`）：
 - 合批阈值：每 **24ms** 或累积 **≥20 字符**冲刷一帧（`picore/picore/config.py`、`config.py`）；`agent_settled` 与流结束时强制 `flush`，保证尾巴不丢。
 - `stream.delta` 字段：`type`、`id`、`projectId`、`turnId`、`messageId`、`seq`、`text`、`kind`（`text` / `thinking` / `tool`）。
 - 每消息保留最近 **8192** 条片段（`config.py` `stream_ring_size`，`_state` 以该值构造 `deque(maxlen=...)`），超出后淘汰最旧片段。
+
+### 4.1.1 用量帧（`usage.message` / `usage.session`）
+
+pi 的 assistant 消息自带 `usage`（`input` / `output` / `cacheRead` / `cacheWrite` / `totalTokens` / `cost`），
+这正是它 TUI footer 上 `↑12k ↓3k R8k $0.012 6.7%/131k` 的数据来源。PiCore 不改口径，只做广播：
+
+- `message_end`（role=assistant）→ `usage.message`：`messageId`、`model`、`provider`、`stopReason`、`usage`、`contextWindow`；
+- `agent_end` → `usage.session`：`usage`（含 `requests`）、`contextTokens`、`contextPercent`、`contextWindow`、`model`。
+
+`contextTokens` 取**最近一条 assistant 请求**的 `input + cacheRead + cacheWrite`，表示"当前上下文占用"而非历史累加；
+`contextPercent = contextTokens / contextWindow`，窗口未知时为 `0`。两帧都是快照通知，客户端**不得**自行累加：
+重连、压缩、续接之后服务端会重算并覆盖。
 
 ### 4.2 客户端三条义务
 

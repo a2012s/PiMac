@@ -54,6 +54,9 @@ public struct ChatMessage: Sendable, Equatable, Identifiable {
     public var createdAt: Double?
     /// 该消息上挂的权限请求（权限卡就地展示在会话里，不弹模态）。
     public var permissionIds: [String]
+    /// 这条 assistant 消息的 token 用量与模型（来自 `usage.message` 帧，可缺失）。
+    public var usage: TokenUsage?
+    public var model: String?
 
     public var id: String { messageId }
 
@@ -65,7 +68,9 @@ public struct ChatMessage: Sendable, Equatable, Identifiable {
         toolRuns: [ToolRunGroup] = [],
         status: ChatStatus = .streaming,
         createdAt: Double? = nil,
-        permissionIds: [String] = []
+        permissionIds: [String] = [],
+        usage: TokenUsage? = nil,
+        model: String? = nil
     ) {
         self.messageId = messageId
         self.role = role
@@ -75,6 +80,8 @@ public struct ChatMessage: Sendable, Equatable, Identifiable {
         self.status = status
         self.createdAt = createdAt
         self.permissionIds = permissionIds
+        self.usage = usage
+        self.model = model
     }
 
     public var isEmpty: Bool {

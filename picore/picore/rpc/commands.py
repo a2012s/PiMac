@@ -26,14 +26,18 @@ def new_id(prefix: str = "") -> str:
 
 
 def build_prompt(text: str, images: list[dict[str, Any]] | None = None, *, request_id: str | None = None) -> dict[str, Any]:
-    payload: dict[str, Any] = {"type": "prompt", "id": request_id or new_id("prompt-"), "text": text}
+    # 字段名必须是 ``message``：pi 0.74 的 RPC 协议里 prompt 命令是
+    # ``{type:"prompt", message:string, images?, streamingBehavior?}``，收到不带
+    # ``message`` 的 prompt 会当空内容处理。早期实现发的是 ``text``，只有 fake_pi
+    # 认（fake_pi 自己按 text 解析），真实 pi 从未联调过。
+    payload: dict[str, Any] = {"type": "prompt", "id": request_id or new_id("prompt-"), "message": text}
     if images:
         payload["images"] = images
     return payload
 
 
 def build_steer(text: str, images: list[dict[str, Any]] | None = None, *, request_id: str | None = None) -> dict[str, Any]:
-    payload: dict[str, Any] = {"type": "steer", "id": request_id or new_id("steer-"), "text": text}
+    payload: dict[str, Any] = {"type": "steer", "id": request_id or new_id("steer-"), "message": text}
     if images:
         payload["images"] = images
     return payload

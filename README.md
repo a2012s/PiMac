@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS%2014%2B-lightgrey.svg)](./macos/Package.swift)
 [![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](./picore/pyproject.toml)
-[![Version](https://img.shields.io/badge/version-0.2.0-blue.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.3.0-blue.svg)](./CHANGELOG.md)
 
 [English](./README.en.md) | 简体中文
 
@@ -29,7 +29,7 @@
 | 会话 | `GET /api/sessions`、`GET /api/sessions/{id}`、`POST /api/sessions/{id}/delete`、`GET /api/sessions-trash`、`POST /api/sessions-trash/collect` | 会话文件落在 sessions 根目录（`ensure_within` 校验）；删除**只是移入 `_trash` 的软删除**；真正的物理清理由 `collect` 负责，支持 `dryRun` 预览，默认上限 30 天 / 500 条 / 512 MiB（`sessions.py` 的 `TRASH_MAX_AGE_DAYS` / `TRASH_MAX_ENTRIES` / `TRASH_MAX_BYTES`），超限时 `GET /api/sessions-trash` 返回的 `stats.overLimit` 为真 |
 | 流式对话 | `WS /api/ws` | 首帧必须 `hello`，服务端回 `hello.ack`（含 `capabilities`）；`stream.delta` 带 `seq`，断线用 `stream.resend` 按 `lastSeq` 续传 |
 | 权限卡片 | `GET /api/permissions`、`POST /api/permissions/{id}/answer`、`/close` + `ui.request` / `ui.resolved` 推送 | 同一 `permissionId` 重复到达只复用既有卡片，不重复投递 |
-| 模型密钥与 provider | `PUT /api/secrets`、`GET /api/secrets`、`DELETE /api/secrets/{name}`、`GET /api/providers` | 21 家 provider 的注册表（`providers.py` 的 `PROVIDERS`）；密钥型只回尾 4 位掩码，配置型回明文。详见 §5.1 |
+| 模型密钥与 provider | `PUT /api/secrets`、`GET /api/secrets`、`DELETE /api/secrets/{name}`、`POST /api/secrets/probe`、`GET /api/providers` | 22 家 provider 的注册表（`providers.py` 的 `PROVIDERS`，含 1 家自定义 provider：阿里云百炼 Token Plan）；密钥型只回尾 4 位掩码，配置型回明文；`probe` 对单个键发一次只读请求验真伪（`probes.py`），不落盘、不计费。详见 §5.1 |
 | 文件浏览 | `GET /api/fs/list`、`/fs/file`、`/fs/excluded` | 单文件上限 2MB（`max_file_bytes`），越界路径拒绝 |
 | Git | `GET /api/git/changes`、`/git/diff`、`/git/worktrees`、`POST /api/git/worktrees/remove` | diff 行数上限 3000（`max_diff_lines`），git 子命令白名单 |
 | 命令风险识别 | `GET /api/translate/rules`、`POST /api/translate` | 41 条规则表（`picore/picore/translate/commands.json`），输出风险等级与理由，**不执行命令** |
@@ -82,7 +82,7 @@
 | `pi` 子进程**不全量继承宿主环境**：只透传最小可用系统集（`PATH` / `HOME` / `TMPDIR` / `LANG` 等），其余按键名丢弃并把丢弃的键名（不含值）写日志 | `envpolicy.py` 的 `PASSTHROUGH_EXACT` / `PASSTHROUGH_PREFIXES` / `build_child_env` / `describe_dropped`，调用点 `rpc/process.py` 的 `_log` |
 | 模型密钥注入只认 `providers.py` 的 `PROVIDERS` 注册表：精确键名 + `<FAMILY>_<X>_API_KEY` 变体（键名格式与长度校验），云账号凭据（`AWS_*` / `CLOUDFLARE_*`）默认关闭，需 `PIMAC_ALLOW_CLOUD_CREDENTIALS` 显式打开 | `providers.py` 的 `PROVIDERS` / `resolve` / `cloud_enabled`、`supervisor.py` 的 `injected_secrets`、`_env` |
 | 模型密钥客户端只存系统钥匙串（service `com.pimac.apikey`），界面只显示尾 4 位掩码 | `KeychainStore.swift` 的 `service`、`save(name:value:)` |
-| `/api/secrets` 三端点叠 `require_local` + token：`GET` 只回键名与 `***尾4位`，永不回明文 | `http.py` 的 `put_secret` / `list_secrets` / `delete_secret`、`secrets.py` 的 `SecretStore.set` / `masked_hint` |
+| `/api/secrets` 四端点叠 `require_local` + token：`GET` 只回键名与 `***尾4位`，永不回明文；`probe` 的明文只出现在请求体与出站请求头，响应体、日志、审计只留键名/结论/状态码 | `http.py` 的 `put_secret` / `list_secrets` / `delete_secret` / `probe_secret`、`secrets.py` 的 `SecretStore.set` / `masked_hint` / `probe_value`、`probes.py` 的 `run_probe` |
 | 密钥只保存在 PiCore 进程内存，不写状态文件、不进审计 | `secrets.py` 的 `SecretStore`、`config.py` 的 `SENSITIVE_STATE_KEYS`、`StateStore.save` |
 | 文件路径必须落在项目根内，越界抛错 | `security.py` 的 `ensure_within`，调用点 `sessions.py` 的 `session_path` / `list_sessions` |
 | 本地命令 argv 直传、不经过 shell，凭空拼接即视为缺陷 | `workspace.py` 的 `_run`（argv 直传不去 shell） |
@@ -131,7 +131,7 @@ cd web && PATH=/opt/homebrew/bin:$PATH node scripts/e2e-smoke.mjs
 - **服务端仅内存**：`picore/picore/secrets.py` 的 `SecretStore` 是纯内存表，进程重启即失效，需要重新推送；不写状态文件、不写审计日志明文（`config.py` 的 `SENSITIVE_STATE_KEYS`、`StateStore.save` 仍对敏感键脱敏）。
 - **只回尾 4 位掩码**：`GET /api/secrets` 仅返回键名与 `***` + 末 4 位（例如 `***9876`），`secrets.py` 的 `masked_hint` 负责生成；界面与 HTTP 响应都不会出现明文。替换与删除在同一面板完成（`DELETE /api/secrets/{name}`）。
 - **注入范围受限**：只有 spawn `pi` 子进程时，注册表内的键才进入该子进程环境（`supervisor.py` 的 `injected_secrets`）；PiCore 自身环境与其它进程不受影响。注意 `OPENAI_BASE_URL` 不在注册表内——真实 `pi` 不读它，第三方兼容端点需要在 `models.json` 里定义 provider（见 `docs/PROVIDERS.md`）。
-- 三个端点都叠了 token 认证 + `require_local`（只接受本机直连），命中任何代理头即 403；路径补脚本或 CI 场景可直接走 HTTP：
+- 四个端点都叠了 token 认证 + `require_local`（只接受本机直连），命中任何代理头即 403；路径补脚本或 CI 场景可直接走 HTTP：
 
 ```bash
 # token 由 picore 首次启动生成，写入 base_dir/token（默认 ~/Library/Application Support/PiMac/token，权限 0600）
@@ -141,8 +141,13 @@ curl -s -X PUT http://127.0.0.1:8787/api/secrets \
   -d '{"name":"ANTHROPIC_API_KEY","value":"sk-ant-..."}'                   # 回 {"name":..., "masked":"***9876"}
 curl -s http://127.0.0.1:8787/api/secrets -H "X-PiMac-Token: $TOKEN"       # 只回掩码
 curl -s -X DELETE http://127.0.0.1:8787/api/secrets/ANTHROPIC_API_KEY -H "X-PiMac-Token: $TOKEN"   # config 型回明文，不掩码
+curl -s -X POST http://127.0.0.1:8787/api/secrets/probe \
+  -H "X-PiMac-Token: $TOKEN" -H 'content-type: application/json' \
+  -d '{"name":"OPENAI_API_KEY","value":"sk-..."}'                          # 探活：value 省略则测内存里已存的值
 curl -s http://127.0.0.1:8787/api/providers -H "X-PiMac-Token: $TOKEN"      # 可配置键名清单（含 kind）
 ```
+
+- **测试连接（探活）**：设置面板输入框下方有「测试连接」按钮（`SettingsView.swift` 的 `probe()` → `AppModel.probeAPIKey(name:value:)` → `PiCoreHTTPClient.probeSecret(name:value:)`）。它向 `POST /api/secrets/probe` 发一次请求，由后端 `probes.py` 对目标 provider 的模型列表端点发一次 `GET`（8 秒超时、响应体截断 64 KiB）：**只验密钥，不产生模型调用费用**。输入框有值就用输入值（此时不写钥匙串），为空则测 PiCore 内存里已存的那个。
 
 ### 5.2 开机自动启动（B7）
 
@@ -206,7 +211,7 @@ PiMac/
 │   │   ├── config.py           Settings、state.json（原子写 + .bak，过滤敏感键）、pi 启动规范（B3）
 │   │   ├── security.py         代理头、回环判定、Origin、ensure_within、redact
 │   │   ├── envpolicy.py        子进程环境白名单（PASSTHROUGH_EXACT / PASSTHROUGH_PREFIXES / build_child_env）
-│   │   ├── providers.py        provider 注册表（21 家，键名解析与云凭据开关）
+│   │   ├── providers.py        provider 注册表（22 家，键名解析与云凭据开关；含自定义 provider）
 │   │   ├── errors.py           错误码与统一错误响应
 │   │   ├── audit.py            审计日志（JSONL）
 │   │   ├── api/                http.py（路由）/ ws.py（WS）/ auth.py（token 与 require_local）/ static.py（静态托管）

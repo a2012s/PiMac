@@ -271,7 +271,9 @@ class FakePi:
                 self._reply_error(request_id, "agent busy", code="AGENT_BUSY")
                 return None
             self._busy = True
-        text = str(message.get("text") or "")
+        # 与 pi 0.74 的 RPC 协议对齐：prompt 的正文放在 ``message`` 字段；
+        # 保留对 ``text`` 的兼容，避免旧夹具/旧脚本直接失效。
+        text = str(message.get("message") or message.get("text") or "")
         if not self._session_path().exists():
             self._init_session(title=text.strip().splitlines()[0][:60] if text.strip() else None)
         self.messages.append({"type": "message", "role": "user", "content": text, "createdAt": time.time()})

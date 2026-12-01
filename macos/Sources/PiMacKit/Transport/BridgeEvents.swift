@@ -58,6 +58,10 @@ public enum BridgeEvent: Sendable {
     case permissionResolved(UiResolved)
     case result(ResultMessage)
     case event(EventMessage)
+    /// 单条 assistant 消息的 token 用量（`usage.message`）
+    case usageMessage(MessageUsageReport)
+    /// 会话级累计用量与上下文占用（`usage.session`）
+    case usageSession(SessionUsageReport)
     case sessionChanged(projectId: String?, sessionId: String)
     case messages(MessagesResult)
     case serverError(BridgeErrorBody)

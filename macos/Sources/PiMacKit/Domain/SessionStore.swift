@@ -15,6 +15,12 @@ public final class SessionStore: ObservableObject {
     @Published public private(set) var lastError: String?
     @Published public private(set) var turnStatus: ChatStatus = .done
     @Published public private(set) var isStreaming: Bool = false
+    /// 会话级累计用量与上下文占用（`usage.session` 帧；未收到时为 nil）。
+    @Published public private(set) var sessionUsage: SessionUsageReport?
+    /// 本轮开始的时刻与最近一次增量的时刻（秒）。界面用它显示"已等待 Ns / 静默 Ns"，
+    /// 让长思考和工具执行期间有可见进度，而不是看起来卡死。
+    public private(set) var turnStartedAt: Double?
+    public private(set) var lastDeltaAt: Double?
 
     /// 统计：用于自检（重复包 / 乱序包被丢弃的数量）。
     public private(set) var acceptedDeltaCount = 0
@@ -37,6 +43,9 @@ public final class SessionStore: ObservableObject {
         lastError = nil
         turnStatus = .done
         isStreaming = false
+        sessionUsage = nil
+        turnStartedAt = nil
+        lastDeltaAt = nil
         highestSeq = [:]
         seqLedger = [:]
     }
@@ -54,6 +63,8 @@ public final class SessionStore: ObservableObject {
         turnStatus = .streaming
         isStreaming = true
         lastError = nil
+        turnStartedAt = Date().timeIntervalSince1970
+        lastDeltaAt = nil
     }
 
     /// 本地回显用户输入（服务端不会把 prompt 文本再回推一遍）。
@@ -76,6 +87,8 @@ public final class SessionStore: ObservableObject {
     public func finish(_ ended: TurnEnded) {
         activeTurnId = nil
         isStreaming = false
+        turnStartedAt = nil
+        lastDeltaAt = nil
         switch ended.status {
         case "done": turnStatus = .done
         case "aborted": turnStatus = .aborted
@@ -138,7 +151,20 @@ public final class SessionStore: ObservableObject {
         }
         isStreaming = true
         if turnStatus != .streaming { turnStatus = .streaming }
+        lastDeltaAt = Date().timeIntervalSince1970
         return true
+    }
+
+    /// 一条 assistant 消息的用量：挂到对应消息上（消息还没建就先建一条）。
+    public func applyMessageUsage(_ report: MessageUsageReport) {
+        let index = indexOfMessage(report.messageId, projectId: report.projectId, turnId: report.turnId)
+        messages[index].usage = report.usage
+        if !report.model.isEmpty { messages[index].model = report.model }
+    }
+
+    /// 会话累计：口径与 pi footer 一致（全部 assistant 消息求和），服务端每次全量重算后覆盖。
+    public func applySessionUsage(_ report: SessionUsageReport) {
+        sessionUsage = report
     }
 
     /// 断线重连后的补发包。`fromSeq` 表示这段内当前 buffer 已覆盖的长度。

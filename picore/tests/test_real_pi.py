@@ -131,10 +131,11 @@ def test_real_pi_prompt_streams_and_settles(pi: Any) -> None:
     delta = recorder.wait_type("message_update", "message_start", "message_end", timeout=TURN_TIMEOUT)
     assert delta is not None, f"未收到任何消息流事件\n{_diag(proc, recorder)}"
 
-    settled = recorder.wait_type("agent_settled", timeout=TURN_TIMEOUT)
+    settled = recorder.wait_type("agent_settled", "agent_end", "turn_end", timeout=TURN_TIMEOUT)
     assert settled is not None, (
-        "未收到 agent_settled：docs/PI_RPC.md §2 把 agent_settled 当作 turn 结束的唯一信号，"
-        f"若真实 pi 不发它，PiCore 的 turn 生命周期会永远停在 running\n{_diag(proc, recorder)}"
+        "未收到任何收尾帧：真实 pi 0.74 的末尾是 turn_end → agent_end（没有 agent_settled，"
+        "那个是 fake_pi 自造的），PiCore 的 turn 生命周期必须认这几个信号之一，"
+        f"否则会永远停在 running\n{_diag(proc, recorder)}"
     )
 
 

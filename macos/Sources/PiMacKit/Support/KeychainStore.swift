@@ -41,7 +41,10 @@ public enum APIKeyNames {
         "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
         "CLOUDFLARE_API_KEY",
         "AWS_BEARER_TOKEN_BEDROCK",
-        "AWS_SECRET_ACCESS_KEY"
+        "AWS_SECRET_ACCESS_KEY",
+        // 自定义 provider：pi 内置清单里没有百炼，键名由 ~/.pi/agent/models.json 的
+        // apiKey 引用环境变量名生效，因此服务端注册表与这里都要收
+        "BAILIAN_API_KEY"
     ]
 
     /// 注册表里的配置型键名（`*_BASE_URL` / `*_MODEL` / region 等，非敏感）。
@@ -118,6 +121,21 @@ public enum APIKeyNames {
     /// 裁掉首尾空白（键名本身不允许再含空白）。
     public static func normalize(_ raw: String) -> String {
         raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 密钥值的规范化：只裁首尾空白，不动中间。
+    ///
+    /// 从控制台/网页复制密钥几乎必然带上尾随换行或空格（`sk-sp-...\n`）。服务端
+    /// `providers.validate_value` 本来就是 `strip()` 后收下，客户端此前直接比对
+    /// 「原值 == 裁剪后」，把这种粘贴一律判成 `errSecParam`，回一句「密钥值格式不受
+    /// 支持」——纯属客户端比服务端更严造成的假失败。这里与服务端对齐。
+    public static func normalizeValue(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 值里是否含控制字符（含换行、制表、NUL）；含则不是合法密钥。
+    public static func hasControlCharacters(_ value: String) -> Bool {
+        value.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
     }
 
     /// 界面与 `GET /api/secrets` 的统一掩码口径：`***` + 末尾 4 位。
@@ -276,10 +294,13 @@ public struct KeychainStore: Sendable {
     public func save(name rawName: String, value: String) -> KeychainOutcome {
         let name = APIKeyNames.normalize(rawName)
         guard APIKeyNames.isAllowed(name) else { return KeychainOutcome(status: errSecParam) }
-        guard !value.isEmpty, value == value.trimmingCharacters(in: .whitespacesAndNewlines) else {
+        // 与 Service 侧 `providers.validate_value` 对齐：先裁首尾空白，再判空/控制字符。
+        // 只有"裁剪后的值"才是真正入库并推给 PiCore 的值。
+        let trimmed = APIKeyNames.normalizeValue(value)
+        guard !trimmed.isEmpty, !APIKeyNames.hasControlCharacters(trimmed) else {
             return KeychainOutcome(status: errSecParam)
         }
-        let status = backend.put(service: serviceName, account: name, value: value)
+        let status = backend.put(service: serviceName, account: name, value: trimmed)
         PiLog.info("钥匙串写入：\(name) → \(status == errSecSuccess ? "ok" : "status=\(status)")", "keychain")
         return KeychainOutcome(status: status)
     }

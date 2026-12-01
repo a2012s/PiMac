@@ -58,6 +58,10 @@
     ],
     "result": [
       "result"
+    ],
+    "usage": [
+      "usage.message",
+      "usage.session"
     ]
   },
   "oneOf": [

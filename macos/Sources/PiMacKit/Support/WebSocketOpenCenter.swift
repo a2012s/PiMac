@@ -123,9 +123,14 @@ final class WebSocketOpenCenter: NSObject, URLSessionWebSocketDelegate, @uncheck
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let error else { return }
+        // 系统文案是英文的 "Could not connect to the server."，直接透出无法判断是哪一端的问题；
+        // 保留原文放在括号里，前半句说明失败的是「连 PiCore」这一步。
         resolve(
             taskIdentifier: task.taskIdentifier,
-            error: BridgeFailure(code: "WS_ERROR", message: error.localizedDescription)
+            error: BridgeFailure(
+                code: "WS_ERROR",
+                message: "连不上 PiCore 后端（\(error.localizedDescription)）。请确认 PiCore 正在 \(task.originalRequest?.url?.host ?? "127.0.0.1") 上监听。"
+            )
         )
     }
 }

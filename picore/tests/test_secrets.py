@@ -96,6 +96,8 @@ def test_allowed_exact_keys_cover_providers() -> None:
         "XIAOMI_TOKEN_PLAN_CN_API_KEY",
         "XIAOMI_TOKEN_PLAN_AMS_API_KEY",
         "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
+        # 自定义 provider：不在 pi --help 清单，键名由 models.json 的 apiKey 引用
+        "BAILIAN_API_KEY",
     }
     expected_configs = {
         "AZURE_OPENAI_BASE_URL",

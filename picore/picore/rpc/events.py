@@ -34,7 +34,25 @@ def _message_id(event: Mapping[str, Any]) -> str:
 
 
 def extract_delta(event: Mapping[str, Any]) -> dict[str, Any] | None:
-    """返回 ``{"messageId", "text", "kind"}`` 或 None（非增量事件）。"""
+    """返回 ``{"messageId", "text", "kind"}`` 或 None（非增量事件）。
+
+    两种 pi 外形都要认：
+
+    - 扁平形（fake_pi 与早期协议）：``{"message": {"id": …}, "delta": {"type": "text_delta", "text": …}}``
+    - pi 0.74 真实形：``{"assistantMessageEvent": {"type": "text_delta", "delta": "收到", "contentIndex": 1, …}}``
+
+    真实形只认 ``assistantMessageEvent.delta``——``thinking_end`` / ``text_end`` 帧带的是
+    整段 ``content``，若把 ``content`` 当增量会把全文重复追加一遍。
+    """
+    nested = event.get("assistantMessageEvent")
+    if isinstance(nested, Mapping):
+        raw_text = nested.get("delta")
+        if not isinstance(raw_text, str):
+            return None  # start / end 帧没有增量，交给 message_end 收口
+        delta_type = str(nested.get("type", ""))
+        kind = DELTA_KIND_MAP.get(delta_type, "text")
+        return {"messageId": _message_id(event), "text": raw_text, "kind": kind}
+
     delta = event.get("delta")
     text: str | None = None
     kind = "text"
@@ -161,3 +179,97 @@ def normalize_event(event: Mapping[str, Any]) -> dict[str, Any]:
         "event": str(event.get("type", "unknown")),
         "payload": dict(event),
     }
+
+
+# ---- usage（token 消耗 / 上下文占用）------------------------------------
+
+
+def extract_usage(event: Mapping[str, Any]) -> dict[str, Any] | None:
+    """从 ``message_end`` 事件里取出 assistant 消息的 token 用量。
+
+    pi 的 assistant 消息带 ``usage``（input / output / cacheRead / cacheWrite /
+    totalTokens / cost）与 ``model`` / ``provider`` / ``stopReason``，这正是它自己
+    TUI footer 上 ``↑12k ↓3k R8k $0.012`` 那行的数据来源。这里原样取出来交给上层
+    广播，不做换算（不同 provider 的计费口径由 pi 负责）。
+    """
+    if str(event.get("type", "")) != "message_end":
+        return None
+    message = event.get("message")
+    if not isinstance(message, Mapping) or str(message.get("role", "")) != "assistant":
+        return None
+    usage = message.get("usage")
+    if not isinstance(usage, Mapping):
+        return None
+    cost = usage.get("cost") if isinstance(usage.get("cost"), Mapping) else {}
+
+    def _int(source: Mapping[str, Any], key: str) -> int:
+        try:
+            return int(source.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _float(source: Mapping[str, Any], key: str) -> float:
+        try:
+            return float(source.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    return {
+        "messageId": _message_id(event),
+        "model": str(message.get("model") or ""),
+        "provider": str(message.get("provider") or ""),
+        "stopReason": str(message.get("stopReason") or ""),
+        "timestamp": message.get("timestamp"),
+        "usage": {
+            "input": _int(usage, "input"),
+            "output": _int(usage, "output"),
+            "cacheRead": _int(usage, "cacheRead"),
+            "cacheWrite": _int(usage, "cacheWrite"),
+            "totalTokens": _int(usage, "totalTokens"),
+            "cost": {
+                "input": _float(cost, "input"),
+                "output": _float(cost, "output"),
+                "cacheRead": _float(cost, "cacheRead"),
+                "cacheWrite": _float(cost, "cacheWrite"),
+                "total": _float(cost, "total"),
+            },
+        },
+    }
+
+
+def sum_usage(messages: Any) -> dict[str, Any]:
+    """累计一次会话里全部 assistant 消息的用量（口径与 pi footer 一致）。
+
+    ``agent_end`` 事件带整份 ``messages``；用它求和比自增计数器可靠——重连、续接、
+    压缩之后仍然对得上，也不需要 PiCore 自己维护历史。
+    """
+    totals = {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": 0.0,
+        "requests": 0,
+    }
+    if not isinstance(messages, (list, tuple)):
+        return totals
+    for message in messages:
+        if not isinstance(message, Mapping) or str(message.get("role", "")) != "assistant":
+            continue
+        usage = message.get("usage")
+        if not isinstance(usage, Mapping):
+            continue
+        totals["requests"] += 1
+        for key in ("input", "output", "cacheRead", "cacheWrite", "totalTokens"):
+            try:
+                totals[key] += int(usage.get(key) or 0)
+            except (TypeError, ValueError):
+                pass
+        cost = usage.get("cost")
+        if isinstance(cost, Mapping):
+            try:
+                totals["cost"] += float(cost.get("total") or 0)
+            except (TypeError, ValueError):
+                pass
+    return totals

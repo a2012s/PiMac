@@ -20,3 +20,6 @@ web/vitest-coverage.log
 # Python 打包生成物：pip install -e / build 时自动生成，内容随版本变化，不入库
 *.egg-info/
 picore/build/
+
+# 本机临时诊断脚本 / 日志 / 截图（不入库）
+temp/

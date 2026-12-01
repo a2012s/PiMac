@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import PiMacKit
 
@@ -45,6 +46,10 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var providerGroups: [ProviderGroup] = []
     /// 最近一次与服务端同步密钥的错误（仅错误码/文案，不含值）。
     @Published public private(set) var secretsSyncError: String?
+    /// 「测试连接」的结果，按键名缓存（界面切换 provider 时仍能看到上次结论）。
+    @Published public private(set) var probeResults: [String: SecretProbeResult] = [:]
+    /// 正在探活的键名集合（用于按钮转圈与防重复点击）。
+    @Published public private(set) var probingNames: Set<String> = []
 
     // MARK: - 登录项（B7：SMAppService 优先，launchd plist 兜底）
 
@@ -88,11 +93,27 @@ public final class AppModel: ObservableObject {
     private let autoPromptText: String?
     private let exitAfterAutoPrompt: Bool
 
+    /// SessionStore / WorkspaceStore 是各自的 ObservableObject，视图只订阅 AppModel。
+    /// 不把它们的变化转发上来，流式增量即使进了 store 界面也不会重绘 —— 表现就是
+    /// "消息发出去了、回复也在日志里，但界面上一直没有回复"。
+    private var storeChangeObservers: [AnyCancellable] = []
+
     public init() {
         let environment = ProcessInfo.processInfo.environment
         let raw = environment["PIMAC_AUTOPROMPT"] ?? ""
         autoPromptText = raw.isEmpty ? nil : raw
         exitAfterAutoPrompt = (environment["PIMAC_EXIT_AFTER_AUTOPROMPT"] ?? "") == "1"
+        startStoreObservation()
+    }
+
+    /// 订阅各子 store 的 objectWillChange 并转发到 AppModel（见属性注释）。
+    /// 必须放在 init 末尾调用：闭包里捕获 self 时所有存储属性都得已初始化。
+    private func startStoreObservation() {
+        storeChangeObservers = [sessions.objectWillChange, workspace.objectWillChange].map { publisher in
+            publisher.sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+        }
     }
 
     // MARK: - 启动
@@ -153,6 +174,9 @@ public final class AppModel: ObservableObject {
                 self.serverMode = mode
                 self.serverVersion = serverVersion
                 self.protocolVersion = protocolVersion
+                // 连接已恢复：清掉上一次断连留下的错误，否则会出现
+                // 「状态栏显示已连接、输入框上方还挂着连不上」的矛盾画面。
+                self.lastError = nil
                 Task { await refreshAll() }
                 // 重连/首次就绪后补推密钥：PiCore 重启会丢掉内存里的 Key，
                 // 只有钥匙串是持久来源。
@@ -166,6 +190,7 @@ public final class AppModel: ObservableObject {
             protocolVersion = ack.protocolVersion
 
         case .streamDelta(let delta):
+            PiLog.info("分发 delta → SessionStore：messageId=\(delta.messageId) seq=\(delta.seq) kind=\(delta.kind) 现有消息 \(sessions.messages.count) 条", "app")
             sessions.accept(delta)
 
         case .streamResend(let resend):
@@ -239,6 +264,12 @@ public final class AppModel: ObservableObject {
 
         case .event(let event):
             sessions.applyToolEvent(event)
+
+        case .usageMessage(let report):
+            sessions.applyMessageUsage(report)
+
+        case .usageSession(let report):
+            sessions.applySessionUsage(report)
 
         case .result, .channelClosed, .unknown:
             break
@@ -389,9 +420,15 @@ public final class AppModel: ObservableObject {
     public func saveAPIKey(name rawName: String, value: String) async -> String? {
         let name = APIKeyNames.normalize(rawName)
         guard APIKeyNames.isAllowed(name) else {
-            return "键名不在白名单内：只接受 ANTHROPIC_ / OPENAI_ / AZURE_OPENAI_ / DEEPSEEK_ 等注册表内的键名及其 _API_KEY 变体。"
+            return "键名不在白名单内：以设置面板「模型密钥」里列出的键名为准（含各家自定义 provider 的 _API_KEY）。"
         }
+        // 粘贴常带尾随换行/空格：统一裁掉后再判空，存与推都用同一个值，
+        // 否则会出现「钥匙串里不带空白、推给 PiCore 的带空白」这种不一致。
+        let value = APIKeyNames.normalizeValue(value)
         guard !value.isEmpty else { return "值不能为空。" }
+        guard !APIKeyNames.hasControlCharacters(value) else {
+            return "值里含换行/制表等控制字符，请重新粘贴。"
+        }
 
         let outcome = keychain.save(name: name, value: value)
         guard outcome.isSuccess else {
@@ -434,6 +471,48 @@ public final class AppModel: ObservableObject {
             return outcome.degradedReason ?? "钥匙串删除失败。"
         }
         return nil
+    }
+
+    // MARK: - 测试连接（B8：录入前先验一遍）
+
+    /// 测一个键能不能连通，结果写进 `probeResults[name]`。
+    ///
+    /// - Parameters:
+    ///   - rawName: 键名（会先归一化并校验白名单）。
+    ///   - value: 输入框里的明文；传空表示测 PiCore 内存里已存的那个。
+    /// - Returns: 请求层面的失败文案；**探活本身失败（401 / 连不上）不算失败**，
+    ///   那种结论由 `probeResults` 里的 `outcome` 表达，界面按结论渲染。
+    ///
+    /// 明文只出现在这一次请求体里：不写钥匙串、不写日志、不进 `probeResults`。
+    public func probeAPIKey(name rawName: String, value: String?) async -> String? {
+        let name = APIKeyNames.normalize(rawName)
+        guard APIKeyNames.isAllowed(name) else {
+            return "键名不在白名单内，无法测试：\(name)"
+        }
+        guard let http else {
+            return "PiCore 未连接，无法测试。请先启动 PiCore 后重试。"
+        }
+        guard !probingNames.contains(name) else { return nil }
+
+        probingNames.insert(name)
+        defer { probingNames.remove(name) }
+
+        let trimmed = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            let result = try await http.probeSecret(name: name, value: trimmed.isEmpty ? nil : trimmed)
+            probeResults[name] = result
+            // 只记键名、结论与耗时，不记值。
+            PiLog.info("密钥探活：\(name) outcome=\(result.outcome ?? "-") ok=\(result.ok == true)", "app")
+            return nil
+        } catch {
+            let failure = (error as? BridgeFailure) ?? BridgeFailure(code: "SECRET_PROBE_FAILED", message: error.localizedDescription)
+            return failure.errorDescription ?? failure.code
+        }
+    }
+
+    /// 清掉某个键的探活结论（改了输入框内容或清空时调用，避免残留旧绿灯）。
+    public func clearProbeResult(name rawName: String) {
+        probeResults.removeValue(forKey: APIKeyNames.normalize(rawName))
     }
 
     // MARK: - 登录项（B7）
