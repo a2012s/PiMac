@@ -6,10 +6,18 @@
 2. **不进日志 / 审计**：审计只记录「谁、对哪个键名、做了什么、结果如何」，
    明文一律不出现（值本身会注册到 ``AuditLog`` 的脱敏表，双保险）；
 3. **不出网络**：``GET /api/secrets`` 只返回键名与尾 4 位掩码，永不回明文；
-4. **受限键名**：只接受 provider 的 API Key 变量（``ANTHROPIC_API_KEY``、
-   ``OPENAI_API_KEY`` 以及 ``ANTHROPIC_*_API_KEY`` / ``OPENAI_*_API_KEY`` 变体），
-   避免把任意环境变量变成可注入通道；
-5. **受限注入**：子进程只拿到这里放行的键，见 ``rpc/supervisor.py`` 的白名单前缀。
+4. **受限键名**：只接受 ``providers.py`` 注册表里的键名（与 ``pi --help`` 的
+   Environment Variables 段逐条对齐），避免把任意环境变量变成可注入通道；
+5. **受限注入**：子进程只拿到这里放行的键，见 ``rpc/supervisor.py``。
+
+## 两类键（P1）
+
+- ``secret``：真密钥。``GET /api/secrets`` 只回 ``***`` + 尾 4 位。
+- ``config``：端点/参数（如 ``AZURE_OPENAI_BASE_URL``）。为让用户核对"key 到底被
+  发到哪个域名"，这类键明文回显，但入库前过 ``providers.validate_config``。
+
+配置类键**永不从宿主环境继承**（``collect_from_env`` 只收 standard 档的 secret），
+否则宿主 env 里塞一个 ``AZURE_OPENAI_BASE_URL`` 就能把手里的真 key 导流到任意网关。
 
 密钥来源是 macOS 客户端的 Keychain：客户端在 WS 连接成功后把 Keychain 里已存的
 密钥经 ``PUT /api/secrets`` 推过来，PiCore 只在内存里留一份，重启即失效（重新推送）。
@@ -23,12 +31,27 @@ import time
 from typing import Any, Iterable, Mapping
 
 from .errors import ErrorCode, PimacError
+from .providers import (
+    ALLOWED_EXACT,
+    ALLOWED_FAMILIES,
+    KIND_CONFIG,
+    KIND_SECRET,
+    MAX_SECRET_LENGTH,
+    TIER_STANDARD,
+    catalog,
+    config_names,
+    is_injectable,
+    kind_of,
+    resolve,
+    secret_names,
+    validate_value,
+)
 
-#: 精确放行的键名（provider 主密钥）
-ALLOWED_EXACT: frozenset[str] = frozenset({"ANTHROPIC_API_KEY", "OPENAI_API_KEY"})
+#: 兼容旧名：单值长度上限（现由 ``providers.MAX_SECRET_LENGTH`` 定义）
+MAX_VALUE_LENGTH = MAX_SECRET_LENGTH
 
-#: 允许的键名前缀：``ANTHROPIC_xxx_API_KEY`` / ``OPENAI_xxx_API_KEY``
-ALLOWED_PREFIXES: tuple[str, ...] = ("ANTHROPIC_", "OPENAI_")
+#: 允许的变体家族前缀（如 ``ANTHROPIC_`` / ``AZURE_OPENAI_``），由注册表派生
+ALLOWED_PREFIXES: tuple[str, ...] = tuple(f"{family}_" for family in ALLOWED_FAMILIES)
 
 #: 统一后缀
 KEY_SUFFIX = "_API_KEY"
@@ -36,29 +59,37 @@ KEY_SUFFIX = "_API_KEY"
 #: 键名合法性（大写字母开头，仅大写字母/数字/下划线）
 NAME_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 
-#: 单个密钥长度上限（防止把大块内容塞进环境变量）
-MAX_VALUE_LENGTH = 4096
-
 #: 掩码保留的尾部位数
 MASK_SUFFIX_LENGTH = 4
 
 
-def is_allowed_name(name: str) -> bool:
-    """键名是否落在白名单内。
+__all__ = [
+    "ALLOWED_EXACT",
+    "ALLOWED_PREFIXES",
+    "KEY_SUFFIX",
+    "MAX_VALUE_LENGTH",
+    "MASK_SUFFIX_LENGTH",
+    "NAME_PATTERN",
+    "SecretStore",
+    "catalog",
+    "collect_from_env",
+    "config_names",
+    "is_allowed_name",
+    "iter_allowed",
+    "mask_value",
+    "redaction_values",
+    "secret_names",
+]
 
-    规则：必须以 ``_API_KEY`` 结尾，且以 ``ANTHROPIC_`` 或 ``OPENAI_`` 开头。
-    ``ANTHROPIC_API_KEY`` / ``OPENAI_API_KEY`` 天然满足，无需单列。
+
+def is_allowed_name(name: str) -> bool:
+    """键名是否落在 pi provider 注册表内（secret 与 config 都算允许）。
+
+    判定完全交给 ``providers.resolve``：精确键名 + ``<FAMILY>_<X>_API_KEY`` 变体，
+    云凭据档默认关闭。``ANTHROPIC_BASE_URL`` / ``OPENAI_ORG_ID`` 这类 pi 根本不读
+    的键不在注册表里，因此仍然被拒。
     """
-    if not isinstance(name, str):
-        return False
-    candidate = name.strip()
-    if not candidate or not NAME_PATTERN.match(candidate):
-        return False
-    if candidate in ALLOWED_EXACT:
-        return True
-    if not candidate.endswith(KEY_SUFFIX):
-        return False
-    return any(candidate.startswith(prefix) for prefix in ALLOWED_PREFIXES)
+    return resolve(name) is not None
 
 
 def mask_value(value: str) -> str:
@@ -89,20 +120,22 @@ class SecretStore:
     # ---- 校验 -----------------------------------------------------------
     @staticmethod
     def _normalize_name(name: str) -> str:
-        candidate = (name or "").strip()
-        if not is_allowed_name(candidate):
+        resolved = resolve(name)
+        if resolved is None:
             raise PimacError(
                 ErrorCode.BAD_REQUEST,
-                "只接受 provider 的 API Key 变量名（如 ANTHROPIC_API_KEY / OPENAI_API_KEY）。",
-                details={"name": candidate[:64]},
+                "键名不在 pi provider 注册表内（如 ANTHROPIC_API_KEY / AZURE_OPENAI_BASE_URL，"
+                "完整清单见 GET /api/providers）。",
+                details={"name": (name or "").strip()[:64]},
             )
-        return candidate
+        return resolved.name
 
     @staticmethod
     def _normalize_value(value: str) -> str:
-        if not isinstance(value, str):
+        """密钥型值校验（保留旧入口，供既有调用方复用）。"""
+        candidate = value.strip() if isinstance(value, str) else value
+        if not isinstance(candidate, str):
             raise PimacError(ErrorCode.BAD_REQUEST, "密钥内容必须是字符串。")
-        candidate = value.strip()
         if not candidate:
             raise PimacError(ErrorCode.BAD_REQUEST, "密钥内容为空，已拒绝。")
         if len(candidate) > MAX_VALUE_LENGTH:
@@ -118,9 +151,13 @@ class SecretStore:
 
     # ---- 读写 -----------------------------------------------------------
     def set(self, name: str, value: str) -> str:
-        """写入/覆盖一个密钥，返回规范化后的键名。"""
+        """写入/覆盖一个键，返回规范化后的键名。
+
+        密钥型按 ``MAX_VALUE_LENGTH`` + 控制字符校验；配置型按 ``providers.validate_config``
+        做格式校验（base URL 必须 http(s) 且不带 userinfo，避免把 key 导流到外部网关）。
+        """
         key = self._normalize_name(name)
-        normalized = self._normalize_value(value)
+        normalized, _kind = validate_value(key, value)
         with self._lock:
             self._values[key] = normalized
             self._updated_at[key] = time.time()
@@ -161,17 +198,40 @@ class SecretStore:
             return None
         return mask_value(value)
 
-    def snapshot(self) -> list[dict[str, Any]]:
-        """对外可见的密钥清单：只有键名、掩码、更新时间，没有明文。"""
+    def plain_value(self, name: str) -> str | None:
+        """取明文；**只允许**用于 config 型键（端点 / 参数）的对外回显。
+
+        调用方必须先确认 ``providers.kind_of(name) == KIND_CONFIG``，
+        否则就是明文泄漏密钥。
+        """
+        resolved = resolve(name)
+        if resolved is None or resolved.kind != KIND_CONFIG:
+            return None
         with self._lock:
-            items = [
-                {
+            return self._values.get(resolved.name)
+
+    def snapshot(self) -> list[dict[str, Any]]:
+        """对外可见的键清单。
+
+        - ``secret``：只有键名、掩码、更新时间，**没有明文**；
+        - ``config``：额外带 ``value`` 明文。这类键不是凭据（端点 / api version /
+          部署名映射），但用户必须能看到它指向哪个域名，否则无法判断 key 会被发到哪。
+        """
+        with self._lock:
+            items: list[dict[str, Any]] = []
+            for key, value in sorted(self._values.items()):
+                kind = kind_of(key) or KIND_SECRET
+                item: dict[str, Any] = {
                     "name": key,
-                    "masked": mask_value(value),
+                    "kind": kind,
                     "updatedAt": self._updated_at.get(key),
                 }
-                for key, value in sorted(self._values.items())
-            ]
+                if kind == KIND_CONFIG:
+                    item["value"] = value
+                    item["masked"] = None
+                else:
+                    item["masked"] = mask_value(value)
+                items.append(item)
         return items
 
     def __len__(self) -> int:
@@ -193,14 +253,36 @@ class SecretStore:
 
 
 def collect_from_env(env: Mapping[str, str] | None) -> dict[str, str]:
-    """从进程环境里挑出白名单内的 ``*_API_KEY``（老部署平滑迁移用）。"""
+    """从进程环境里挑出可继承的密钥（老部署平滑迁移用）。
+
+    只有 **standard 档的 secret** 允许继承：
+    - ``config`` 类（``AZURE_OPENAI_BASE_URL`` 等）绝不继承——宿主 env 里塞一个 base URL
+      就能把手里真金白银的 key 导流到任意网关；
+    - ``cloud`` 档（AWS / Cloudflare）也绝不继承——必须由客户端显式推送。
+    """
     if not env:
         return {}
     picked: dict[str, str] = {}
     for name, value in env.items():
-        if value and is_allowed_name(name):
-            picked[name] = value
+        if not value:
+            continue
+        resolved = resolve(name)
+        if resolved is None:
+            continue
+        if resolved.kind != KIND_SECRET or resolved.tier != TIER_STANDARD:
+            continue
+        picked[resolved.name] = value
     return picked
+
+
+def secret_names_available() -> list[str]:
+    """注册表里当前可用的密钥型键名（供客户端渲染，不含值）。"""
+    return secret_names()
+
+
+def config_names_available() -> list[str]:
+    """注册表里当前可用的配置型键名（供客户端渲染，不含值）。"""
+    return config_names()
 
 
 def redaction_values(store: SecretStore | None) -> list[str]:

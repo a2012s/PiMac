@@ -13,9 +13,10 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from ..audit import AuditLog
-from ..config import Settings
+from ..config import SERVER_VERSION, Settings
 from ..errors import ErrorCode, PimacError
 from ..permissions import PermissionCenter, PermissionRequest
+from ..providers import KIND_SECRET, TIER_STANDARD, is_injectable, resolve
 from ..secrets import SecretStore
 from . import events as event_utils
 from .commands import (
@@ -113,19 +114,31 @@ class ProjectRuntime:
     # ---- 进程生命周期 ---------------------------------------------------
     @staticmethod
     def _is_injectable(key: str) -> bool:
-        """B8：沿用既有白名单前缀，任何来源都不得越界注入。"""
-        return key.startswith("ANTHROPIC_API_KEY") or key.startswith("OPENAI_API_KEY")
+        """B8：键名必须落在 ``providers`` 注册表内（与 ``pi --help`` 对齐）。
+
+        旧实现是两条硬编码前缀（``ANTHROPIC_API_KEY`` / ``OPENAI_API_KEY``），
+        Azure / DeepSeek / Gemini 等 provider 的键全部进不去。现改为查表，
+        但**注册表之外一律不加**——``PATH``、``DYLD_*`` 仍在 ``envpolicy`` 禁止项里。
+        """
+        return is_injectable(key)
 
     def injected_secrets(self) -> dict[str, str]:
         """本次 spawn 会注入子进程的密钥集合（键名 -> 明文，仅供内部使用）。
 
         优先级：环境变量基线 < 内存 SecretStore（客户端 Keychain 推送）。
-        两者都必须满足白名单前缀，``SecretStore`` 自身也已收窄键名。
+
+        两个来源的收窄规则**不同**：
+        - 宿主环境变量：只认 standard 档的 ``secret``。``config`` 类（端点）与
+          ``cloud`` 档（AWS / Cloudflare）绝不从宿主 env 继承，否则宿主里塞一个
+          ``AZURE_OPENAI_BASE_URL`` 就能把用户真金白银的 key 导流到任意网关；
+        - SecretStore：用户显式推送的，secret 与 config 都放行。
         """
         env: dict[str, str] = {}
         for key, value in self.settings._env.items():  # noqa: SLF001 - 受限白名单
-            if self._is_injectable(key):
-                env[key] = value
+            resolved = resolve(key)
+            if resolved is None or resolved.kind != KIND_SECRET or resolved.tier != TIER_STANDARD:
+                continue
+            env[resolved.name] = value
         store = self._secrets_store
         if store is not None:
             for key, value in store.env().items():
@@ -136,7 +149,7 @@ class ProjectRuntime:
     def _env(self) -> dict[str, str]:
         env = {
             "PIMAC_PROJECT_PATH": str(self.project.path),
-            "PIMAC_SERVER_VERSION": "0.1.0",
+            "PIMAC_SERVER_VERSION": SERVER_VERSION,
         }
         # B8：只注入 API Key，不落盘、不进日志
         env.update(self.injected_secrets())

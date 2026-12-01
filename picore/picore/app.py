@@ -22,6 +22,7 @@ from .devices import DeviceRegistry
 from .errors import PimacError
 from .pairing import PairingManager
 from .permissions import PermissionCenter, PermissionRequest
+from .providers import KIND_CONFIG, KIND_SECRET, kind_of
 from .rpc.supervisor import Supervisor
 from .secrets import SecretStore, collect_from_env
 from .sessions import SessionStore
@@ -225,7 +226,7 @@ class Engine:
             result="ok",
             detail={"name": key},
         )
-        return {"name": key, "masked": self.secrets.masked_hint(key)}
+        return self._secret_view(key)
 
     def remove_secret(self, name: str, *, actor: str = "picore") -> dict[str, Any]:
         try:
@@ -251,8 +252,23 @@ class Engine:
         return {"name": key, "deleted": existed}
 
     def secret_snapshot(self) -> list[dict[str, Any]]:
-        """对外清单：键名 + 尾 4 位掩码，绝不含明文。"""
+        """对外清单：键名 + 分类 + 显示值。
+
+        ``secret`` 型只有 ``***`` + 尾 4 位；``config`` 型（端点 / api version 等）
+        明文回显——用户必须能确认 key 会被发到哪个域名。
+        """
         return self.secrets.snapshot()
+
+    def _secret_view(self, name: str) -> dict[str, Any]:
+        """单个键的对外视图（写/删成功后的回执）。"""
+        kind = kind_of(name) or KIND_SECRET
+        view: dict[str, Any] = {"name": name, "kind": kind}
+        if kind == KIND_CONFIG:
+            view["masked"] = None
+            view["value"] = self.secrets.plain_value(name)
+        else:
+            view["masked"] = self.secrets.masked_hint(name)
+        return view
 
     def _pi_argv_prefix(self) -> list[str] | None:
         """去掉 ``--mode rpc`` 的启动前缀；解析失败返回 None（不抛异常）。"""

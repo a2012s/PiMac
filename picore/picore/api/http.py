@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from ..config import PROTOCOL_VERSION, SERVER_VERSION
 from ..errors import ErrorCode, PimacError
+from ..providers import catalog as provider_catalog
 from ..translate import rule_count, translate_command
 from ..workspace import EXCLUDED_DIRS
 from .auth import (
@@ -434,9 +435,17 @@ def create_http_router(engine) -> APIRouter:
     @router.get("/secrets")
     def list_secrets(request: Request, context: AuthContext = Depends(auth)) -> dict[str, Any]:
         require_local(request, settings)
-        # 只回键名 + 尾 4 位掩码，永不回明文
+        # secret 型只回 ``***`` + 尾 4 位；config 型（端点 / api version 等）回明文，
+        # 否则用户没法确认 key 会被发到哪个域名。见 ``SecretStore.snapshot``。
         items = engine.secret_snapshot()
         return {"items": items, "count": len(items)}
+
+    @router.get("/providers")
+    def list_providers(request: Request, context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        """客户端渲染用的 provider 清单（键名 + 分类，不含任何值）。"""
+        require_local(request, settings)
+        groups = provider_catalog()
+        return {"providers": groups, "count": len(groups)}
 
     @router.delete("/secrets/{name}")
     def delete_secret(

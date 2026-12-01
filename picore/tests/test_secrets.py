@@ -67,8 +67,61 @@ def _files_containing(root: Path, needle: str) -> list[str]:
 # SecretStore 单元行为
 # --------------------------------------------------------------------------
 def test_allowed_exact_keys_cover_providers() -> None:
-    assert ALLOWED_EXACT == frozenset({"ANTHROPIC_API_KEY", "OPENAI_API_KEY"})
-    for name in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_AWS_API_KEY", "OPENAI_TEAM_API_KEY"):
+    """注册表的精确键名必须覆盖 pi 真正读取的全部 provider 变量。
+
+    清单来源：本机 ``pi --help`` 的 Environment Variables 段。少一个键，面板里就
+    配不了那家 provider；多一个 pi 不读的键，就只是白送攻击面。
+    """
+    expected_secrets = {
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_OAUTH_TOKEN",
+        "OPENAI_API_KEY",
+        "AZURE_OPENAI_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "GEMINI_API_KEY",
+        "GROQ_API_KEY",
+        "CEREBRAS_API_KEY",
+        "XAI_API_KEY",
+        "FIREWORKS_API_KEY",
+        "TOGETHER_API_KEY",
+        "OPENROUTER_API_KEY",
+        "AI_GATEWAY_API_KEY",
+        "ZAI_API_KEY",
+        "MISTRAL_API_KEY",
+        "MINIMAX_API_KEY",
+        "MOONSHOT_API_KEY",
+        "OPENCODE_API_KEY",
+        "KIMI_API_KEY",
+        "XIAOMI_API_KEY",
+        "XIAOMI_TOKEN_PLAN_CN_API_KEY",
+        "XIAOMI_TOKEN_PLAN_AMS_API_KEY",
+        "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
+    }
+    expected_configs = {
+        "AZURE_OPENAI_BASE_URL",
+        "AZURE_OPENAI_RESOURCE_NAME",
+        "AZURE_OPENAI_API_VERSION",
+        "AZURE_OPENAI_DEPLOYMENT_NAME_MAP",
+    }
+    standard = {name for name in ALLOWED_EXACT if not name.startswith(("AWS_", "CLOUDFLARE_"))}
+    assert standard == expected_secrets | expected_configs
+    # 云凭据档默认关闭：不加 PIMAC_ALLOW_CLOUD_CREDENTIALS 时不进白名单
+    assert "AWS_SECRET_ACCESS_KEY" not in ALLOWED_EXACT
+    assert "CLOUDFLARE_API_KEY" not in ALLOWED_EXACT
+
+    for name in (
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_OAUTH_TOKEN",
+        "AZURE_OPENAI_BASE_URL",
+        "DEEPSEEK_API_KEY",
+        "GEMINI_API_KEY",
+        "AZURE_OPENAI_API_VERSION",
+        # 变体仍可用，但家族必须来自注册表
+        "ANTHROPIC_AWS_API_KEY",
+        "OPENAI_TEAM_API_KEY",
+        "AZURE_OPENAI_STAGING_API_KEY",
+    ):
         assert is_allowed_name(name), name
 
 
@@ -282,7 +335,11 @@ def test_put_then_get_never_returns_plaintext(engine: Engine, auth_headers: dict
             headers=auth_headers,
         )
         assert put.status_code == 200
-        assert put.json() == {"name": "ANTHROPIC_API_KEY", "masked": f"***{SECRET_TAIL}"}
+        assert put.json() == {
+            "name": "ANTHROPIC_API_KEY",
+            "kind": "secret",
+            "masked": f"***{SECRET_TAIL}",
+        }
         assert SECRET_VALUE not in put.text
 
         listed = client.get("/api/secrets", headers=auth_headers)
@@ -377,7 +434,16 @@ def test_is_injectable_rejects_other_provider_variables(name: str) -> None:
     assert ProjectRuntime._is_injectable(name) is False  # noqa: SLF001 - 直接钉住白名单判定
 
 
-@pytest.mark.parametrize("name", ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY_TEAM"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_TEAM_API_KEY",
+        "AZURE_OPENAI_API_KEY",
+        "DEEPSEEK_API_KEY",
+    ],
+)
 def test_is_injectable_accepts_api_key_family(name: str) -> None:
     assert ProjectRuntime._is_injectable(name) is True  # noqa: SLF001
 

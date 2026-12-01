@@ -21,7 +21,7 @@ from typing import Any, Iterator, Mapping
 
 from .errors import ErrorCode, PimacError
 
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = "0.2.0"
 PROTOCOL_VERSION = "1.0"
 
 APP_DIRNAME = "PiMac"

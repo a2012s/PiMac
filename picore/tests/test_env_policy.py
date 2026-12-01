@@ -166,7 +166,7 @@ def test_spawned_child_receives_whitelisted_overrides(tmp_path: Path, monkeypatc
     proc = PiProcess(
         [sys.executable, "-c", _SNAPSHOT],
         cwd=tmp_path,
-        env={"PIMAC_SERVER_VERSION": "0.1.0", "ANTHROPIC_API_KEY": "sk-ant-injected"},
+        env={"PIMAC_SERVER_VERSION": "0.2.0", "ANTHROPIC_API_KEY": "sk-ant-injected"},
         ready_timeout=30.0,
         on_message=records.append,
     )
@@ -177,5 +177,5 @@ def test_spawned_child_receives_whitelisted_overrides(tmp_path: Path, monkeypatc
         proc.stop()
 
     child = records[0]
-    assert child["PIMAC_SERVER_VERSION"] == "0.1.0"
+    assert child["PIMAC_SERVER_VERSION"] == "0.2.0"
     assert child["ANTHROPIC_API_KEY"] == "sk-ant-injected"

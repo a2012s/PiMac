@@ -3,7 +3,7 @@
 本文是机器可读定义 `protocol/bridge.schema.json` 的**文字说明**，面向实现者与排查者。
 
 - 真源：`protocol/bridge.schema.json`（`x-protocol-version = "1.0"`、`x-protocol-major = 1`）。本文与 schema 冲突时以 schema 为准，并应提 PR 修正本文。
-- 服务端常量：`picore/picore/config.py`（`PROTOCOL_VERSION = "1.0"`）、`picore/picore/config.py`（`SERVER_VERSION = "0.1.0"`）。
+- 服务端常量：`picore/picore/config.py`（`PROTOCOL_VERSION = "1.0"`）、`picore/picore/config.py`（`SERVER_VERSION = "0.2.0"`）。
 - 一致性门禁：`picore/tests/test_schema.py` 校验 schema 中每条消息都能被服务端归一化接收，`picore/tests/test_security_config.py` 校验错误码枚举与 schema 的 `errorCode` 枚举逐字一致。
 - 客户端实现参照：macOS 侧 `macos/Sources/PiMacKit/Transport/BridgeClient.swift`，Web 侧 `web/src/bridge/client.ts` 与 `web/src/protocol.ts`。
 
@@ -109,7 +109,7 @@ Token 校验顺序（`picore/picore/api/auth.py` `_resolve`）：
 |---|---|
 | `type` | 固定 `"hello.ack"` |
 | `id` | 回显 hello 的 `id` |
-| `serverVersion` | `SERVER_VERSION`，当前 `0.1.0` |
+| `serverVersion` | `SERVER_VERSION`，当前 `0.2.0` |
 | `protocolVersion` | `PROTOCOL_VERSION`，当前 `1.0` |
 | `piVersion` | 探测到的 pi 版本；未安装为 `null` |
 | `mode` | `"full"` 或 `"readonly"`（由 `Settings.readonly` 决定） |

@@ -102,7 +102,7 @@ def test_valid_messages_pass(validator: Draft202012Validator) -> None:
         _base(
             type="hello.ack",
             protocolVersion="1.0",
-            serverVersion="0.1.0",
+            serverVersion="0.2.0",
             mode="full",
             capabilities={"session": True, "turn": True, "stream": True, "ui": True},
         ),
@@ -167,7 +167,7 @@ def test_valid_messages_pass(validator: Draft202012Validator) -> None:
         _base(
             type="sys.health",
             ok=True,
-            serverVersion="0.1.0",
+            serverVersion="0.2.0",
             mode="full",
             protocolVersion="1.0",
         ),
