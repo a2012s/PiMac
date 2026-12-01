@@ -195,81 +195,181 @@ public enum ToolSummarizer {
     }
 }
 
-// MARK: - Markdown 轻量分段（数学公式降级为等宽源码）
+// MARK: - Markdown 轻量分段（块级结构 + 行内样式，数学公式降级为等宽源码）
 
 public struct MarkdownSegment: Sendable, Equatable, Identifiable {
     public enum Kind: String, Sendable {
+        /// 段落（内容里仍可含行内 Markdown）。
         case text
+        /// 行内代码，由 `MarkdownLite.inlineSegments` 产出。
         case inlineCode
+        /// 围栏代码块。
         case codeBlock
+        /// `$...$` / `$$...$$` 数学公式（不解析，降级为等宽源码）。
         case math
+        /// 标题，`level` 为 1...6。
+        case heading
+        /// 列表项，`marker` 为符号、`indent` 为嵌套层级。
+        case listItem
+        /// 引用块。
+        case quote
     }
 
     public let id: Int
     public let kind: Kind
     public let content: String
     public let language: String?
+    /// 标题级别（1...6），仅 `.heading` 使用。
+    public let level: Int?
+    /// 列表项符号（如 `•`、`3.`），仅 `.listItem` 使用。
+    public let marker: String?
+    /// 列表嵌套层级（0 起），仅 `.listItem` 使用。
+    public let indent: Int
 
-    public init(id: Int, kind: Kind, content: String, language: String? = nil) {
+    public init(
+        id: Int,
+        kind: Kind,
+        content: String,
+        language: String? = nil,
+        level: Int? = nil,
+        marker: String? = nil,
+        indent: Int = 0
+    ) {
         self.id = id
         self.kind = kind
         self.content = content
         self.language = language
+        self.level = level
+        self.marker = marker
+        self.indent = indent
     }
 }
 
-/// 基础 Markdown 切分器：
-/// - 围栏代码块原样保留（等宽）
-/// - `$...$` / `$$...$$` 数学公式**不解析**，降级为等宽纯文本（v0.1 不引入 KaTeX）
-/// - 其余文本交给 `AttributedString(markdown:)` 处理行内样式
+/// 基础 Markdown 切分器（不引入 WebView / KaTeX / 第三方渲染库）：
+/// - 块级：标题、无序/有序列表、引用、段落、围栏代码块
+/// - 行内：粗体/斜体/删除线/链接交给 `AttributedString(markdown:)`；
+///   行内代码单独切出，供视图层用等宽字体渲染
+/// - `$...$` / `$$...$$` 数学公式**不解析**，降级为等宽纯文本
+///
+/// 为什么不用 `AttributedString(markdown:)` 直接吃整段文本：它会把块级元素
+/// 合并成一条没有分隔符的字符串（`# A` + `- B` 变成 `AB`），SwiftUI `Text`
+/// 也不渲染块级 presentationIntent。所以块级结构必须由这里切分。
 public enum MarkdownLite {
     public static func segments(from raw: String) -> [MarkdownSegment] {
         var result: [MarkdownSegment] = []
+        var nextId = 0
+        let lines = raw.components(separatedBy: "\n")
         var index = 0
-        var buffer = ""
-        var counter = 0
 
-        func flushBuffer() {
-            guard !buffer.isEmpty else { return }
-            for segment in inlineSegments(from: buffer, startId: counter) {
-                result.append(segment)
-                counter += 1
-            }
-            buffer = ""
+        func append(
+            _ kind: MarkdownSegment.Kind,
+            _ content: String,
+            language: String? = nil,
+            level: Int? = nil,
+            marker: String? = nil,
+            indent: Int = 0
+        ) {
+            result.append(
+                MarkdownSegment(
+                    id: nextId,
+                    kind: kind,
+                    content: content,
+                    language: language,
+                    level: level,
+                    marker: marker,
+                    indent: indent
+                )
+            )
+            nextId += 1
         }
 
-        let lines = raw.components(separatedBy: "\n")
         while index < lines.count {
             let line = lines[index]
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("```") {
-                flushBuffer()
-                let language = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+
+            if trimmed.isEmpty {
+                index += 1
+                continue
+            }
+
+            // 围栏代码块：``` 或 ~~~，语言标识取开围栏后面的第一个词。
+            if let fence = fenceMarker(trimmed) {
+                let language = String(trimmed.dropFirst(fence.count))
+                    .trimmingCharacters(in: .whitespaces)
+                    .components(separatedBy: .whitespaces)
+                    .first
                 var code: [String] = []
                 index += 1
                 while index < lines.count {
-                    let candidate = lines[index].trimmingCharacters(in: .whitespaces)
-                    if candidate.hasPrefix("```") { break }
+                    if lines[index].trimmingCharacters(in: .whitespaces).hasPrefix(fence) {
+                        index += 1
+                        break
+                    }
                     code.append(lines[index])
                     index += 1
                 }
-                if index < lines.count { index += 1 }
-                result.append(
-                    MarkdownSegment(
-                        id: counter,
-                        kind: .codeBlock,
-                        content: code.joined(separator: "\n"),
-                        language: language.isEmpty ? nil : language
-                    )
-                )
-                counter += 1
+                append(.codeBlock, code.joined(separator: "\n"), language: language?.isEmpty == false ? language : nil)
                 continue
             }
-            buffer += (buffer.isEmpty ? "" : "\n") + line
-            index += 1
+
+            // ATX 标题：`#` ~ `######` + 空格 + 内容，行尾 `#` 视为装饰。
+            if let heading = headingContent(trimmed) {
+                append(.heading, heading.content, level: heading.level)
+                index += 1
+                continue
+            }
+
+            // 引用：连续 `>` 行合成一个引用块（嵌套层级折叠为同一块）。
+            if trimmed.hasPrefix(">") {
+                var quote: [String] = []
+                while index < lines.count {
+                    var body = lines[index].trimmingCharacters(in: .whitespaces)
+                    guard body.hasPrefix(">") else { break }
+                    while body.hasPrefix(">") {
+                        body.removeFirst()
+                        if body.hasPrefix(" ") { body.removeFirst() }
+                    }
+                    quote.append(body)
+                    index += 1
+                }
+                append(.quote, quote.joined(separator: "\n"))
+                continue
+            }
+
+            // 无序 / 有序列表项；后续缩进行视为同一项的续行。
+            if let item = listItem(from: line) {
+                var content = item.content
+                index += 1
+                while index < lines.count {
+                    let continuation = lines[index]
+                    let trimmedContinuation = continuation.trimmingCharacters(in: .whitespaces)
+                    let indented = continuation.first == " " || continuation.first == "\t"
+                    guard !trimmedContinuation.isEmpty, indented, !isBlockStart(continuation) else { break }
+                    content += " " + trimmedContinuation
+                    index += 1
+                }
+                append(.listItem, content, marker: item.marker, indent: item.indent)
+                continue
+            }
+
+            // 段落：吃到空行或下一个块级结构为止。
+            var paragraph: [String] = []
+            while index < lines.count {
+                let candidate = lines[index]
+                if candidate.trimmingCharacters(in: .whitespaces).isEmpty { break }
+                if isBlockStart(candidate) { break }
+                paragraph.append(candidate.trimmingCharacters(in: .whitespaces))
+                index += 1
+            }
+            append(.text, paragraph.joined(separator: "\n"))
         }
-        flushBuffer()
         return result
+    }
+
+    /// 行内切分：返回 `.text` / `.inlineCode` / `.math` 片段，id 从 0 递增。
+    /// 视图层拿到块级段落后再调用它，避免在 Kit 里依赖任何 UI 框架。
+    public static func inlineSegments(from text: String) -> [MarkdownSegment] {
+        inlineSegments(from: text, startId: 0)
     }
 
     private static func inlineSegments(from text: String, startId: Int) -> [MarkdownSegment] {
@@ -287,6 +387,31 @@ public enum MarkdownLite {
 
         while cursor < text.endIndex {
             let character = text[cursor]
+
+            // 行内代码：只在反引号数量完全匹配时闭合，未闭合则退化为普通文本。
+            if character == "`" {
+                let length = backtickRun(in: text, at: cursor)
+                let bodyStart = text.index(cursor, offsetBy: length)
+                if let close = findClosingBackticks(in: text, from: bodyStart, length: length) {
+                    flushText()
+                    var content = String(text[bodyStart..<close.lowerBound])
+                    // CommonMark：内容两端各有一个空格、且并非全空格时，去掉一层空格。
+                    if content.count >= 2,
+                       content.hasPrefix(" "),
+                       content.hasSuffix(" "),
+                       !content.trimmingCharacters(in: .whitespaces).isEmpty {
+                        content = String(content.dropFirst().dropLast())
+                    }
+                    segments.append(MarkdownSegment(id: id, kind: .inlineCode, content: content))
+                    id += 1
+                    cursor = close.upperBound
+                    continue
+                }
+                buffer += String(text[cursor..<text.index(cursor, offsetBy: length)])
+                cursor = text.index(cursor, offsetBy: length)
+                continue
+            }
+
             if character == "$" {
                 // 行内公式 $...$ 与块级 $$...$$
                 let isDouble = text[text.index(after: cursor)...].hasPrefix("$")
@@ -312,6 +437,90 @@ public enum MarkdownLite {
         }
         flushText()
         return segments
+    }
+
+    private static func fenceMarker(_ trimmed: String) -> String? {
+        if trimmed.hasPrefix("```") { return "```" }
+        if trimmed.hasPrefix("~~~") { return "~~~" }
+        return nil
+    }
+
+    private static func headingContent(_ trimmed: String) -> (level: Int, content: String)? {
+        var level = 0
+        for character in trimmed {
+            guard character == "#" else { break }
+            level += 1
+        }
+        guard (1...6).contains(level) else { return nil }
+        let rest = trimmed.dropFirst(level)
+        guard rest.isEmpty || rest.first == " " || rest.first == "\t" else { return nil }
+        // 行尾的装饰性 `###` 只在前面有空白时去掉，避免把 "C#" 这类内容吃掉。
+        let content = rest
+            .trimmingCharacters(in: .whitespaces)
+            .replacingOccurrences(of: #"\s+#+\s*$"#, with: "", options: .regularExpression)
+        return (level, content.trimmingCharacters(in: .whitespaces))
+    }
+
+    /// 解析列表项；返回 nil 表示不是列表行。
+    private static func listItem(from line: String) -> (marker: String, content: String, indent: Int)? {
+        let leading = line.prefix { $0 == " " || $0 == "\t" }
+        let columns = leading.reduce(0) { $0 + ($1 == "\t" ? 4 : 1) }
+        let indent = min(6, columns / 2)
+        let rest = line.dropFirst(leading.count)
+
+        if let first = rest.first, "-*+".contains(first) {
+            let after = rest.dropFirst()
+            guard after.isEmpty || after.first == " " || after.first == "\t" else { return nil }
+            return ("•", after.trimmingCharacters(in: .whitespaces), indent)
+        }
+
+        var digits = 0
+        for character in rest {
+            guard character.isNumber, digits < 9 else { break }
+            digits += 1
+        }
+        guard digits > 0 else { return nil }
+        let afterDigits = rest.dropFirst(digits)
+        guard let delimiter = afterDigits.first, delimiter == "." || delimiter == ")" else { return nil }
+        let after = afterDigits.dropFirst()
+        guard after.isEmpty || after.first == " " || after.first == "\t" else { return nil }
+        let number = rest.prefix(digits)
+        return ("\(number).", after.trimmingCharacters(in: .whitespaces), indent)
+    }
+
+    private static func isBlockStart(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if fenceMarker(trimmed) != nil { return true }
+        if headingContent(trimmed) != nil { return true }
+        if trimmed.hasPrefix(">") { return true }
+        if listItem(from: line) != nil { return true }
+        return false
+    }
+
+    private static func backtickRun(in text: String, at start: String.Index) -> Int {
+        var cursor = start
+        var count = 0
+        while cursor < text.endIndex, text[cursor] == "`" {
+            count += 1
+            cursor = text.index(after: cursor)
+        }
+        return count
+    }
+
+    private static func findClosingBackticks(in text: String, from start: String.Index, length: Int) -> Range<String.Index>? {
+        var cursor = start
+        while cursor < text.endIndex {
+            if text[cursor] == "`" {
+                let run = backtickRun(in: text, at: cursor)
+                if run == length {
+                    return cursor..<text.index(cursor, offsetBy: length)
+                }
+                cursor = text.index(cursor, offsetBy: run)
+                continue
+            }
+            cursor = text.index(after: cursor)
+        }
+        return nil
     }
 
     private static func findClosingDollar(in text: String, from start: String.Index, double: Bool) -> Range<String.Index>? {
@@ -347,13 +556,18 @@ public enum MarkdownLite {
         return AttributedString(raw)
     }
 
-    /// 取纯文本正文（用于通知摘要、复制等场景）。
+    /// 取纯文本正文（用于通知摘要、复制等场景）：去掉块级与行内标记。
     public static func plainText(_ raw: String) -> String {
-        let pieces = segments(from: raw).map { segment -> String in
+        let lines = segments(from: raw).map { segment -> String in
             switch segment.kind {
-            case .codeBlock, .math, .inlineCode, .text: return segment.content
+            case .codeBlock, .math:
+                return segment.content
+            case .listItem:
+                return "\(segment.marker ?? "•") \(String(attributedText(segment.content).characters))"
+            default:
+                return String(attributedText(segment.content).characters)
             }
         }
-        return pieces.joined(separator: "\n")
+        return lines.joined(separator: "\n")
     }
 }

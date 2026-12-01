@@ -165,10 +165,14 @@ struct MessageRowView: View {
     let message: ChatMessage
     @EnvironmentObject private var model: AppModel
     @State private var showThinking = false
+    /// 复制按钮的短暂反馈状态：点击后 1.4s 内显示「已复制」，之后自动恢复。
+    @State private var copied = false
 
     /// Markdown 分段结果缓存：解析是按整段文本做的，若每次 body 重算都会重新解析，
     /// 流式期间（每 24ms 一帧）就是 O(n²)，界面会肉眼可见地卡住。
+    /// 流式期间按 100ms 节流刷新，既保持 Markdown 实时渲染，又不至于每帧全量重解析。
     @State private var segments: [MarkdownSegment] = []
+    @State private var lastMarkdownParseAt: Double = 0
 
     private var permissionCards: [PermissionCenter.Card] {
         model.permissions.cards.filter { message.permissionIds.contains($0.id) }
@@ -207,17 +211,9 @@ struct MessageRowView: View {
                     }
                 }
 
-                if message.status == .streaming {
-                    // 流式期间不做 Markdown 解析，只把文本丢给 Text：解析成本随长度线性增长、
-                    // 而分片是每 24ms 一帧，加起来就是平方级的重解析。
-                    Text(message.text.isEmpty ? " " : message.text)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                } else {
-                    ForEach(segments) { segment in
-                        segmentView(segment)
-                    }
+                // 流式与收尾都按 Markdown 渲染；解析刷新在 refreshSegments 里节流。
+                ForEach(segments) { segment in
+                    segmentView(segment)
                 }
 
                 ForEach(permissionCards) { card in
@@ -231,11 +227,12 @@ struct MessageRowView: View {
         .onChange(of: message.status) { _, _ in refreshSegments() }
     }
 
-    /// 只有非流式（已收尾）才解析 Markdown；流式期间清空，避免白算。
+    /// 收尾/切换状态时立即全量解析；流式增量最多每 100ms 解析一次。
     private func refreshSegments() {
-        guard message.status != .streaming else {
-            if !segments.isEmpty { segments = [] }
-            return
+        if message.status == .streaming {
+            let now = Date().timeIntervalSince1970
+            guard now - lastMarkdownParseAt >= 0.1 else { return }
+            lastMarkdownParseAt = now
         }
         segments = MarkdownLite.segments(from: message.text)
     }
@@ -289,7 +286,28 @@ struct MessageRowView: View {
                     .foregroundStyle(.tertiary)
             }
             Spacer()
+            if message.role == .assistant, !message.text.isEmpty {
+                copyButton
+            }
         }
+    }
+
+    /// 一键复制整条助手回复。纯文本直接取消息原文，不经过 Markdown 渲染。
+    private var copyButton: some View {
+        Button {
+            copy(message.text)
+            copied = true
+            Task {
+                try? await Task.sleep(for: .seconds(1.4))
+                copied = false
+            }
+        } label: {
+            Label(copied ? "已复制" : "复制", systemImage: copied ? "checkmark" : "doc.on.doc")
+                .font(.caption2)
+                .foregroundStyle(copied ? Color.green : Color.secondary)
+        }
+        .buttonStyle(.borderless)
+        .help(copied ? "已复制到剪贴板" : "复制这条回复的纯文本")
     }
 
     /// `↑12k ↓345 R8k $0.012`：与 pi footer 相同的记号，零值项不显示。
@@ -337,7 +355,7 @@ struct MessageRowView: View {
     private func segmentView(_ segment: MarkdownSegment) -> some View {
         switch segment.kind {
         case .text:
-            Text(MarkdownLite.attributedText(segment.content))
+            inlineText(segment.content)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -349,6 +367,35 @@ struct MessageRowView: View {
                 .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 4))
         case .codeBlock:
             CodeBlockView(content: segment.content, language: segment.language)
+        case .heading:
+            inlineText(segment.content)
+                .font(headingFont(level: segment.level ?? 1))
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 2)
+        case .listItem:
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(segment.marker ?? "•")
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 16, alignment: .trailing)
+                inlineText(segment.content)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.leading, CGFloat(segment.indent) * 16)
+        case .quote:
+            HStack(alignment: .top, spacing: 8) {
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(Color.secondary.opacity(0.35))
+                    .frame(width: 3)
+                inlineText(segment.content)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         case .math:
             // v0.1 不引入 KaTeX：数学公式一律降级为等宽源码，原样可复制。
             VStack(alignment: .leading, spacing: 4) {
@@ -373,6 +420,34 @@ struct MessageRowView: View {
             }
             .padding(8)
             .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+        }
+    }
+
+    /// 把一段行内 Markdown 拼成可流式排版的 `Text`：
+    /// 普通文本交给 `AttributedString(markdown:)` 处理粗体/斜体/链接，
+    /// 行内代码与公式单独套等宽字体（SwiftUI 不会自己渲染 `.code` 意图）。
+    private func inlineText(_ content: String) -> Text {
+        MarkdownLite.inlineSegments(from: content).reduce(Text(verbatim: "")) { partial, piece in
+            switch piece.kind {
+            case .inlineCode:
+                var attributed = AttributedString(piece.content)
+                attributed.font = .system(.callout, design: .monospaced)
+                attributed.backgroundColor = Color(nsColor: .controlBackgroundColor)
+                return partial + Text(attributed)
+            case .math:
+                return partial + Text(piece.content).font(.system(.callout, design: .monospaced))
+            default:
+                return partial + Text(MarkdownLite.attributedText(piece.content))
+            }
+        }
+    }
+
+    private func headingFont(level: Int) -> Font {
+        switch level {
+        case 1: return .title2.weight(.bold)
+        case 2: return .title3.weight(.semibold)
+        case 3: return .headline
+        default: return .subheadline.weight(.semibold)
         }
     }
 

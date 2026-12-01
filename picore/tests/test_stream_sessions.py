@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from pathlib import Path
 
 import pytest
 
+from picore.audit import AuditLog
+from picore.config import Settings
 from picore.errors import ErrorCode, PimacError
+from picore.permissions import PermissionCenter
+from picore.rpc.supervisor import STATE_BUSY, ProjectRuntime, TurnState
 from picore.sessions import SessionStore
 from picore.stream import StreamAggregator
+from picore.workspace import Project
 
 
 # --------------------------------------------------------------------------
@@ -179,6 +185,37 @@ def test_session_list_and_get(tmp_path: Path) -> None:
     assert payload["sessionId"] == "alpha"
 
 
+def test_session_list_nested_project_layout(tmp_path: Path) -> None:
+    """真实 pi 0.7x 的布局：sessions/<cwd-slug>/<session>.jsonl。
+
+    列表、按 id 读取转录、删除都必须能穿透项目子目录；_trash 仍然不可见。
+    """
+    root = tmp_path / "sessions"
+    project = root / "--Users-gugu-demo--"
+    _write_session(project, "alpha.jsonl", cwd="/Users/gugu/demo", messages=4)
+    _write_session(root, "beta.jsonl", cwd=str(tmp_path))
+    _write_session(project / "_trash", "gone.jsonl", cwd="/Users/gugu/demo")
+
+    store = SessionStore(root)
+    sessions = store.list_sessions()
+    assert {item.session_id for item in sessions} == {"alpha", "beta"}
+
+    summary = store.get("alpha")
+    assert summary is not None
+    assert summary.message_count == 4
+    assert summary.path.startswith(str(project.resolve()))
+
+    transcript = store.read_transcript("alpha")
+    assert transcript["count"] == 4
+    assert transcript["messages"][0]["content"].startswith("第 0 条")
+
+    result = store.delete("alpha")
+    assert result["trashed"] is True
+    assert not (project / "alpha.jsonl").exists()
+    assert list((root / "_trash").glob("alpha*.jsonl"))
+    assert [item["path"] for item in store.trash_entries()]
+
+
 def test_session_list_keyword(tmp_path: Path) -> None:
     root = tmp_path / "sessions"
     _write_session(root, "alpha.jsonl", cwd=str(tmp_path))
@@ -277,3 +314,65 @@ def test_transcript_read(tmp_path: Path) -> None:
     assert transcript["count"] == 3
     assert transcript["messages"][0]["role"] == "user"
     assert transcript["sessionId"] == "alpha"
+
+
+def test_turn_ended_never_published_before_inflight_delta(tmp_path: Path) -> None:
+    """回归：ticker 取走尾巴 delta 后，turn.ended 不能抢在它前面广播。
+
+    修复前 ``tick()`` 在 StreamAggregator 锁外调用 ``_publish``：ticker 线程已经
+    emit 但还没广播时，pi 读线程可以先 flush + 广播 ``turn.ended``，随后才轮到
+    那条 delta。客户端收到「已结束」后又收到流式增量，``isStreaming`` 被重新
+    置真，界面永久停在「正在处理」，而服务端状态其实已是 ready。
+    """
+    now = [0.0]
+    aggregator = StreamAggregator(interval_ms=10, max_chars=9999, clock=lambda: now[0])
+    published: list[dict] = []
+    published_lock = threading.Lock()
+    delta_publishing = threading.Event()
+    release_delta = threading.Event()
+
+    def publish(message: dict) -> None:
+        with published_lock:
+            published.append(message)
+        if message.get("type") == "stream.delta":
+            delta_publishing.set()
+            # 模拟广播队列被卡住：若 tick 的「取增量 + 广播」不是原子段，
+            # 另一线程就会在这段时间里把 turn.ended 先广播出去。
+            release_delta.wait(2.0)
+
+    project = Project(project_id="p1", name="demo", path=tmp_path)
+    runtime = ProjectRuntime(
+        project,
+        settings=Settings(base_dir=tmp_path),
+        audit=AuditLog(None),
+        stream=aggregator,
+        permissions=PermissionCenter(),
+        publish=publish,
+    )
+    runtime.turn = TurnState(turn_id="t1", message_id="m1", started_at=0.0)
+    runtime.state = STATE_BUSY
+
+    # 留一段 pending（时钟未推进，feed 不会立即产出），再推进时钟让 tick 冲出去
+    aggregator.feed("p1", "t1", "m1", "tail")
+    now[0] = 1.0
+
+    ticker = threading.Thread(target=runtime.tick)
+    ticker.start()
+    assert delta_publishing.wait(2.0), "tick 应当产出一条 stream.delta"
+
+    finisher = threading.Thread(target=lambda: runtime._finish_turn(reason="settled"))
+    finisher.start()
+    time.sleep(0.15)
+    with published_lock:
+        types_while_delta_blocked = [item.get("type") for item in published]
+    assert "turn.ended" not in types_while_delta_blocked, (
+        "turn.ended 不得早于仍在广播中的 stream.delta"
+        "（客户端会因此永久停在「正在处理」）"
+    )
+
+    release_delta.set()
+    ticker.join(2.0)
+    finisher.join(2.0)
+    with published_lock:
+        types = [item.get("type") for item in published]
+    assert types == ["stream.delta", "turn.ended"]

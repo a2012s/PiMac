@@ -606,8 +606,11 @@ export class AppModel {
     try {
       const sessions = await fetchSessions(connection);
       let activeSessionId = this.state.activeSessionId;
-      if (!activeSessionId || !sessions.some((item) => item.sessionId === activeSessionId)) {
-        activeSessionId = sessions[0]?.sessionId ?? '';
+      // 列表接口可能暂时为空（例如服务端刚重启、或磁盘布局尚未被识别）。
+      // 这时绝不能把当前会话置空：turn.ended 会触发本方法，流式刚结束就把
+      // activeSessionId 清掉会让界面看起来「会话突然消失」，且之后无法续接。
+      if (!activeSessionId && sessions.length > 0) {
+        activeSessionId = sessions[0].sessionId;
       }
       this.patch({ sessions, sessionsLoading: false, activeSessionId });
       if (activeSessionId && this.state.entries.length === 0) {

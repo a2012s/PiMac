@@ -84,6 +84,24 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertNil(store.activeTurnId)
     }
 
+    /// 回归：turn.ended 之后迟到的 stream.delta 不得把 isStreaming 重新置真。
+    /// 服务端广播队列与 tick 线程的调度曾让本轮尾巴 delta 落到 turn.ended 之后，
+    /// 界面会永久停在「正在处理」，但服务端状态其实已经 ready。
+    func testLateDeltaAfterTurnEndedIsDropped() {
+        let store = SessionStore()
+        store.startTurn(TurnStarted(projectId: "p1", turnId: "t1", sessionId: nil, messageId: nil, startedAt: nil))
+        XCTAssertTrue(store.accept(delta(1, "正文")))
+        store.finish(TurnEnded(projectId: "p1", turnId: "t1", status: "done", reason: "settled", endedAt: nil, error: nil))
+        XCTAssertFalse(store.isStreaming)
+
+        XCTAssertFalse(store.accept(delta(2, "迟到的尾巴")), "turn.ended 之后的增量必须被丢弃")
+        XCTAssertFalse(store.isStreaming, "迟到增量不得复活流式状态")
+        XCTAssertEqual(store.turnStatus, .done)
+        XCTAssertEqual(store.messages.last?.status, .done)
+        XCTAssertEqual(store.messages.last?.text, "正文")
+        XCTAssertEqual(store.droppedDeltaCount, 1)
+    }
+
     func testLocalUserPromptEcho() {
         let store = SessionStore()
         let id = store.appendUserPrompt("你好")
@@ -388,6 +406,67 @@ final class ToolSummarizerTests: XCTestCase {
     }
 }
 
+final class MarkdownLiteTests: XCTestCase {
+    func testSplitsHeadingsListsQuotesAndParagraphs() {
+        let raw = """
+        # 标题
+
+        第一段 **粗体**
+
+        - 项目一
+        - 项目二
+
+        3. 有序项
+        4. 第二项
+
+        > 引用一句
+        """
+        let segments = MarkdownLite.segments(from: raw)
+        XCTAssertEqual(
+            segments.map(\.kind),
+            [.heading, .text, .listItem, .listItem, .listItem, .listItem, .quote]
+        )
+        XCTAssertEqual(segments.first?.level, 1)
+        XCTAssertEqual(segments.first?.content, "标题")
+        XCTAssertEqual(segments[2].marker, "•")
+        XCTAssertEqual(segments[4].marker, "3.")
+        XCTAssertEqual(segments.last?.content, "引用一句")
+    }
+
+    func testListContinuationJoinsSameItem() {
+        let segments = MarkdownLite.segments(from: "- 第一行\n  第二行")
+        XCTAssertEqual(segments.count, 1)
+        XCTAssertEqual(segments[0].kind, .listItem)
+        XCTAssertEqual(segments[0].content, "第一行 第二行")
+    }
+
+    func testFencedCodeBlockKeepsLanguageAndRawContent() {
+        let segments = MarkdownLite.segments(from: "```swift\nlet x = 1\n```")
+        XCTAssertEqual(segments.count, 1)
+        XCTAssertEqual(segments[0].kind, .codeBlock)
+        XCTAssertEqual(segments[0].language, "swift")
+        XCTAssertEqual(segments[0].content, "let x = 1")
+    }
+
+    func testInlineSegmentsSplitCodeAndMath() {
+        let pieces = MarkdownLite.inlineSegments(from: "看 `let x` 和 $a+b$ 以及 **粗**")
+        XCTAssertEqual(pieces.map(\.kind), [.text, .inlineCode, .text, .math, .text])
+        XCTAssertEqual(pieces[1].content, "let x")
+        XCTAssertEqual(pieces[3].content, "$a+b$")
+    }
+
+    func testAttributedTextDropsInlineMarkersButKeepsLink() {
+        let attributed = MarkdownLite.attributedText("**加粗** 与 [链接](https://example.com)")
+        XCTAssertEqual(String(attributed.characters), "加粗 与 链接")
+        XCTAssertEqual(attributed.runs.compactMap(\.link).first?.absoluteString, "https://example.com")
+    }
+
+    func testPlainTextStripsBlockAndInlineMarkers() {
+        let plain = MarkdownLite.plainText("# 标题\n\n- 一\n\n> 引用\n\n`code`")
+        XCTAssertEqual(plain, "标题\n• 一\n引用\ncode")
+    }
+}
+
 final class JSONValueTests: XCTestCase {
     func testDecodeNestedPayload() throws {
         let json = #"{"a":[1,"x",true,null],"b":{"c":2.5}}"#
@@ -401,5 +480,39 @@ final class JSONValueTests: XCTestCase {
         let data = try JSONEncoder().encode(value)
         let decoded = try JSONDecoder().decode(JSONValue.self, from: data)
         XCTAssertEqual(decoded, value)
+    }
+}
+
+/// 回归：PiCore 重启（项目列表暂时为空）或重复选中同一项目时，
+/// 不能把正在显示/输出的会话清掉。
+final class ConversationPresentationTests: XCTestCase {
+    func testKeepsConversationVisibleWhenProjectListIsEmpty() {
+        XCTAssertTrue(ConversationPresentation.shouldShowConversation(
+            hasSelectedProject: false, sessionId: "s1", messageCount: 0, isStreaming: false
+        ), "有 sessionId 时即使项目列表为空也必须继续显示会话")
+        XCTAssertTrue(ConversationPresentation.shouldShowConversation(
+            hasSelectedProject: false, sessionId: nil, messageCount: 2, isStreaming: false
+        ), "已有消息时不能切到空状态页")
+        XCTAssertTrue(ConversationPresentation.shouldShowConversation(
+            hasSelectedProject: false, sessionId: nil, messageCount: 0, isStreaming: true
+        ), "流式输出中不能切到空状态页")
+        XCTAssertTrue(ConversationPresentation.shouldShowConversation(
+            hasSelectedProject: true, sessionId: nil, messageCount: 0, isStreaming: false
+        ), "正常选中项目时始终显示会话区")
+        XCTAssertFalse(ConversationPresentation.shouldShowConversation(
+            hasSelectedProject: false, sessionId: nil, messageCount: 0, isStreaming: false
+        ), "确实没有任何上下文时才显示空状态页")
+    }
+
+    func testOnlyDifferentProjectResetsSession() {
+        XCTAssertFalse(ConversationPresentation.shouldResetSession(
+            currentProjectId: "p1", targetProjectId: "p1"
+        ), "重复选中同一项目不得 reset 当前会话")
+        XCTAssertTrue(ConversationPresentation.shouldResetSession(
+            currentProjectId: "p1", targetProjectId: "p2"
+        ), "切换项目必须 reset")
+        XCTAssertTrue(ConversationPresentation.shouldResetSession(
+            currentProjectId: nil, targetProjectId: "p1"
+        ), "首次选中项目需要 reset")
     }
 }

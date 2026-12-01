@@ -279,7 +279,12 @@ struct DetailView: View {
                     Task { await model.bootstrap() }
                 }
             }
-        } else if model.workspace.selectedProject == nil {
+        } else if !ConversationPresentation.shouldShowConversation(
+            hasSelectedProject: model.workspace.selectedProject != nil,
+            sessionId: model.sessions.sessionId,
+            messageCount: model.sessions.messages.count,
+            isStreaming: model.sessions.isStreaming
+        ) {
             EmptyStateView(
                 icon: "square.stack.3d.up",
                 title: "还没有选择项目",

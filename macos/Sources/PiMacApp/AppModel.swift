@@ -88,6 +88,14 @@ public final class AppModel: ObservableObject {
     private let loginItem = LoginItemController()
     private var bridge: BridgeClient?
     private var http: PiCoreHTTPClient?
+    /// 最近一次成功登记的项目路径。PiCore 重启后 `/api/projects` 会先返回空，
+    /// 用它静默重新登记，避免详情区切到空状态、看起来像会话消失。
+    /// 持久化到 UserDefaults：App 自身重启后同样需要恢复，不能只活在内存里。
+    private var lastProjectPath: String? = UserDefaults.standard.string(forKey: "PiMac.lastProjectPath") {
+        didSet {
+            UserDefaults.standard.set(lastProjectPath, forKey: "PiMac.lastProjectPath")
+        }
+    }
     private var eventTask: Task<Void, Never>?
     private var autoPromptTask: Task<Void, Never>?
     private let autoPromptText: String?
@@ -243,15 +251,29 @@ public final class AppModel: ObservableObject {
             // 无条件 loadTranscript 会用旧会话内容整体替换当前会话（表现为会话内容
             // 突然变成别的会话、或已被清空的会话又"回魂"）。
             let target = result.sessionId
-            if let target, !target.isEmpty, let current = sessions.sessionId, !current.isEmpty, target != current {
-                PiLog.warn("丢弃过期转录：sessionId=\(target) 当前=\(current)", "app")
+            let targetId = (target ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if targetId.isEmpty {
+                // 没有 sessionId 的回包无法判定归属。loadTranscript 会先 reset()，
+                // 在流式过程中用它会直接清空当前会话，宁可不采纳。
+                if sessions.isStreaming || !sessions.messages.isEmpty {
+                    PiLog.warn("丢弃无 sessionId 的转录回包（避免清空当前会话）", "app")
+                } else {
+                    sessions.loadTranscript(result.messages ?? [], sessionId: nil)
+                }
+            } else if let current = sessions.sessionId, !current.isEmpty, targetId != current {
+                PiLog.warn("丢弃过期转录：sessionId=\(targetId) 当前=\(current)", "app")
             } else {
-                sessions.loadTranscript(result.messages ?? [], sessionId: target)
+                sessions.loadTranscript(result.messages ?? [], sessionId: targetId)
             }
 
         case .sessionChanged(_, let sessionId):
             if !sessionId.isEmpty {
-                sessions.switchSession(sessionId)
+                // session.created/switched 可能只是回显当前会话（例如列表刷新、
+                // 或 openSession 自己触发的广播）。同 id 时再 switchSession 会
+                // reset 掉正在流式输出的消息，表现为「会话突然被清空」。
+                if sessionId != sessions.sessionId {
+                    sessions.switchSession(sessionId)
+                }
                 workspace.selectedSessionId = sessionId
             }
             Task { await workspace.refreshSessions() }
@@ -563,6 +585,18 @@ public final class AppModel: ObservableObject {
 
     public func refreshAll() async {
         await workspace.refreshProjects()
+        // PiCore 重启后 supervisor 的项目登记是内存态，`/api/projects` 会先返回空列表。
+        // 直接刷新会让详情区切到「还没有选择项目」，正在看/正在输出的会话看起来凭空消失；
+        // 这里用最近一次已知路径静默重新登记，且**不**调用 sessions.reset()。
+        if workspace.projects.isEmpty,
+           let path = lastProjectPath,
+           FileManager.default.fileExists(atPath: path) {
+            PiLog.warn("项目列表为空（PiCore 可能刚重启），自动重新登记：\(path)", "app")
+            await workspace.openProject(path: path)
+        }
+        if let project = workspace.selectedProject {
+            lastProjectPath = project.path
+        }
         await workspace.refreshSessions()
         if let projectId = workspace.selectedProject?.projectId {
             await bridge?.setResumeProject(projectId)
@@ -584,9 +618,18 @@ public final class AppModel: ObservableObject {
     }
 
     public func selectProject(_ project: ProjectRecord) async {
+        // 只有真正切换到不同项目才清空会话；列表刷新/重复选中同一项目回写
+        // selection 时不能 reset，否则正在输出的内容会被整段清掉。
+        let changed = ConversationPresentation.shouldResetSession(
+            currentProjectId: workspace.selectedProjectId,
+            targetProjectId: project.projectId
+        )
         workspace.selectedProjectId = project.projectId
+        lastProjectPath = project.path
         await bridge?.setResumeProject(project.projectId)
-        sessions.reset()
+        if changed {
+            sessions.reset()
+        }
         await workspace.refreshSessions()
         await workspace.refreshChanges()
     }

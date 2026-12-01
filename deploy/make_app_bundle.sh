@@ -18,16 +18,17 @@
 #   但产物**不可分发给其他机器**（macOS 会拦 Gatekeeper）。正式分发流程见 deploy/build.sh 末尾清单。
 #
 # 用法：
-#   bash deploy/make_app_bundle.sh                  # 构建 + 打包 + ad-hoc 签名
-#   bash deploy/make_app_bundle.sh --skip-build     # 复用已有 release 产物，只重新组装
+#   bash deploy/make_app_bundle.sh                  # 构建 + 打包；patch 自动 +0.0.1 并写回 __init__.py
+#   bash deploy/make_app_bundle.sh --skip-build     # 复用已有 release 产物，只重新组装（版本仍自动 +1）
 #   bash deploy/make_app_bundle.sh --output DIR     # 指定输出目录（默认 macos/.build/app）
-#   bash deploy/make_app_bundle.sh --version 0.1.1  # 覆盖 CFBundleShortVersionString
+#   bash deploy/make_app_bundle.sh --version 0.3.2  # 手动覆盖版本（不自动 +1，也不写回源文件）
 #   bash deploy/make_app_bundle.sh --help           # 显示本帮助
 #
 # 幂等性与失败语义：
 #   - 每次都在同级临时目录 `.PiMac.app.stage.$$` 里组装，校验（plutil + codesign）通过后
 #     才替换旧 bundle；中途失败时旧 bundle 原样保留，不做半成品替换，退出码非零。
-#   - 重复执行结果一致（版本号取自 picore/picore/__init__.py，不含时间戳，产物可复现）。
+#   - 版本号默认取自 picore/picore/__init__.py 的 __version__：每次打包 patch +1 并写回，
+#     因此连续打包得到 0.3.2 → 0.3.3 → …；显式 --version 时按给定值打包且不改源文件。
 #
 # 安全边界：
 #   - 只写 `--output` 指定目录（默认在仓库内的 macos/.build 下），不写 ~/Library/LaunchAgents，
@@ -49,7 +50,7 @@ OUTPUT_DIR="${MACOS_DIR}/.build/app"
 BUNDLE_VERSION=""
 
 usage() {
-    sed -n '2,36p' "${SCRIPT_PATH}" | sed 's/^# \{0,1\}//'
+    sed -n '2,/^set -euo pipefail$/p' "${SCRIPT_PATH}" | sed '$d' | sed 's/^# \{0,1\}//'
 }
 
 while [ "$#" -gt 0 ]; do
@@ -89,6 +90,29 @@ fail() {
 }
 
 # ---------------------------------------------------------------------------
+# 版本号：读取 / 自增 / 写回（唯一真源 picore/picore/__init__.py 的 __version__）
+# ---------------------------------------------------------------------------
+read_version() {
+    sed -n 's/^__version__ = "\([^"]*\)"$/\1/p' "${PICORE_INIT}" | head -1
+}
+
+bump_patch() {
+    local version="$1"
+    if [[ ! "${version}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+        fail "无法自动递增版本号：__version__=\"${version}\" 不是 X.Y.Z 形式，请用 --version 指定"
+    fi
+    printf '%s.%s.%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "$((BASH_REMATCH[3] + 1))"
+}
+
+write_version() {
+    local version="$1" tmp
+    tmp="$(mktemp "${PICORE_INIT}.XXXXXX")"
+    sed "s/^__version__ = \"[^\"]*\"$/__version__ = \"${version}\"/" "${PICORE_INIT}" > "${tmp}"
+    chmod 0644 "${tmp}"
+    mv "${tmp}" "${PICORE_INIT}"
+}
+
+# ---------------------------------------------------------------------------
 # 0. 前置检查：工具链与目录
 # ---------------------------------------------------------------------------
 step "0/5 前置检查"
@@ -97,16 +121,21 @@ command -v codesign >/dev/null 2>&1 || fail "未找到 codesign"
 command -v plutil >/dev/null 2>&1 || fail "未找到 plutil"
 [ -d "${MACOS_DIR}" ] || fail "找不到 macOS 源码目录：${MACOS_DIR}"
 
-if [ -z "${BUNDLE_VERSION}" ]; then
-    if [ -f "${PICORE_INIT}" ]; then
-        BUNDLE_VERSION="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' "${PICORE_INIT}" | head -1)"
-    fi
-    [ -n "${BUNDLE_VERSION}" ] || BUNDLE_VERSION="0.1.0"
+if [ -n "${BUNDLE_VERSION}" ]; then
+    echo "版本号：${BUNDLE_VERSION}（--version 手动覆盖，不自动递增、不写回）"
+elif [ -f "${PICORE_INIT}" ]; then
+    CURRENT_VERSION="$(read_version || true)"
+    [ -n "${CURRENT_VERSION}" ] || CURRENT_VERSION="0.1.0"
+    BUNDLE_VERSION="$(bump_patch "${CURRENT_VERSION}")"
+    write_version "${BUNDLE_VERSION}"
+    echo "版本号：${CURRENT_VERSION} → ${BUNDLE_VERSION}（patch 自动 +1，已写回 ${PICORE_INIT}）"
+else
+    BUNDLE_VERSION="0.1.1"
+    echo "版本号：${BUNDLE_VERSION}（未找到 ${PICORE_INIT}，仅用于本次打包）"
 fi
 
 echo "仓库根目录：${REPO_ROOT}"
 echo "输出目录：${OUTPUT_DIR}"
-echo "版本号：${BUNDLE_VERSION}"
 
 # ---------------------------------------------------------------------------
 # 1. 构建（release 产物）

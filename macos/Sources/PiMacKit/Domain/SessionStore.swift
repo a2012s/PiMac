@@ -32,6 +32,13 @@ public final class SessionStore: ObservableObject {
     /// messageId -> (seq -> 片段)，补发时按需精确重建文本。
     private var seqLedger: [String: [Int: (kind: StreamKind, text: String)]] = [:]
     private var userMessageCounter = 0
+    /// 已经收到 `turn.ended` 的轮次。服务端正常情况下不会在 turn.ended 之后再发
+    /// 本轮的 stream.delta；但广播队列与 tick 线程的调度曾导致「尾巴 delta 晚于
+    /// turn.ended」到达，若照常 accept 会把 isStreaming 重新置真，界面永久卡在
+    /// 「正在处理」。这里按 turnId 记住已结束轮次，迟到增量直接丢弃。
+    private var endedTurnIds: Set<String> = []
+    private var endedTurnOrder: [String] = []
+    private let endedTurnLimit = 64
 
     public init() {}
 
@@ -48,6 +55,8 @@ public final class SessionStore: ObservableObject {
         lastDeltaAt = nil
         highestSeq = [:]
         seqLedger = [:]
+        endedTurnIds = []
+        endedTurnOrder = []
     }
 
     public func switchSession(_ sessionId: String?) {
@@ -58,6 +67,8 @@ public final class SessionStore: ObservableObject {
     // MARK: - 轮次
 
     public func startTurn(_ started: TurnStarted) {
+        // 同一 turnId 重新开始（正常不会发生）时解除「已结束」标记。
+        forgetEndedTurn(started.turnId)
         activeTurnId = started.turnId
         if let sessionId = started.sessionId { self.sessionId = sessionId }
         turnStatus = .streaming
@@ -85,6 +96,7 @@ public final class SessionStore: ObservableObject {
     }
 
     public func finish(_ ended: TurnEnded) {
+        rememberEndedTurn(ended.turnId)
         activeTurnId = nil
         isStreaming = false
         turnStartedAt = nil
@@ -124,6 +136,13 @@ public final class SessionStore: ObservableObject {
     /// 收到一个 `stream.delta`。返回是否被接受（重复或乱序的包会被丢弃）。
     @discardableResult
     public func accept(_ delta: StreamDelta) -> Bool {
+        // 迟到增量：该轮已经 turn.ended。文本若再并入会重新把消息标成 streaming，
+        // 并让 isStreaming 永久为真（服务端明明已经 ready）。直接丢弃并计数。
+        if endedTurnIds.contains(delta.turnId) {
+            droppedDeltaCount += 1
+            PiLog.warn("丢弃 turn.ended 之后的迟到增量：turnId=\(delta.turnId) seq=\(delta.seq)", "session")
+            return false
+        }
         let current = highestSeq[delta.messageId] ?? 0
         guard delta.seq > current else {
             droppedDeltaCount += 1
@@ -295,6 +314,23 @@ public final class SessionStore: ObservableObject {
     }
 
     // MARK: - 内部
+
+    private func rememberEndedTurn(_ turnId: String) {
+        guard !turnId.isEmpty else { return }
+        if endedTurnIds.insert(turnId).inserted {
+            endedTurnOrder.append(turnId)
+        }
+        // 只保留最近 N 轮，避免长时间会话无限增长。
+        while endedTurnOrder.count > endedTurnLimit {
+            let evicted = endedTurnOrder.removeFirst()
+            endedTurnIds.remove(evicted)
+        }
+    }
+
+    private func forgetEndedTurn(_ turnId: String) {
+        guard endedTurnIds.remove(turnId) != nil else { return }
+        endedTurnOrder.removeAll { $0 == turnId }
+    }
 
     private func indexOfMessage(_ messageId: String, projectId: String?, turnId: String) -> Int {
         if let index = messages.firstIndex(where: { $0.messageId == messageId }) {

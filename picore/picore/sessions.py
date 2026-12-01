@@ -1,7 +1,9 @@
 """会话 .jsonl 扫描与 _trash 删除（PRD §7.2 / §7.6）。
 
-会话文件统一位于 ``~/.pi/agent/sessions/*.jsonl``（不使用 ``~/.pi/agent/*.jsonl``）。
-删除 = 移动到同目录 ``_trash`` 子目录，**不做物理删除**；当前打开的会话拒绝此操作。
+真实 pi（0.7x）把会话写在 ``~/.pi/agent/sessions/<cwd-slug>/*.jsonl``；旧版布局是
+``~/.pi/agent/sessions/*.jsonl``。两种都要支持，因此列表与按 id 定位都递归扫描，
+并跳过任意层的 ``_trash``。删除 = 移动到根目录 ``_trash``，**不做物理删除**；
+当前打开的会话拒绝此操作。
 """
 
 from __future__ import annotations
@@ -76,6 +78,17 @@ def _read_head(path: Path, max_lines: int = 20) -> list[dict[str, Any]]:
     return items
 
 
+def _iter_session_files(root: Path) -> Iterable[Path]:
+    """递归遍历会话文件，跳过任意层的 ``_trash``，且不跟随目录符号链接。"""
+    if not root.exists():
+        return
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [name for name in dirnames if name != TRASH_DIRNAME]
+        for name in filenames:
+            if name.endswith(".jsonl"):
+                yield Path(dirpath) / name
+
+
 def _count_lines(path: Path) -> int:
     count = 0
     try:
@@ -129,10 +142,30 @@ class SessionStore:
         return session_id
 
     def session_path(self, session_id: str) -> Path:
+        """按 id 定位会话文件：先看根目录扁平布局，再递归找 ``<project-slug>/``。"""
         self._validate_id(session_id)
-        candidate = (self.root / f"{session_id}.jsonl").resolve()
-        ensure_within(self.root.resolve(), candidate)
-        return candidate
+        root = self.root.resolve()
+        flat = (self.root / f"{session_id}.jsonl").resolve()
+        ensure_within(root, flat)
+        if flat.is_file():
+            return flat
+        best: Path | None = None
+        best_mtime = -1.0
+        for candidate in _iter_session_files(self.root):
+            if candidate.stem != session_id:
+                continue
+            try:
+                resolved = ensure_within(root, candidate.resolve())
+            except PimacError:
+                continue
+            if not resolved.is_file():
+                continue
+            mtime = resolved.stat().st_mtime
+            if best is None or mtime > best_mtime:
+                best = resolved
+                best_mtime = mtime
+        # 找不到时返回根目录候选路径，保持既有调用方 ``not path.exists()`` 的语义。
+        return best if best is not None else flat
 
     def is_open(self, session_id: str) -> bool:
         return session_id in set(self._open_getter())
@@ -142,14 +175,16 @@ class SessionStore:
         if not self.root.exists():
             return []
         keyword_lower = (keyword or "").strip().lower()
-        summaries: list[SessionSummary] = []
-        for path in sorted(self.root.glob("*.jsonl")):
+        root = self.root.resolve()
+        # 同一 id 可能同时出现在扁平根目录与项目子目录（例如手工复制做恢复），
+        # 以 mtime 最新的一份为准，避免列表出现重复项。
+        found: dict[str, SessionSummary] = {}
+        for path in _iter_session_files(self.root):
             if not path.is_file():
                 continue
             session_id = path.stem
             try:
-                resolved = path.resolve()
-                ensure_within(self.root.resolve(), resolved)
+                resolved = ensure_within(root, path.resolve())
             except PimacError:
                 continue
             head = _read_head(resolved)
@@ -158,19 +193,20 @@ class SessionStore:
             if keyword_lower and keyword_lower not in title.lower() and keyword_lower not in session_id.lower():
                 continue
             stat = resolved.stat()
-            summaries.append(
-                SessionSummary(
-                    session_id=session_id,
-                    path=str(resolved),
-                    title=title,
-                    created_at=meta.get("createdAt") or stat.st_ctime,
-                    updated_at=stat.st_mtime,
-                    size=stat.st_size,
-                    message_count=_count_lines(resolved),
-                    cwd=meta.get("cwd"),
-                )
+            summary = SessionSummary(
+                session_id=session_id,
+                path=str(resolved),
+                title=title,
+                created_at=meta.get("createdAt") or stat.st_ctime,
+                updated_at=stat.st_mtime,
+                size=stat.st_size,
+                message_count=_count_lines(resolved),
+                cwd=meta.get("cwd"),
             )
-        summaries.sort(key=lambda item: item.updated_at, reverse=True)
+            existing = found.get(session_id)
+            if existing is None or summary.updated_at > existing.updated_at:
+                found[session_id] = summary
+        summaries = sorted(found.values(), key=lambda item: item.updated_at, reverse=True)
         return summaries[:limit]
 
     def get(self, session_id: str) -> SessionSummary | None:

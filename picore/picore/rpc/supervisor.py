@@ -601,25 +601,30 @@ class ProjectRuntime:
         )
 
     def _finish_turn(self, *, reason: str) -> None:
+        # flush 与 turn.ended 必须和 tick() 共用同一把锁，否则会出现：
+        # ticker 线程先从 StreamAggregator 取走尾巴 delta（已出锁），pi 读线程
+        # 先 flush（此时 pending 已空）并广播 turn.ended，随后 ticker 才广播那条
+        # delta。客户端收到「已结束」后又收到流式增量，把 isStreaming 重新置真，
+        # 界面永远停在「正在处理」，但服务端状态其实已是 ready。
         with self._lock:
             turn = self.turn
             self.turn = None
             self.state = STATE_READY
-        for batch in self._stream.flush(project_id=self.project_id):
-            self._publish(batch)
-        if turn is not None:
-            self._permissions.close_turn(self.project_id, turn.turn_id, reason="turn-ended")
-            self._publish(
-                {
-                    "type": "turn.ended",
-                    "projectId": self.project_id,
-                    "turnId": turn.turn_id,
-                    "messageId": turn.message_id,
-                    "status": _turn_status(reason),
-                    "reason": reason,
-                    "endedAt": self._clock(),
-                }
-            )
+            for batch in self._stream.flush(project_id=self.project_id):
+                self._publish(batch)
+            if turn is not None:
+                self._permissions.close_turn(self.project_id, turn.turn_id, reason="turn-ended")
+                self._publish(
+                    {
+                        "type": "turn.ended",
+                        "projectId": self.project_id,
+                        "turnId": turn.turn_id,
+                        "messageId": turn.message_id,
+                        "status": _turn_status(reason),
+                        "reason": reason,
+                        "endedAt": self._clock(),
+                    }
+                )
 
     def _open_permission(self, message: Mapping[str, Any]) -> None:
         normalized = event_utils.normalize_ui_request(message)
@@ -677,9 +682,12 @@ class ProjectRuntime:
         )
 
     def tick(self) -> None:
-        for batch in self._stream.tick():
-            if batch.get("projectId") == self.project_id:
-                self._publish(batch)
+        # 与 _finish_turn 共用锁：保证「取增量 + 广播」是一个原子段，
+        # 绝不会有一条 stream.delta 落到 turn.ended 之后。
+        with self._lock:
+            for batch in self._stream.tick():
+                if batch.get("projectId") == self.project_id:
+                    self._publish(batch)
 
 
 def _turn_status(reason: str) -> str:
