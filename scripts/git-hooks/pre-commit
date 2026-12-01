@@ -3,6 +3,16 @@
 set -uo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
+# 同 scripts/check-all.sh：vitest 的 rollup 原生二进制只认真实 node 运行时，
+# 宿主内嵌 node 加载它会 ERR_DLOPEN_FAILED，现场看起来就是"提交时单测莫名崩了"。
+NODE_PREFIX=/opt/homebrew/bin
+if [ -x "$NODE_PREFIX/node" ]; then
+  case ":$PATH:" in
+    *":$NODE_PREFIX:"*) ;;
+    *) export PATH="$NODE_PREFIX:$PATH" ;;
+  esac
+fi
+
 node scripts/check-arch.mjs --diff || {
   echo "✗ 架构约束被打破。见 AGENTS.md 前五条；改代码而不是改规则。"; exit 1; }
 node scripts/check-baseline-growth.mjs || exit 1

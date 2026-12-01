@@ -18,7 +18,9 @@
  */
 
 import { execFileSync, spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import puppeteer from 'puppeteer-core';
@@ -77,6 +79,31 @@ async function sleep(ms) {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * 端口预检：残留的 picore / preview 进程会让 waitForHttp 直接探到旧服务，
+ * 造成"服务已就绪"的假阳性（曾因此报 token 文件缺失，排查成本高）。
+ */
+async function assertPortFree(port, tag) {
+  const occupied = await new Promise((resolve) => {
+    const socket = net.createConnection({ host: '127.0.0.1', port });
+    socket.setTimeout(800);
+    socket.once('connect', () => {
+      socket.destroy();
+      resolve(true);
+    });
+    socket.once('timeout', () => {
+      socket.destroy();
+      resolve(false);
+    });
+    socket.once('error', () => resolve(false));
+  });
+  if (occupied) {
+    throw new Error(
+      `端口 ${port} 已被占用（${tag}）：可能是上次遗留的进程，先执行 lsof -ti :${port} 查到后结束，再重跑端到端。`,
+    );
+  }
+}
+
 /** 停掉一个子进程并等它真正退出（释放端口）。 */
 async function stopChild(child) {
   if (!child || child.exitCode !== null) return;
@@ -104,6 +131,7 @@ async function setReactValue(page, selector, value) {
 }
 
 async function launchPicore({ baseDir, readonly, port, extraEnv = {} }) {
+  await assertPortFree(port, readonly ? 'picore 只读实例' : 'picore');
   await mkdir(baseDir, { recursive: true });
   const argv = [PICORE_PY, '-m', 'picore', '--port', String(port)];
   if (readonly) argv.push('--readonly');
@@ -138,6 +166,7 @@ async function buildDist() {
 }
 
 async function launchPreview(proxyPort, previewPort = PREVIEW_PORT) {
+  await assertPortFree(previewPort, 'vite preview');
   spawnTracked(
     [process.execPath, path.join(WEB_DIR, 'node_modules', 'vite', 'bin', 'vite.js'), 'preview', '--host', '127.0.0.1', '--port', String(previewPort), '--strictPort'],
     {
@@ -701,9 +730,14 @@ async function main() {
       cwd: projectDir,
       stdio: 'pipe',
     });
-  git('init', '-q');
-  git('add', '-A');
-  git('commit', '-q', '-m', 'init');
+  if (!existsSync(path.join(projectDir, '.git'))) {
+    git('init', '-q');
+    git('add', '-A');
+    git('commit', '-q', '-m', 'init');
+  } else {
+    // work 目录复用上次的 fixture 时没有新内容可提交，先还原工作区，保证只造出一处未提交改动
+    git('checkout', '--', '.');
+  }
   // 制造一处未提交改动，供 Diff 只读浏览验证
   await writeFile(path.join(projectDir, 'notes.txt'), '第一行\n第二行（已修改）\n第三行\n', 'utf8');
 

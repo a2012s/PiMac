@@ -13,3 +13,6 @@ picore/.pytest_cache/
 web/dist/
 # 覆盖率报告是每台机器各自生成的基线产物，不入库
 web/coverage/
+# e2e 冒烟与单测的产物（截图 / 日志），每次跑都会重新生成，不入库
+web/e2e-artifacts*/
+web/vitest-coverage.log

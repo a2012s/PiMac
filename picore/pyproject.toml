@@ -11,6 +11,8 @@ requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.110",
     "uvicorn>=0.23",
+    # /ws 实时通道依赖 uvicorn 的 WS 实现；不装则升级请求被拒（"No supported WebSocket library detected"）
+    "websockets>=12",
     "pydantic>=2.5",
 ]
 
