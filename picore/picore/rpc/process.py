@@ -22,6 +22,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 _STOP = b"__STOP__"
 
+from ..envpolicy import build_child_env, describe_dropped
 from ..errors import ErrorCode, PimacError
 from ..security import redact
 
@@ -86,7 +87,11 @@ class PiProcess:
         if self._process is not None:
             return
         self.cwd.mkdir(parents=True, exist_ok=True)
-        env = {**os.environ, **self.env}
+        # P0-1：父环境只透传白名单，凭据一律通过显式注入（injected_secrets）给子进程，
+        # 不再 {**os.environ, **self.env} 全量继承，避免 pi 子进程拿到宿主的 AWS/GitHub 凭据。
+        env, dropped = build_child_env(self.env)
+        if dropped:
+            self._log(f"env filtered: dropped {len(dropped)} parent vars ({describe_dropped(dropped)})")
         try:
             self._process = subprocess.Popen(
                 self.argv,

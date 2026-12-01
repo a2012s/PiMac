@@ -22,7 +22,7 @@ AIGC:
 | 项目 | 事实 |
 |---|---|
 | 真实 `pi` 二进制 | **本机不可用**：`which pi` → `pi NOT FOUND` |
-| 因此 | 本仓库全部 pi 交互结论，均来自 `picore/fake_pi/fake_pi.py`（423 行的 RPC 模拟器），**未对真实 pi 1.x 二进制做过一次实测** |
+| 因此 | 本仓库全部 pi 交互结论，均来自 `picore/fake_pi/fake_pi.py`（423 行的 RPC 模拟器），**未对真实 pi 1.x 二进制做过一次实测** ；真机验证入口见 `picore/tests/test_real_pi.py`（`PIMAC_REAL_PI_BIN` 存在时才跑，默认 skip） |
 | 探测机制 | `Engine.pi_version()`（`picore/picore/app.py:226`）执行 `pi --version`，5s 超时，取首行；失败返回 `None`，`/health` 的 `piAvailable` 为 `false` |
 | 启动命令 | 固定 `pi --mode rpc`（`picore/picore/config.py:159`），`PI_BIN` 可覆盖；指向 `.py` 脚本时用当前解释器执行（`config.py:142`） |
 | 就绪判定 | 首条合法 JSON 行或 `agent_ready`；20s 未就绪 → `PI_SPAWN_FAILED`（`picore/picore/rpc/process.py:1` 模块注释、`process.py:124` `wait_ready`） |

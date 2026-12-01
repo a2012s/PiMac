@@ -53,7 +53,7 @@ AIGC:
 以下都是**已知且有意保留**的边界，不要当 bug 提：
 
 1. **后台任务 / 长任务不在 v1 范围（扩展可用）**。`picore` 只实现了 prompt / steer / abort / get_messages / new_session / switch_session / compact / extension_ui_response（见 `picore/picore/rpc/commands.py`），没有后台任务命令与事件。该能力属于后续扩展，v1 不承诺。
-2. **未对真实 `pi` 二进制做过实测**。全部 RPC 结论来自 `picore/fake_pi/fake_pi.py`（模拟器，可用 `FAKE_PI_MODE` 注入 crash / no_ready / garbage / hang_turn / flood / exit_mid_turn）。接入真机前须按 `docs/PI_RPC.md` §6 核对。
+2. **未对真实 `pi` 二进制做过实测**。全部 RPC 结论来自 `picore/fake_pi/fake_pi.py`（模拟器，可用 `FAKE_PI_MODE` 注入 crash / no_ready / garbage / hang_turn / flood / exit_mid_turn）。已提供可选真机集成测试 `picore/tests/test_real_pi.py`（默认 skip，设置 `PIMAC_REAL_PI_BIN=/path/to/pi` 才执行，覆盖握手 / prompt 流式 / get_messages / 权限往返）；未跑过真机时，接入前仍须按 `docs/PI_RPC.md` §6 核对。
 3. **数学公式不渲染**。`$...$` / `$$...$$` 一律降级为等宽纯文本（macOS `ChatModels.swift:183`、`ConversationView.swift:271`，Web `markdown.tsx:2,9`），不引入 KaTeX。
 4. **不提供正式签名 / 公证 / DMG**。`deploy/make_app_bundle.sh` 可产出本机可双击运行的 `PiMac.app`，但只能用 ad-hoc 签名（`codesign --force --deep -s -`）；本机 `security find-identity -v -p codesigning` 为 0 个有效身份，因此**无法做开发者签名、notarytool 公证与票据装订**，产物不能分发给其他机器。DMG 打包仍是待完成项。
 5. **登录项与密钥存储已实现，但受签名条件限制**。登录项走 `SMAppService.mainApp.register()`（`macos/Sources/PiMacApp/Support/LoginItemController.swift`），ad-hoc 签名下少数系统版本会判为「需审批」或「未找到」，此时设置界面给出明确提示与 `deploy/dev.pimac.core.plist` 的 launchd 兜底命令；API Key 只存系统钥匙串（`macos/Sources/PiMacKit/Support/KeychainStore.swift`），服务端只留内存。
