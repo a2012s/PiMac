@@ -228,6 +228,47 @@ def test_session_path_escape_blocked(tmp_path: Path) -> None:
         assert excinfo.value.code is ErrorCode.PATH_ESCAPE
 
 
+def test_session_path_rejects_symlink_escape(tmp_path: Path) -> None:
+    """合法 ID 也能逃出 root：root 内若有指向外部文件的软链，路径校验必须拦住。
+
+    只校验 ID 字符集是不够的——``<root>/evil.jsonl`` 若是软链，resolve 之后就
+    落到 root 外面，后续读写/搬家都会作用在项目根之外的真实文件上。
+    """
+    root = tmp_path / "sessions"
+    root.mkdir(parents=True)
+    outside = tmp_path / "outside-secret.jsonl"
+    outside.write_text('{"type":"summary"}\n', encoding="utf-8")
+    (root / "evil.jsonl").symlink_to(outside)
+
+    store = SessionStore(root)
+    with pytest.raises(PimacError) as excinfo:
+        store.session_path("evil")
+    assert excinfo.value.code is ErrorCode.PATH_ESCAPE
+
+
+def test_session_delete_rejects_symlink_escape(tmp_path: Path) -> None:
+    """软链逃逸的会话既不能被读到，也不能被"删"（搬进 _trash）。
+
+    缺了 root 归属校验时，``delete("evil")`` 会把 root 外的真实文件搬进
+    ``_trash``，等于用一次删除操作破坏项目目录之外的数据。
+    """
+    root = tmp_path / "sessions"
+    root.mkdir(parents=True)
+    outside = tmp_path / "outside-secret.jsonl"
+    outside.write_text('{"type":"summary"}\n', encoding="utf-8")
+    (root / "evil.jsonl").symlink_to(outside)
+
+    store = SessionStore(root)
+    with pytest.raises(PimacError) as excinfo:
+        store.delete("evil")
+    assert excinfo.value.code is ErrorCode.PATH_ESCAPE
+    # 外部文件必须原地未动
+    assert outside.exists()
+    assert outside.read_text(encoding="utf-8") == '{"type":"summary"}\n'
+    trash = root / "_trash"
+    assert not trash.exists() or not list(trash.glob("evil*"))
+
+
 def test_transcript_read(tmp_path: Path) -> None:
     root = tmp_path / "sessions"
     _write_session(root, "alpha.jsonl", cwd=str(tmp_path), messages=3)

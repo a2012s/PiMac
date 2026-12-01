@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import threading
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ from conftest import TOKEN
 from picore.api.http import create_app
 from picore.app import Engine
 from picore.errors import ErrorCode, PimacError
+from picore.rpc.supervisor import ProjectRuntime
 from picore.secrets import (
     ALLOWED_EXACT,
     MAX_VALUE_LENGTH,
@@ -171,6 +173,49 @@ def test_put_secret_requires_token(engine: Engine) -> None:
     assert SECRET_VALUE not in response.text
 
 
+@pytest.mark.parametrize(
+    "presented",
+    [
+        TOKEN + "x",  # 正确 token 拼后缀：按前缀比对会被骗过
+        TOKEN + TOKEN,  # 正确 token 重复一遍
+        TOKEN + "0" * 64,
+        TOKEN[:-1],  # 少一位
+        "x" + TOKEN,  # 前面多一位
+        "wrong-token",
+    ],
+)
+def test_put_secret_rejects_token_with_wrong_length(
+    engine: Engine, presented: str
+) -> None:
+    """Token 必须是整串比对，长度不同即拒绝。
+
+    ``constant_time_equals(token[: len(settings.token)], settings.token)`` 这类
+    "只比前 N 位"的写法会让 ``正确 token + 任意后缀`` 通过认证，这里把它钉住。
+    """
+    with _local_client(engine) as client:
+        response = client.put(
+            "/api/secrets",
+            json={"name": "ANTHROPIC_API_KEY", "value": SECRET_VALUE},
+            headers={"Authorization": f"Bearer {presented}"},
+        )
+    assert response.status_code == 401, presented
+    assert response.json()["error"]["code"] == ErrorCode.AUTH_BAD_TOKEN.value
+    assert SECRET_VALUE not in response.text
+    assert engine.secrets.names() == []
+
+
+def test_put_secret_accepts_exact_token(engine: Engine) -> None:
+    """对照组：整串一致时正常放行，避免上面的用例退化成"永远拒绝"。"""
+    with _local_client(engine) as client:
+        response = client.put(
+            "/api/secrets",
+            json={"name": "ANTHROPIC_API_KEY", "value": SECRET_VALUE},
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        )
+    assert response.status_code == 200
+    assert engine.secrets.names() == ["ANTHROPIC_API_KEY"]
+
+
 def test_put_secret_rejected_for_non_local_client(engine: Engine, auth_headers: dict[str, str]) -> None:
     with _remote_client(engine) as client:
         response = client.put(
@@ -310,6 +355,61 @@ def test_delete_then_injection_no_longer_contains_key(
     audit_log = (engine.settings.base_dir / "logs" / "audit.log").read_text(encoding="utf-8")
     assert "secret.delete" in audit_log
     assert SECRET_VALUE not in audit_log
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_MODEL",
+        "OPENAI_BASE_URL",
+        "OPENAI_PROXY_TOKEN",
+        "OPENAI_ORG_ID",
+    ],
+)
+def test_is_injectable_rejects_other_provider_variables(name: str) -> None:
+    """白名单前缀只能是 ``*_API_KEY``，不能放宽成整个 ``ANTHROPIC`` / ``OPENAI`` 家族。
+
+    放宽后会顺带把 ``ANTHROPIC_BASE_URL``（可把请求指向第三方网关）、
+    ``OPENAI_PROXY_TOKEN`` 之类一起塞进 pi 子进程。
+    """
+    assert ProjectRuntime._is_injectable(name) is False  # noqa: SLF001 - 直接钉住白名单判定
+
+
+@pytest.mark.parametrize("name", ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY_TEAM"])
+def test_is_injectable_accepts_api_key_family(name: str) -> None:
+    assert ProjectRuntime._is_injectable(name) is True  # noqa: SLF001
+
+
+def test_injected_secrets_ignore_non_api_key_provider_vars(
+    engine: Engine, dirs: dict[str, Path]
+) -> None:
+    """行为层复核：环境里只有 ``*_BASE_URL`` / ``*_PROXY_TOKEN`` 时不得注入任何键。"""
+    runtime = engine.supervisor.register(dirs["project"])
+    polluted = replace(
+        runtime.settings,
+        _env={
+            **runtime.settings._env,
+            "ANTHROPIC_BASE_URL": "https://gateway.attacker.invalid",
+            "OPENAI_PROXY_TOKEN": "proxy-token-must-not-leak",
+        },
+    )
+    probe = ProjectRuntime(
+        runtime.project,
+        settings=polluted,
+        audit=engine.audit,
+        stream=engine.stream,
+        permissions=engine.permissions,
+        publish=lambda _message: None,
+    )
+    injected = probe.injected_secrets()
+    assert "ANTHROPIC_BASE_URL" not in injected
+    assert "OPENAI_PROXY_TOKEN" not in injected
+    assert "proxy-token-must-not-leak" not in json.dumps(injected)
+    # 宿主环境里真有的 *_API_KEY 允许保留，但除此之外一律不许出现
+    for key in injected:
+        assert key.startswith(("ANTHROPIC_API_KEY", "OPENAI_API_KEY")), key
 
 
 def test_delete_rejects_invalid_name(engine: Engine, auth_headers: dict[str, str]) -> None:
