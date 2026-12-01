@@ -12,6 +12,8 @@
 
 import type { ReactNode } from 'react';
 
+import { sanitizeHref } from './safeHref';
+
 type Block =
   | { kind: 'code'; lang: string; text: string }
   | { kind: 'math'; text: string }
@@ -213,11 +215,20 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
       nodes.push(<em key={key}>{renderInline(token.slice(1, -1), key)}</em>);
     } else if (group === 7) {
       const linkMatch = /^\[([^\]]+)\]\(([^)\s]+)\)$/.exec(token);
-      if (linkMatch) {
+      const href = linkMatch ? sanitizeHref(linkMatch[2]) : null;
+      if (linkMatch && href) {
         nodes.push(
-          <a key={key} href={linkMatch[2]} target="_blank" rel="noreferrer noopener">
+          <a key={key} href={href} target="_blank" rel="noreferrer noopener">
             {linkMatch[1]}
           </a>,
+        );
+      } else if (linkMatch) {
+        // 协议不在白名单（javascript: / data: / vbscript: / file: …）：保留可读文字，
+        // 但不给任何可点击出口，也不把原始 URL 渲染成可选中复制的链接（评审 P1）。
+        nodes.push(
+          <span key={key} className="md-link-blocked" title="已拦截不安全的链接协议">
+            {linkMatch[1]}
+          </span>,
         );
       } else {
         nodes.push(token);
