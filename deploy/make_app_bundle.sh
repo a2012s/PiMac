@@ -6,7 +6,7 @@
 #   1. 用 `swift build -c release --product PiMacApp` 产出可执行文件
 #   2. 组装 bundle：
 #        PiMac.app/Contents/MacOS/PiMac        可执行文件
-#        PiMac.app/Contents/Resources/         资源目录（当前无独立资源，保留占位）
+#        PiMac.app/Contents/Resources/         资源目录（AppIcon.icns + 说明文本）
 #        PiMac.app/Contents/Info.plist         CFBundleIdentifier=com.pimac.app 等
 #   3. 用 `codesign --force --deep -s -` 做 ad-hoc 签名
 #   4. 打印 .app 的绝对路径
@@ -122,6 +122,8 @@ fi
 
 BIN_DIR="$(swift build -c release --show-bin-path)"
 EXECUTABLE="${BIN_DIR}/PiMacApp"
+# 应用图标源文件（design/logo/AppIcon.iconset --iconutil--> AppIcon.icns）
+ICON_SRC="${REPO_ROOT}/design/logo/AppIcon.icns"
 [ -f "${EXECUTABLE}" ] || fail "release 产物不存在：${EXECUTABLE}（去掉 --skip-build 重新构建）"
 echo "可执行文件：${EXECUTABLE}"
 
@@ -152,6 +154,13 @@ mkdir -p "${STAGE}/Contents/MacOS" "${STAGE}/Contents/Resources"
 
 install -m 0755 "${EXECUTABLE}" "${STAGE}/Contents/MacOS/PiMac"
 
+# 应用图标：design/logo/AppIcon.icns 入库，装进 Resources 并让 Info.plist 指向它。
+# 缺图标时硬失败——Dock / 访达里顶着默认空白图标，比报错更难发现。
+if [ ! -f "${ICON_SRC}" ]; then
+    fail "缺少应用图标 ${ICON_SRC}（由 design/logo/AppIcon.iconset 用 iconutil 生成）"
+fi
+install -m 0644 "${ICON_SRC}" "${STAGE}/Contents/Resources/AppIcon.icns"
+
 # 占位资源：让 Contents/Resources 真实存在（后续图标 / web dist 可放这里）
 cat > "${STAGE}/Contents/Resources/PiMacBundleInfo.txt" <<RESOURCE
 PiMac.app bundle 由 deploy/make_app_bundle.sh 生成。
@@ -176,6 +185,8 @@ cat > "${STAGE}/Contents/Info.plist" <<PLIST
     <string>APPL</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleShortVersionString</key>
     <string>${BUNDLE_VERSION}</string>
     <key>CFBundleVersion</key>
@@ -211,6 +222,8 @@ bundle_value() {
 [ "$(bundle_value NSHighResolutionCapable)" = "true" ] || fail "Info.plist 的 NSHighResolutionCapable 不是 true"
 [ -n "$(bundle_value LSApplicationCategoryType)" ] || fail "Info.plist 缺少 LSApplicationCategoryType"
 [ -x "${STAGE}/Contents/MacOS/PiMac" ] || fail "Contents/MacOS/PiMac 不存在或不可执行"
+[ "$(bundle_value CFBundleIconFile)" = "AppIcon" ] || fail "Info.plist 的 CFBundleIconFile 不是 AppIcon"
+[ -f "${STAGE}/Contents/Resources/AppIcon.icns" ] || fail "Contents/Resources/AppIcon.icns 缺失"
 echo "Info.plist 关键字段校验通过"
 
 # ---------------------------------------------------------------------------
