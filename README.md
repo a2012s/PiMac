@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS%2014%2B-lightgrey.svg)](./macos/Package.swift)
 [![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](./picore/pyproject.toml)
-[![Version](https://img.shields.io/badge/version-0.3.5-blue.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.4.0-blue.svg)](./CHANGELOG.md)
 
 [English](./README.en.md) | 简体中文
 
@@ -42,6 +42,7 @@
 - `PiMacKit`：纯逻辑包（`BridgeClient` / `SessionStore` / `PermissionCenter` / `WorkspaceStore`），不 import SwiftUI，`swift test` 毫秒级反馈。
 - `PiMacApp`：SwiftUI 视图（会话、文件、变更、命令面板、权限卡片、设置面板）。
 - 设置面板（菜单「设置…」/ ⌘,）：API Key 只存钥匙串并推给本机 PiCore、「开机自动启动」走 `SMAppService`，失败或需审批时给提示与 launchd 兜底命令（详见 §5）。
+- 会话回收站窗口（菜单「会话回收站…」/ ⌘⇧T / 侧栏垃圾桶按钮）：只读 + 清理。列出 `_trash` 条目与条目数 / 占用 / 最旧 / 最新，超限时提示超的是哪一项；清理链是「预览（`dryRun`，磁盘无变化）→ 二次确认 → 确认清理」，拿不到预览结果时真删按钮保持禁用。
 - 断线重连按 `messageId → 最大 seq` 维护台账，`stream.resend` 按 seq 升序重建正文，避免重复拼接与丢前缀。
 
 ### Web PWA（`web/`）
@@ -57,7 +58,7 @@
 
 以下都是**已知且有意保留**的边界，不要当 bug 提：
 
-1. **后台任务 / 长任务不在 v1 范围（扩展可用）**。`picore` 只实现了 prompt / steer / abort / get_messages / new_session / switch_session / compact / extension_ui_response（见 `picore/picore/rpc/commands.py`），没有后台任务命令与事件。该能力属于后续扩展，v1 不承诺。同理，会话删除只是移入 `_trash`，物理清理由 `POST /api/sessions-trash/collect` 手动触发（默认 `dryRun` 可先预览），没有定时任务、没有客户端按钮；超过 30 天 / 500 条 / 512 MiB 时只把 `stats.overLimit` 置真，不会自动删。
+1. **后台任务 / 长任务不在 v1 范围（扩展可用）**。`picore` 只实现了 prompt / steer / abort / get_messages / new_session / switch_session / compact / extension_ui_response（见 `picore/picore/rpc/commands.py`），没有后台任务命令与事件。该能力属于后续扩展，v1 不承诺。同理，会话删除只是移入 `_trash`，物理清理由 `POST /api/sessions-trash/collect` 手动触发（默认 `dryRun` 可先预览），没有定时任务、不会自动清理；macOS 端提供「会话回收站」窗口（`⌘⇧T`，见「macOS 原生壳」）做预览 → 二次确认 → 清理，Web 端暂无此入口；超过 30 天 / 500 条 / 512 MiB 时只把 `stats.overLimit` 置真，不会自动删。
 2. **`pi` 需自行安装，本项目不附带也不分发它**。PiMac 在运行期以 `pi --mode rpc` 调用你本机已安装的 `pi`，仓库内只有纯 Python 的协议模拟器 `picore/fake_pi/`。`pi` 的使用与许可以其上游为准（见 [docs/DEPENDENCIES.md](./docs/DEPENDENCIES.md) §6）。此外**未对真实 `pi` 二进制做过实测**。全部 RPC 结论来自 `picore/fake_pi/fake_pi.py`（模拟器，可用 `FAKE_PI_MODE` 注入 crash / no_ready / garbage / hang_turn / flood / exit_mid_turn）。已提供可选真机集成测试 `picore/tests/test_real_pi.py`（默认 skip，设置 `PIMAC_REAL_PI_BIN=/path/to/pi` 才执行，覆盖握手 / prompt 流式 / get_messages / 权限往返）；未跑过真机时，接入前仍须按 `docs/PI_RPC.md` §6 核对。
 3. **数学公式不渲染**。`$...$` / `$$...$$` 一律降级为等宽纯文本（macOS `ChatModels.swift` 的 `MarkdownLite`、`ConversationView.swift` 的 `segmentView`，Web `markdown.tsx`），不引入 KaTeX。
 4. **不提供正式签名 / 公证 / DMG**。`deploy/make_app_bundle.sh` 可产出本机可双击运行的 `PiMac.app`，但只能用 ad-hoc 签名（`codesign --force --deep -s -`）；本机 `security find-identity -v -p codesigning` 为 0 个有效身份，因此**无法做开发者签名、notarytool 公证与票据装订**，产物不能分发给其他机器。DMG 打包仍是待完成项。别人下载后会被 Gatekeeper 拦截，三种实际使用方式与补齐正式分发的步骤见 [docs/DISTRIBUTION.md](./docs/DISTRIBUTION.md)。

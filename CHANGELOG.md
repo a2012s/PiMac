@@ -6,10 +6,21 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-03
+
+### 新增
+
+- **macOS 端「会话回收站」窗口**：独立窗口（菜单「会话回收站…」/ `⌘⇧T` / 侧栏垃圾桶按钮），只读 + 清理。列出 `_trash` 内条目（文件名、完整路径、大小、时间），顶部显示条目数 / 占用 / 最旧 / 最新与当前限额（512 MiB、500 条、30 天），超限时给出橙色提示并说明超的是哪一项。清理链固定为「预览清理（`dryRun`，磁盘无任何变化）→ 二次确认 → 确认清理」，真删按钮在拿到预览结果前保持禁用。新增 `TrashEntry` / `TrashStats` / `TrashCollectResult` 等模型与 `PiCoreHTTPClient.trash()` / `collectTrash()`、`WorkspaceStore.refreshTrash()` / `previewTrashCollect()` / `collectTrash()`、`AppModel` 同名三方法；后端接口与阈值沿用 `GET /api/sessions-trash`、`POST /api/sessions-trash/collect`，**未改后端**。
+- 新增 `TrashModelsTests`（6 例）：`items` / `stats` / `collect` 解码；`overLimit` 字段缺失时客户端按限额自行判定（避免旧服务端把超限读成健康）；`dryRun` 缺失时按预览处理（宁可多一次确认，也不把未知结果当成已删除）。
+
 ### 变更
 
 - **分享改为本地导出**：`POST /api/sessions/{id}/share` 与 WS `share_session` 默认只把会话 HTML 导出到本机（返回 `path` 与 `uploaded: false`），上传 GitHub secret gist 必须由调用方显式传 `upload: true`。macOS 侧撤掉「分享为 gist（会先导出）」右键项及其调用链（`SessionShareResult`、`PiCoreHTTPClient.shareSession`、`WorkspaceStore.shareSession`、`AppModel.shareSession` 一并删除），导出项提示语改为「导出到本机，自行通过微信 / 邮件发送」。与 `docs/IMPLEMENTATION_PLAN.md` §5「`/share` 不纳入 v0.1 命令面板（与"无第三方中继"冲突）」对齐。
 - 新增 `test_share_session_defaults_to_local_export` 与 REST 侧默认导出断言，守住「默认不上传」，避免客户端误调就把会话传到境外。
+
+### 修复
+
+- **重命名后会话列表不刷新**：pi 的 RPC `set_session_name` 只改进程内存态，未 flush 的会话不会落盘（pi 的 `SessionManager._persist` 要求文件里已有 assistant 消息才写盘，否则 `flushed=false`），而列表标题是从 `.jsonl` 读出来的，重命名因此永远显示旧名。修复分两处：① `POST /api/sessions/{id}/rename` 在调用 runtime 后补一次 `SessionStore.append_session_name`，按 pi 官方格式往会话文件末尾追加 `{"type":"session_info","name":...}`，响应新增 `persisted` 字段（`written` 表明是否真的写了盘）；② `SessionStore` 读取侧新增 `_read_tail`（从文件尾向前读、256 KiB 窗口、丢弃被切断的首行），不再只读头部 `_read_head`——真实会话几乎必然超过 20 行，只读头部等于永远看不到重命名。`_apply_session_name` 取尾部**最后一条** `session_info` 覆盖标题，空名称表示清空标题并回落到 sessionId。补充 `tests/test_session_title.py`（6 例）覆盖「头部窗口之外的改名可见」「多条 session_info 后者胜」「空名清空」「无改名保持 sessionId」「短会话头部改名」「回收站文件仍被排除」，`test_session_branching.py` 同步补断言。
 
 ### 计划中
 
