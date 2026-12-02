@@ -162,6 +162,42 @@ public struct PiCoreHTTPClient: Sendable {
         try await send(SessionTreePayload.self, request: request(path: "api/sessions/\(sessionId)/tree"))
     }
 
+    // MARK: - 会话回收站（`_trash`：只读 + 清理）
+    //
+    // 客户端只发两个请求：读快照、发 GC。删不删、删哪些都由服务端按阈值判定，
+    // 这里绝不自行推断路径或按列表逐条删文件。
+
+    /// 回收站条目 + 占用统计（`GET /api/sessions-trash`）。
+    public func trash() async throws -> TrashPayload {
+        try await send(TrashPayload.self, request: request(path: "api/sessions-trash"))
+    }
+
+    /// 回收站 GC（`POST /api/sessions-trash/collect`）。
+    ///
+    /// `dryRun` 默认 `true`：只回报「将会删掉什么」，磁盘无变化；真删必须显式传
+    /// `false`，且只删 `_trash` 一层下的 `*.jsonl`，活动会话不在其中。
+    /// 阈值参数传 nil 表示用服务端默认（512 MiB / 500 条 / 30 天）。
+    public func collectTrash(
+        dryRun: Bool = true,
+        maxAgeDays: Int? = nil,
+        maxEntries: Int? = nil,
+        maxBytes: Int? = nil
+    ) async throws -> TrashCollectResult {
+        struct CollectBody: Encodable {
+            let dryRun: Bool
+            let maxAgeDays: Int?
+            let maxEntries: Int?
+            let maxBytes: Int?
+        }
+        let body = try JSONEncoder().encode(
+            CollectBody(dryRun: dryRun, maxAgeDays: maxAgeDays, maxEntries: maxEntries, maxBytes: maxBytes)
+        )
+        return try await send(
+            TrashCollectResult.self,
+            request: request(path: "api/sessions-trash/collect", method: "POST", body: body)
+        )
+    }
+
     // MARK: - API Key（B8）
 
     /// 把钥匙串里的密钥推给 PiCore（服务端只驻留内存，不落盘）。

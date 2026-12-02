@@ -832,6 +832,38 @@ public final class AppModel: ObservableObject {
         toast = "已移入回收站"
     }
 
+    // MARK: - 会话回收站（`_trash`：只读 + 清理）
+    //
+    // 真删的授权链固定为：预览（dryRun）→ 界面二次确认 → `collectTrash`。
+    // 这里不提供「跳过预览直接清」的入口，避免误触把回收站清空。
+
+    /// 打开窗口时拉快照；失败原因由 store 记录，界面直接读 `trashState`。
+    public func refreshTrash() async {
+        await workspace.refreshTrash()
+    }
+
+    /// dryRun 预览，返回「将删几条 / 释放多少」；失败弹 toast 并返回 nil。
+    public func previewTrashCollect() async -> TrashCollectResult? {
+        let result = await workspace.previewTrashCollect()
+        if result == nil, let error = workspace.lastTrashError {
+            toast = error
+        }
+        return result
+    }
+
+    /// 真删回收站（`_trash` 内的文件，不影响活动会话）。
+    public func collectTrash() async {
+        guard let result = await workspace.collectTrash() else {
+            if let error = workspace.lastTrashError { toast = error }
+            return
+        }
+        if result.removedCountValue == 0 {
+            toast = "没有需要清理的条目。"
+        } else {
+            toast = "已清理 \(result.removedCountValue) 条，释放 \(result.freedBytesLabel)"
+        }
+    }
+
     // MARK: - 自动化冒烟（PIMAC_AUTOPROMPT）
 
     private func scheduleAutoPromptIfNeeded() {

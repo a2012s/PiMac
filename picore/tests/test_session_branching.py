@@ -166,6 +166,13 @@ def test_rest_rename_export_stats(
         assert renamed.status_code == 200, renamed.text
         assert renamed.json()["name"] == "右键菜单一期"
 
+        # 回归保护：pi 的 set_session_name 只改内存态，未 flush 的会话不落盘，
+        # 曾导致「重命名成功但列表永远是 sessionId」。重命名后必须以新标题出现在列表里。
+        listed = branch_client.get("/api/sessions", headers=branch_headers)
+        assert listed.status_code == 200, listed.text
+        titles = {item["sessionId"]: item["title"] for item in listed.json()["items"]}
+        assert titles.get(session_id) == "右键菜单一期"
+
         export_path = dirs["project"] / "exports" / "session.html"
         exported = branch_client.post(
             f"/api/sessions/{session_id}/export", json={"path": str(export_path)}, headers=branch_headers

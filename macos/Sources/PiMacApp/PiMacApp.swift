@@ -5,6 +5,7 @@ import SwiftUI
 @main
 struct PiMacMain: App {
     @StateObject private var model = AppModel()
+    @Environment(\.openWindow) private var openWindow
 
     init() {
         // `swift run PiMacApp` 不是 app bundle，需要显式把进程提升为前台应用，
@@ -44,6 +45,11 @@ struct PiMacMain: App {
                     Task { await model.reconnect() }
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
+
+                Button("会话回收站…") {
+                    openWindow(id: PiMacWindowID.trash)
+                }
+                .keyboardShortcut("t", modifiers: [.command, .shift])
             }
 
             CommandGroup(after: .appSettings) {
@@ -53,5 +59,12 @@ struct PiMacMain: App {
                 .keyboardShortcut(",", modifiers: .command)
             }
         }
+
+        // 会话回收站：独立窗口（只读 + 清理），与主窗口共用同一个 AppModel / WorkspaceStore。
+        Window("会话回收站", id: PiMacWindowID.trash) {
+            TrashWindowView()
+                .environmentObject(model)
+        }
+        .defaultSize(width: 720, height: 600)
     }
 }

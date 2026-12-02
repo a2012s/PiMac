@@ -347,6 +347,88 @@ public final class WorkspaceStore: ObservableObject {
         return true
     }
 
+    // MARK: - 会话回收站（`_trash`：只读 + 清理）
+    //
+    // 与「会话操作」分开维护状态：回收站不针对某个会话，也不该被会话菜单的忙碌标记卡住。
+    // 唯一会动磁盘的路径是 `collectTrash()`，且必须先用 `previewTrashCollect()` 拿预览，
+    // 由界面二次确认后才允许真删。
+
+    @Published public private(set) var trashEntries: [TrashEntry] = []
+    @Published public private(set) var trashStats: TrashStats?
+    @Published public private(set) var trashState: LoadState = .idle
+    /// 最近一次 dryRun 预览（真删按钮据此解锁；真删成功后清空）。
+    @Published public private(set) var trashPreview: TrashCollectResult?
+    /// 最近一次真删结果（用于界面回执）。
+    @Published public private(set) var trashLastCollect: TrashCollectResult?
+    @Published public private(set) var trashInFlight: Bool = false
+    @Published public private(set) var lastTrashError: String?
+
+    public var isTrashBusy: Bool { trashInFlight }
+
+    /// 拉取回收站快照。条目按 mtime 升序（最旧在前），与后端「先删最旧」的规则一致。
+    public func refreshTrash() async {
+        trashState = .loading
+        do {
+            let client = try requireClient()
+            let payload = try await client.trash()
+            trashEntries = (payload.items ?? []).sorted {
+                ($0.updatedAt ?? 0, $0.path) < ($1.updatedAt ?? 0, $1.path)
+            }
+            trashStats = payload.stats
+            trashState = .loaded
+        } catch {
+            trashState = .failed(Self.describe(error))
+        }
+    }
+
+    /// dryRun 预览：只回报「将删哪些」，磁盘无变化。
+    @discardableResult
+    public func previewTrashCollect() async -> TrashCollectResult? {
+        let result = await runTrashAction { client in
+            try await client.collectTrash(dryRun: true)
+        }
+        guard let result else { return nil }
+        // 预览不是真删，旧的完成回执要清掉，免得界面同时显示两条结论。
+        trashLastCollect = nil
+        trashPreview = result
+        return result
+    }
+
+    /// 真删（`dryRun: false`）。只清 `_trash` 内的文件，活动会话不受影响。
+    @discardableResult
+    public func collectTrash() async -> TrashCollectResult? {
+        let result = await runTrashAction { client in
+            try await client.collectTrash(dryRun: false)
+        }
+        guard let result else { return nil }
+        trashPreview = nil
+        trashLastCollect = result
+        if let stats = result.stats { trashStats = stats }
+        await refreshTrash()
+        return result
+    }
+
+    /// 清掉预览 / 回执 / 错误（关窗或手动刷新时调用）。
+    public func clearTrashFeedback() {
+        trashPreview = nil
+        trashLastCollect = nil
+        lastTrashError = nil
+    }
+
+    private func runTrashAction(_ body: (PiCoreHTTPClient) async throws -> TrashCollectResult) async -> TrashCollectResult? {
+        guard !trashInFlight else { return nil }
+        trashInFlight = true
+        lastTrashError = nil
+        defer { trashInFlight = false }
+        do {
+            let client = try requireClient()
+            return try await body(client)
+        } catch {
+            lastTrashError = Self.describe(error)
+            return nil
+        }
+    }
+
     // MARK: - 工具
 
     public static func describe(_ error: Error) -> String {

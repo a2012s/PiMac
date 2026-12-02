@@ -348,7 +348,10 @@ def create_http_router(engine) -> APIRouter:
             raise PimacError(ErrorCode.BAD_REQUEST, "会话名称不能为空。")
         runtime = _active_runtime(session_id)
         result = await asyncio.to_thread(runtime.rename_session, name)
-        return {"sessionId": session_id, "name": name, "result": result}
+        # pi 的 set_session_name 只改内存态；未 flush 的会话不会落盘，列表就永远读不到
+        # 新名字。这里补一次官方格式的 session_info 追加，保证「重命名」可被列表看到。
+        persisted = await asyncio.to_thread(engine.sessions.append_session_name, session_id, name)
+        return {"sessionId": session_id, "name": name, "result": result, "persisted": persisted}
 
     @router.post("/sessions/{session_id}/export")
     async def export_session(

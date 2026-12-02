@@ -345,3 +345,138 @@ public struct SessionDeleteResult: Decodable, Sendable {
     public let trashPath: String?
     public let originalPath: String?
 }
+
+// MARK: - 会话回收站（`_trash`：只读 + 清理）
+//
+// 客户端的全部动作都由 PiCore 执行：GET `/api/sessions-trash` 读条目与统计，
+// POST `/api/sessions-trash/collect` 做 GC（默认 dryRun，真删必须显式传 false）。
+// macOS 侧不碰磁盘，也不做二次索引 —— 列表拿到的就是后端扫 `_trash` 的结果。
+
+/// 回收站里的一条会话文件（`items[]` 的一项）。
+public struct TrashEntry: Decodable, Sendable, Equatable, Identifiable {
+    /// `_trash` 内的绝对路径（服务端已过 `ensure_within` 校验）。
+    public let path: String
+    public let size: Int?
+    /// 文件 mtime（Unix 秒）。
+    public let updatedAt: Double?
+
+    public var id: String { path }
+
+    /// 只显示文件名：路径前缀对所有条目都一样，列出来只会挤掉真正有用的信息。
+    public var name: String { (path as NSString).lastPathComponent }
+
+    public var updatedDate: Date? {
+        updatedAt.map { Date(timeIntervalSince1970: $0) }
+    }
+
+    public var sizeLabel: String {
+        guard let size else { return "—" }
+        return ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
+    }
+}
+
+/// `stats.limits`：服务端阈值（默认 512 MiB / 500 条 / 30 天）。
+public struct TrashLimits: Decodable, Sendable, Equatable {
+    public let maxBytes: Int?
+    public let maxEntries: Int?
+    public let maxAgeDays: Int?
+
+    public var maxBytesLabel: String {
+        guard let maxBytes else { return "—" }
+        return ByteCountFormatter.string(fromByteCount: Int64(maxBytes), countStyle: .file)
+    }
+
+    public var maxEntriesLabel: String {
+        maxEntries.map { "\($0) 条" } ?? "—"
+    }
+
+    public var maxAgeDaysLabel: String {
+        maxAgeDays.map { "\($0) 天" } ?? "—"
+    }
+}
+
+/// `stats`：回收站占用概览。
+public struct TrashStats: Decodable, Sendable, Equatable {
+    public let count: Int?
+    public let bytes: Int?
+    public let oldestAt: Double?
+    public let newestAt: Double?
+    /// 服务端算好的超限标记；旧服务端可能没有该字段，此时客户端按限额自行判定。
+    public let overLimit: Bool?
+    public let limits: TrashLimits?
+
+    public var countValue: Int { count ?? 0 }
+    public var bytesValue: Int { bytes ?? 0 }
+
+    public var bytesLabel: String {
+        ByteCountFormatter.string(fromByteCount: Int64(bytesValue), countStyle: .file)
+    }
+
+    public var oldestDate: Date? { oldestAt.map { Date(timeIntervalSince1970: $0) } }
+    public var newestDate: Date? { newestAt.map { Date(timeIntervalSince1970: $0) } }
+
+    public var isOverLimit: Bool {
+        if let overLimit { return overLimit }
+        let bytesOver = bytesValue > (limits?.maxBytes ?? Int.max)
+        let countOver = countValue > (limits?.maxEntries ?? Int.max)
+        return bytesOver || countOver
+    }
+
+    /// 超限原因（界面直接展示）；未超限返回空数组。
+    public var overLimitReasons: [String] {
+        var reasons: [String] = []
+        if let maxBytes = limits?.maxBytes, bytesValue > maxBytes {
+            reasons.append("占用 \(bytesLabel)，超过上限 \(ByteCountFormatter.string(fromByteCount: Int64(maxBytes), countStyle: .file))")
+        }
+        if let maxEntries = limits?.maxEntries, countValue > maxEntries {
+            reasons.append("条目 \(countValue) 条，超过上限 \(maxEntries) 条")
+        }
+        return reasons
+    }
+}
+
+public struct TrashPayload: Decodable, Sendable {
+    public let items: [TrashEntry]?
+    public let stats: TrashStats?
+}
+
+/// GC 结果（`POST /api/sessions-trash/collect`）。
+///
+/// `dryRun == true` 时 `removed` 是「将被删除」的清单，磁盘没有任何变化；
+/// 只有显式 `dryRun == false` 后端才会 unlink，此时 `removed` 是真正删掉的条目。
+public struct TrashCollectResult: Decodable, Sendable, Equatable {
+    public let dryRun: Bool?
+    public let scannedCount: Int?
+    public let scannedBytes: Int?
+    public let removed: [TrashEntry]?
+    public let removedCount: Int?
+    public let freedBytes: Int?
+    public let keptCount: Int?
+    public let keptBytes: Int?
+    public let limits: TrashLimits?
+    public let stats: TrashStats?
+
+    public var isPreview: Bool { dryRun != false }
+
+    public var removedCountValue: Int { removedCount ?? removed?.count ?? 0 }
+    public var keptCountValue: Int { keptCount ?? 0 }
+
+    public var freedBytesLabel: String {
+        ByteCountFormatter.string(fromByteCount: Int64(freedBytes ?? 0), countStyle: .file)
+    }
+
+    /// 有东西可删（真删按钮据此解锁）。
+    public var hasCandidates: Bool { removedCountValue > 0 }
+
+    public var title: String {
+        isPreview ? "清理预览（未删除任何文件）" : "清理完成"
+    }
+
+    public var summaryText: String {
+        let kept = "保留 \(keptCountValue) 条"
+        if isPreview {
+            return "将删除 \(removedCountValue) 条，释放 \(freedBytesLabel)；\(kept)。"
+        }
+        return "已删除 \(removedCountValue) 条，释放 \(freedBytesLabel)；\(kept)。"
+    }
+}

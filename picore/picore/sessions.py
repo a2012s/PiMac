@@ -13,7 +13,9 @@ import os
 import re
 import shutil
 import time
+import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -76,6 +78,62 @@ def _read_head(path: Path, max_lines: int = 20) -> list[dict[str, Any]]:
     except OSError:
         return []
     return items
+
+
+def _read_tail(path: Path, max_lines: int = 200, *, max_bytes: int = 256 * 1024) -> list[dict[str, Any]]:
+    """从文件尾部向前读，用于取「追加式」元数据。
+
+    pi 的 ``set_session_name`` 不是改文件头，而是往 .jsonl **末尾追加**一条
+    ``{"type":"session_info","name":...}``（见 pi ``session-manager.js`` 的
+    ``appendSessionInfo`` / ``getSessionName``：后者反向遍历取**最后一条**）。
+    只读头部 ``_read_head`` 会读不到任何真实会话（长度几乎必超 20 行）的重命名，
+    列表标题就永远停在 sessionId 上。
+
+    ``max_bytes`` 限制单次读取量：改名事件通常在结尾附近，256 KiB 窗口足够；
+    文件更大时退化为「窗口内查找」，与 pi 的「全文件反向查找」语义接近且不放大 IO。
+    """
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as handle:
+            start = max(0, size - max_bytes)
+            handle.seek(start)
+            chunk = handle.read()
+    except OSError:
+        return []
+    lines = chunk.splitlines()
+    if start > 0 and lines:
+        # 首行很可能是被窗口切断的半条记录，丢弃避免误解析。
+        lines = lines[1:]
+    items: list[dict[str, Any]] = []
+    for raw in lines[-max_lines:]:
+        try:
+            line = raw.decode("utf-8", errors="replace").strip()
+        except Exception:  # pragma: no cover - decode 已兜底，此处仅防御
+            continue
+        if not line:
+            continue
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict):
+            items.append(payload)
+    return items
+
+
+def _apply_session_name(meta: dict[str, Any], tail: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    """用尾部最新的 ``session_info`` 覆盖标题；空名称表示用户清空了标题。"""
+    latest: str | None = None
+    for item in tail:
+        if item.get("type") != "session_info":
+            continue
+        if "name" not in item:
+            continue
+        raw = item.get("name")
+        latest = "" if raw is None else str(raw).strip()
+    if latest is not None:
+        meta["title"] = latest
+    return meta
 
 
 def _iter_session_files(root: Path) -> Iterable[Path]:
@@ -188,7 +246,7 @@ class SessionStore:
             except PimacError:
                 continue
             head = _read_head(resolved)
-            meta = _extract_meta(head)
+            meta = _apply_session_name(_extract_meta(head), _read_tail(resolved))
             title = meta.get("title") or session_id
             if keyword_lower and keyword_lower not in title.lower() and keyword_lower not in session_id.lower():
                 continue
@@ -214,7 +272,7 @@ class SessionStore:
         if not path.exists():
             return None
         head = _read_head(path)
-        meta = _extract_meta(head)
+        meta = _apply_session_name(_extract_meta(head), _read_tail(path))
         stat = path.stat()
         return SessionSummary(
             session_id=session_id,
@@ -226,6 +284,49 @@ class SessionStore:
             message_count=_count_lines(path),
             cwd=meta.get("cwd"),
         )
+
+    # ---- 重命名（写回文件） ---------------------------------------------
+    def append_session_name(self, session_id: str, name: str) -> dict[str, Any]:
+        """把标题以 pi 官方 ``session_info`` 记录追加到会话文件末尾。
+
+        为什么需要兜底写回：pi 的 RPC ``set_session_name`` 只改内存态。当 pi 进程内的
+        会话还没 flush（``_persist`` 要求 fileEntries 中已存在 assistant 消息，否则仅置
+        ``flushed = False`` 不写盘）时，这条记录根本不会落盘——于是出现
+        「rename 返回 success，磁盘毫无变化」，列表怎么刷新都看不到新名字。
+
+        这里在 RPC 成功后再补一次 append，字段结构与 pi ``appendSessionInfo`` 一致，
+        pi 读回时按「最后一条 session_info 胜出」处理，两端显示一致。
+        名称未变化时直接跳过，避免每次重命名都堆一行。
+        """
+        name = name.strip()
+        if not name:
+            raise PimacError(ErrorCode.BAD_REQUEST, "会话名称不能为空。")
+        path = self.session_path(session_id)
+        if not path.exists():
+            raise PimacError(ErrorCode.SESSION_NOT_FOUND, "会话文件不存在。")
+        latest = None
+        for item in _read_tail(path):
+            if item.get("type") == "session_info" and "name" in item:
+                latest = str(item.get("name") or "").strip()
+        if latest == name:
+            return {"sessionId": session_id, "path": str(path), "name": name, "written": False}
+        entry = {
+            "type": "session_info",
+            "id": f"pimac-{uuid.uuid4().hex[:8]}",
+            "parentId": None,
+            "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "name": name,
+        }
+        try:
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError as exc:
+            raise PimacError(
+                ErrorCode.SESSION_FILE_LOCKED,
+                "会话文件写入失败，重命名可能未生效。",
+                details={"path": str(path), "reason": str(exc)},
+            ) from exc
+        return {"sessionId": session_id, "path": str(path), "name": name, "written": True}
 
     # ---- 删除（移动到 _trash）------------------------------------------
     def delete(self, session_id: str, *, allow_open: bool = False) -> dict[str, Any]:

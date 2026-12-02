@@ -42,6 +42,7 @@ struct RootView: View {
 
 struct SidebarView: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.openWindow) private var openWindow
 
     // 会话右键菜单的弹窗状态都放在这一层：菜单项本身只负责置位。
     @State private var renameTarget: SessionSummary?
@@ -164,6 +165,13 @@ struct SidebarView: View {
                     }
                     .buttonStyle(.borderless)
                     .help("刷新项目与会话")
+                    Button {
+                        openWindow(id: PiMacWindowID.trash)
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("会话回收站（只读 + 清理）")
                 }
                 Text(model.connection.label)
                     .font(.caption2)
