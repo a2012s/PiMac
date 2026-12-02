@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from ..config import PROTOCOL_VERSION, SERVER_VERSION
 from ..errors import ErrorCode, PimacError
+from ..paths import resolve_export_path
 from ..providers import catalog as provider_catalog
 from ..translate import rule_count, translate_command
 from ..workspace import EXCLUDED_DIRS
@@ -56,6 +57,35 @@ class TrashCollectBody(BaseModel):
     maxAgeDays: int = Field(default=30, ge=0, le=3650)
     maxEntries: int = Field(default=500, ge=1, le=100000)
     maxBytes: int = Field(default=512 * 1024 * 1024, ge=0)
+
+
+class SessionRenameBody(BaseModel):
+    """重命名当前会话（对应斜杠命令 ``/name``）。"""
+
+    name: str = Field(min_length=1, max_length=200)
+
+
+class SessionExportBody(BaseModel):
+    """导出会话 HTML（对应 ``/export``）；``path`` 留空由 pi 决定默认位置。"""
+
+    path: str | None = None
+
+
+class SessionForkBody(BaseModel):
+    """从指定条目分叉（对应 ``/fork``）。"""
+
+    entryId: str = Field(min_length=1)
+
+
+class SessionShareBody(BaseModel):
+    """导出会话 HTML（对应 ``/share``）。
+
+    默认只导出到本机（分享＝用户自己把文件发出去）；``upload=True`` 才额外上传为
+    GitHub secret gist，调用方必须已做过本机二次确认。
+    """
+
+    description: str | None = None
+    upload: bool = False
 
 
 class ProjectBody(BaseModel):
@@ -282,17 +312,101 @@ def create_http_router(engine) -> APIRouter:
     def session_transcript(session_id: str, limit: int = 500, context: AuthContext = Depends(auth)) -> dict[str, Any]:
         return engine.sessions.read_transcript(session_id, limit=limit)
 
+    @router.get("/sessions/{session_id}/tree")
+    def session_tree(session_id: str, context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        """会话条目树（/tree）：只读解析 .jsonl 的 id / parentId 链。"""
+        return engine.sessions.read_tree(session_id)
+
+    def _active_runtime(session_id: str) -> Any:
+        """取「当前打开」的 runtime：rename/export/stats/fork/clone/share 都只作用于活动会话。
+
+        两段式：先比对 runtime 已记录的 ``session_id``（纯读字段，零副作用），
+        没命中再走 ``current_session_id()`` 给「ID 尚未由 pi 事件回填」的情况兜一次。
+        """
+        runtimes = engine.supervisor.runtimes()
+        for runtime in runtimes:
+            if runtime.session_id == session_id:
+                return runtime
+        for runtime in runtimes:
+            if runtime.current_session_id() == session_id:
+                return runtime
+        raise PimacError(
+            ErrorCode.SESSION_FILE_LOCKED,
+            "该会话不是当前打开的会话，请先切换到该会话再操作。",
+            details={"sessionId": session_id},
+        )
+
+    @router.post("/sessions/{session_id}/rename")
+    async def rename_session(
+        session_id: str,
+        body: SessionRenameBody,
+        context: AuthContext = Depends(auth),
+    ) -> dict[str, Any]:
+        require_writable(context)
+        name = body.name.strip()
+        if not name:
+            raise PimacError(ErrorCode.BAD_REQUEST, "会话名称不能为空。")
+        runtime = _active_runtime(session_id)
+        result = await asyncio.to_thread(runtime.rename_session, name)
+        return {"sessionId": session_id, "name": name, "result": result}
+
+    @router.post("/sessions/{session_id}/export")
+    async def export_session(
+        session_id: str,
+        body: SessionExportBody | None = Body(default=None),
+        context: AuthContext = Depends(auth),
+    ) -> dict[str, Any]:
+        require_writable(context)
+        runtime = _active_runtime(session_id)
+        payload = body or SessionExportBody()
+        output_path = resolve_export_path(runtime.project.path, payload.path)
+        return await asyncio.to_thread(runtime.export_html, output_path)
+
+    @router.get("/sessions/{session_id}/stats")
+    async def session_stats(session_id: str, context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        runtime = _active_runtime(session_id)
+        return await asyncio.to_thread(runtime.session_stats)
+
+    @router.post("/sessions/{session_id}/fork")
+    async def fork_session(
+        session_id: str,
+        body: SessionForkBody,
+        context: AuthContext = Depends(auth),
+    ) -> dict[str, Any]:
+        require_writable(context)
+        runtime = _active_runtime(session_id)
+        return await asyncio.to_thread(runtime.fork_session, body.entryId)
+
+    @router.post("/sessions/{session_id}/clone")
+    async def clone_session(session_id: str, context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        require_writable(context)
+        runtime = _active_runtime(session_id)
+        return await asyncio.to_thread(runtime.clone_session)
+
+    @router.post("/sessions/{session_id}/share")
+    async def share_session(
+        session_id: str,
+        body: SessionShareBody | None = Body(default=None),
+        context: AuthContext = Depends(auth),
+    ) -> dict[str, Any]:
+        require_writable(context)
+        runtime = _active_runtime(session_id)
+        payload = body or SessionShareBody()
+        return await asyncio.to_thread(runtime.share_session, payload.description, upload=payload.upload)
+
     @router.post("/sessions/{session_id}/delete")
     async def delete_session(session_id: str, context: AuthContext = Depends(auth)) -> dict[str, Any]:
         require_writable(context)
-        # 当前打开的会话拒绝删除（PRD §7.2）
-        for runtime in engine.supervisor.runtimes():
-            if runtime.session_id == session_id:
-                raise PimacError(
-                    ErrorCode.SESSION_FILE_LOCKED,
-                    "该会话当前处于打开状态，请先切换到其他会话再删除。",
-                    details={"sessionId": session_id},
-                )
+        # 当前打开的会话拒绝删除（PRD §7.2）；判断前先纯读比对，避免为看一眼状态拉起 pi
+        runtimes = engine.supervisor.runtimes()
+        if any(runtime.session_id == session_id for runtime in runtimes) or any(
+            runtime.current_session_id() == session_id for runtime in runtimes
+        ):
+            raise PimacError(
+                ErrorCode.SESSION_FILE_LOCKED,
+                "该会话当前处于打开状态，请先切换到其他会话再删除。",
+                details={"sessionId": session_id},
+            )
         result = await asyncio.to_thread(engine.sessions.delete, session_id)
         engine.audit.record(
             actor=context.device_kind or "mac",

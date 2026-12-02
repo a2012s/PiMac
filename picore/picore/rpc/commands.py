@@ -125,6 +125,23 @@ def build_get_session_stats(*, request_id: str | None = None) -> dict[str, Any]:
     return {"type": "get_session_stats", "id": request_id or new_id("stats-")}
 
 
+def build_fork(entry_id: str, *, request_id: str | None = None) -> dict[str, Any]:
+    """从指定条目分叉出**新**会话（pi ``fork`` 会切换当前会话）。"""
+    if not entry_id.strip():
+        raise PimacError(ErrorCode.BAD_REQUEST, "必须提供 entryId。")
+    return {"type": "fork", "id": request_id or new_id("fork-"), "entryId": entry_id}
+
+
+def build_clone(*, request_id: str | None = None) -> dict[str, Any]:
+    """克隆当前会话（等价于对当前叶子条目 ``fork``，位置 ``at``）。"""
+    return {"type": "clone", "id": request_id or new_id("clone-")}
+
+
+def build_get_fork_messages(*, request_id: str | None = None) -> dict[str, Any]:
+    """列出可作为分叉起点的用户消息（pi ``get_fork_messages``）。"""
+    return {"type": "get_fork_messages", "id": request_id or new_id("forkmsg-")}
+
+
 def build_ui_response(permission_id: str, decision: Mapping[str, Any], *, request_id: str | None = None) -> dict[str, Any]:
     return {
         "type": "extension_ui_response",
@@ -137,7 +154,10 @@ def build_ui_response(permission_id: str, decision: Mapping[str, Any], *, reques
 RESPONSE_TYPES = {"result", "response", "reply", "ack"}
 EVENT_TYPES = {
     "agent_start",
+    # agent_settled 是 fake_pi 的收尾事件；真实 pi 0.74 的末尾是 turn_end → agent_end。
+    # 两种都要算事件，否则 is_response 会把它们当响应去唤醒等待者。
     "agent_settled",
+    "agent_end",
     "message_update",
     "message_start",
     "message_end",

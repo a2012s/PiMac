@@ -113,6 +113,55 @@ public struct PiCoreHTTPClient: Sendable {
         _ = try await send(EmptyPayload.self, request: request(path: "api/sessions/\(sessionId)/delete", method: "POST", body: Data("{}".utf8)))
     }
 
+    // MARK: - 会话操作（右键菜单一期）
+    //
+    // 除 `sessionTree` 外都只对「当前打开的会话」生效：PiCore 用活动 runtime 校验，
+    // 非当前会话会回 `SESSION_FILE_LOCKED`。客户端菜单据此提前置灰，别指望后端兜底。
+
+    public func renameSession(sessionId: String, name: String) async throws -> SessionRenameResult {
+        let body = try JSONEncoder().encode(["name": name])
+        return try await send(
+            SessionRenameResult.self,
+            request: request(path: "api/sessions/\(sessionId)/rename", method: "POST", body: body)
+        )
+    }
+
+    /// 导出 HTML。`path` 传 nil 时由 pi 决定落点；传值必须是项目目录内的绝对路径。
+    public func exportSession(sessionId: String, path: String? = nil) async throws -> SessionExportResult {
+        var payload: [String: String] = [:]
+        if let path { payload["path"] = path }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        return try await send(
+            SessionExportResult.self,
+            request: request(path: "api/sessions/\(sessionId)/export", method: "POST", body: body)
+        )
+    }
+
+    public func sessionStats(sessionId: String) async throws -> SessionStatsResult {
+        try await send(SessionStatsResult.self, request: request(path: "api/sessions/\(sessionId)/stats"))
+    }
+
+    /// 从指定用户消息处分叉出新会话。
+    public func forkSession(sessionId: String, entryId: String) async throws -> SessionBranchResult {
+        let body = try JSONEncoder().encode(["entryId": entryId])
+        return try await send(
+            SessionBranchResult.self,
+            request: request(path: "api/sessions/\(sessionId)/fork", method: "POST", body: body)
+        )
+    }
+
+    public func cloneSession(sessionId: String) async throws -> SessionBranchResult {
+        try await send(
+            SessionBranchResult.self,
+            request: request(path: "api/sessions/\(sessionId)/clone", method: "POST", body: Data("{}".utf8))
+        )
+    }
+
+    /// 会话条目树：只读，任何会话（含非当前会话）都能查。
+    public func sessionTree(sessionId: String) async throws -> SessionTreePayload {
+        try await send(SessionTreePayload.self, request: request(path: "api/sessions/\(sessionId)/tree"))
+    }
+
     // MARK: - API Key（B8）
 
     /// 把钥匙串里的密钥推给 PiCore（服务端只驻留内存，不落盘）。

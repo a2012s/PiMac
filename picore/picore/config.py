@@ -19,9 +19,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
+from . import __version__ as _package_version
 from .errors import ErrorCode, PimacError
 
-SERVER_VERSION = "0.3.0"
+#: 对外上报的服务端版本（``/health``、``server.hello``、``PIMAC_SERVER_VERSION`` 环境变量）。
+#:
+#: 唯一真源是 ``picore/picore/__init__.py`` 的 ``__version__``：打包脚本
+#: ``deploy/make_app_bundle.sh`` 每次 patch +1 并写回那个文件。这里只做派生，不再写第二个
+#: 字面量——历史上这里硬编码 ``"0.3.0"``，而真源早已走到 ``0.3.5``，客户端看到的版本
+#: 与 ``pip show picore``、CHANGELOG、README badge 全对不上。
+SERVER_VERSION = _package_version
 PROTOCOL_VERSION = "1.0"
 
 APP_DIRNAME = "PiMac"

@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS%2014%2B-lightgrey.svg)](./macos/Package.swift)
 [![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](./picore/pyproject.toml)
-[![Version](https://img.shields.io/badge/version-0.3.0-blue.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.3.5-blue.svg)](./CHANGELOG.md)
 
 English | [简体中文](./README.md)
 
@@ -98,10 +98,10 @@ These are **known, deliberate boundaries** — please don't file them as bugs:
 Four real verification commands, all run from the repository root:
 
 ```bash
-# 1) Python core (267 cases: 263 passed + 4 skipped; the 4 skipped need a real pi binary — test_real_pi)
+# 1) Python core (349 cases: 345 passed + 4 skipped; the 4 skipped need a real pi binary — test_real_pi)
 cd picore && .venv/bin/python -m pytest -p no:cacheprovider
 
-# 2) macOS client (54 cases)
+# 2) macOS client (81 cases)
 cd macos && swift test
 
 # 3) Web unit tests (9 files, 126 cases)
@@ -116,7 +116,7 @@ Additional notes:
 - Run all three stacks: `bash scripts/check-all.sh`, which chains architecture rules (`check-arch.mjs --strict`) → protocol fixtures unchanged (`gen-protocol-fixtures.mjs --check`) → document references (`check-doc-refs.mjs --self-test`, covering 32 docs and 82 symbol references) → baseline never grows (`check-baseline-growth.mjs`) → duplicate-code report (`check-dup.mjs --report-only`) → semgrep security rules (ERROR level only; that step returns rc=1 when semgrep is not installed) → pytest → `swift build` + `swift test` → `tsc --noEmit` → `vitest run` → coverage baseline (`web/scripts/coverage-baseline.mjs`).
 - Package `PiMac.app`: `bash deploy/make_app_bundle.sh` (assembly + `plutil -lint` + ad-hoc signing, printing the absolute path at the end); details in §5.3.
 - Individual smoke scenarios: `node scripts/e2e-smoke.mjs --only pair` / `--only reconnect` / `--only readonly` / `--only rw`; the working directory defaults to `${TMPDIR}/pimac-web-e2e`, artifacts to `${WORK}/artifacts`.
-- Last measured run (2026-12-01): pytest `263 passed, 4 skipped`; `swift test` `Executed 54 tests, 0 failures`; `vitest run` `126 passed (9 files)`; `bash scripts/check-all.sh` fully green.
+- Last measured run (2026-12-02): pytest `345 passed, 4 skipped`; `swift test` `Executed 81 tests, 0 failures`; `vitest run` `126 passed (9 files)`; `bash scripts/check-all.sh` fully green (now includes the version gate `check-version.mjs`).
 
 ---
 

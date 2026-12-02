@@ -2,15 +2,43 @@
 
 本文件记录 PiMac 的重要变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-说明：PiMac 在首次公开前以私有仓库开发，历史提交集中在同一天完成，因此首个条目按能力域归类，而不是逐条列出提交。`picore` 版本记录在其 `pyproject.toml`，`pimac-web` 版本记录在其 `package.json`，两者独立演进。
+说明：PiMac 在首次公开前以私有仓库开发，历史提交集中在同一天完成，因此首个条目按能力域归类，而不是逐条列出提交。`picore` 的版本唯一真源是 `picore/picore/__init__.py` 的 `__version__`（`pyproject.toml`、README badge、`docs/PROTOCOL.md`、macOS 侧 `clientVersion` 全部与之对齐，由 `scripts/check-version.mjs` 守）；`pimac-web` 版本记录在其 `package.json`，独立演进。打包脚本 `deploy/make_app_bundle.sh` 每次打包自动 patch +1 并写回真源，因此未被独立记录的中间版本号（如 0.3.2、0.3.3）只是打包自增，其内容并入下一条变更。
 
 ## [Unreleased]
+
+### 变更
+
+- **分享改为本地导出**：`POST /api/sessions/{id}/share` 与 WS `share_session` 默认只把会话 HTML 导出到本机（返回 `path` 与 `uploaded: false`），上传 GitHub secret gist 必须由调用方显式传 `upload: true`。macOS 侧撤掉「分享为 gist（会先导出）」右键项及其调用链（`SessionShareResult`、`PiCoreHTTPClient.shareSession`、`WorkspaceStore.shareSession`、`AppModel.shareSession` 一并删除），导出项提示语改为「导出到本机，自行通过微信 / 邮件发送」。与 `docs/IMPLEMENTATION_PLAN.md` §5「`/share` 不纳入 v0.1 命令面板（与"无第三方中继"冲突）」对齐。
+- 新增 `test_share_session_defaults_to_local_export` 与 REST 侧默认导出断言，守住「默认不上传」，避免客户端误调就把会话传到境外。
 
 ### 计划中
 
 - 补齐三端协议一致性的自动交叉校验（目前只有 Python 侧 `test_schema.py` 在守）。
 - 提升 Web 组件层测试覆盖，并引入覆盖率门槛。
 - 评估签名 / 公证 / DMG 打包，改善「下载即用」体验。
+
+## [0.3.5] - 2026-12-02
+
+### 新增
+
+- **来自手机的消息广播**：新增 `message.user` 帧（`text` / `imageCount` / `origin` / `originLabel` / `at` / `steer`）。服务端先把 `message.user` 广播给全部客户端，再广播 `turn.started`；本机发起的 prompt 由服务端帧接管回显，工作副本据此判定来源（`mac` / `pwa` / `cli` / `api` / `unknown`），配对设备名作为 `originLabel`。macOS 侧非本机来源的消息带 iphone 图标与「我 · 来自手机」标签，同一 `messageId` 幂等合并（`SessionStore.adoptExternalUserMessage`）。
+- **控制面命令**：补齐 `control` 命令族（`get_state`、`set_model` / `cycle_model`、`set_thinking_level` / `cycle_thinking_level`、`set_session_name`、`export_html`、`get_session_stats`）与对应广播帧 `session.state` / `session.renamed` / `session.exported`，Web 端 `protocol.ts` 同步并入 `ServerFrame`。
+- **Markdown 渲染与回复复制**（0.3.4）：对话区支持 Markdown（流式期间不做逐帧全量解析），回复正文提供复制按钮。
+
+### 修复
+
+- **会话从列表里消失**：会话扫描只认 `sessions/<slug>/<id>.jsonl` 的一种布局，其他布局的项目切回来就看不到会话。改为兼容 `sessions/<slug>/*.jsonl`，按 `id` 递归定位与读取转录；项目列表为空时保留已登记会话并自动恢复（`sessions.py`、`SessionStore`）。
+- **界面卡在「处理中」**：`flush` 与 `turn.ended` 改为同锁，避免迟到 delta 把客户端重新置为流式；客户端丢弃 `turn.ended` 之后的迟到增量，并拒绝无 `sessionId` 的转录回包覆盖当前会话。
+- 同项目重复选中不再 `reset` 视图（原实现每次点击都清空对话再重拉）。
+
+### 变更
+
+- `protocol/fixtures/messages.json` 按新 schema 重新生成（50 条），与 `bridge.schema.json` 保持一致。
+- 打包脚本 `deploy/make_app_bundle.sh` 默认 patch 自动 +0.0.1 并写回 `picore/picore/__init__.py`，`--version` 可手动覆盖且不写回。
+- **版本号收口**：`config.py` 的 `SERVER_VERSION` 不再硬编码，改为派生自 `__version__`；Swift 侧两处 `clientVersion` 合并为一个常量。新增 `scripts/check-version.mjs` 把「真源 ↔ 各派生落点」纳入门禁（`check-all.sh` 与 pre-commit 都会跑）。
+- CI：macOS runner 由已退役的 `macos-14` 迁到 `macos-15`；web job 的 Node 由 20 升到 22（jsdom 31 / undici 8 用到 Node 22 的 zlib 接口，Node 20 上 vitest 在收集阶段直接崩）。
+- e2e：`result` 与 `turn.ended` 的先后顺序按协议不保证，用例改为收到 `result` 再退出（CI 慢 CPU 上曾因两条通道交叉偶发失败）。
+- **文档对齐代码**：`docs/PI_RPC.md` 修掉两处会误导人的旧结论——§0 前提不再写「真实 pi 本机不可用、从未实测」（0.3.1 已用 pi 0.74 联调），§2.2 不再写「一轮结束只认 `agent_settled`、这是最高风险的未验证假设」（现已同时认 `agent_end`）；§1 命令表从 7 条补全到 20 条，事件表改成 ✅ 实测 / ⚠️ 仅 `fake_pi` 两档标注。`AGENTS.md` 与两份 README 的用例数改按实测（Python 342 passed + 4 skipped / macOS 81 / web 126），「已知缺口」段重写；`EVENT_TYPES` 补 `agent_end`。
 
 ## [0.3.1] - 2026-12-02
 

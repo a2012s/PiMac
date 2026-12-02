@@ -10,13 +10,13 @@
 
 | 项目 | 事实 |
 |---|---|
-| 真实 `pi` 二进制 | **本机不可用**：`which pi` → `pi NOT FOUND` |
-| 因此 | 本仓库全部 pi 交互结论，均来自 `picore/fake_pi/fake_pi.py`（423 行的 RPC 模拟器），**未对真实 pi 1.x 二进制做过一次实测** ；真机验证入口见 `picore/tests/test_real_pi.py`（`PIMAC_REAL_PI_BIN` 存在时才跑，默认 skip） |
+| 真实 `pi` 二进制 | **已联调过一次**：0.3.1 用本机 pi 0.74 跑通 `pi --mode rpc`，据此修正了就绪握手、`prompt`/`steer` 字段名、turn 收尾（`turn_end` → `agent_end`）与增量外形（`assistantMessageEvent.delta`）四处，见 `CHANGELOG.md` 的 0.3.1 条目。当前本机 `which pi` 为空（未安装或不在 PATH），日常开发仍以 `fake_pi` 为主；重跑真机回归见 `picore/tests/test_real_pi.py`（`PIMAC_REAL_PI_BIN` 存在时才跑，默认 skip）与 §6 |
+| 因此 | §1 / §2 用两档标注证据强度：**✅** = 真实 pi 0.74 实测结论；**⚠️** = 只有 `picore/fake_pi/fake_pi.py`（RPC 模拟器）一条证据链，真机未逐条核过。别把 ⚠️ 读成"已验证" |
 | 探测机制 | `Engine.pi_version()`（`picore/picore/app.py`）执行 `pi --version`，5s 超时，取首行；失败返回 `None`，`/health` 的 `piAvailable` 为 `false` |
 | 启动命令 | 固定 `pi --mode rpc`（`picore/picore/config.py`），`PI_BIN` 可覆盖；指向 `.py` 脚本时用当前解释器执行（`config.py`） |
 | 就绪判定 | 首条合法 JSON 行或 `agent_ready`；20s 未就绪 → `PI_SPAWN_FAILED`（`picore/picore/rpc/process.py` 模块注释、`process.py` `wait_ready`） |
 
-结论先说：**当前代码是"按 PRD 假设的 pi 协议"写的，不是"按实测的 pi 协议"写的**。真机接入前必须按 §6 逐项核对，任何一项对不上都会体现在命令/事件映射层。
+结论先说：**主链路（就绪握手、`prompt` / `steer` 字段名、流式增量外形、turn 收尾）已按真实 pi 0.74 实测修正**，不再是纯 PRD 假设；但命令与事件表里仍有大量 ⚠️ 项只有 `fake_pi` 一条证据链。换 pi 版本或首次接入其他机器时，按 §6 逐项核对，任何一项对不上都会体现在命令/事件映射层。
 
 ---
 
@@ -24,18 +24,28 @@
 
 七条命令 + 一条权限回传，全部在 `picore/picore/rpc/commands.py` 构造：
 
-| 命令 | 构造位置 | 调用点 | 期望 pi 回应 | 等待方式 | 状态 |
+| 命令 | 构造（`commands.py`） | 调用点（`supervisor.py`） | 期望 pi 回应 | 等待方式 | 状态 |
 |---|---|---|---|---|---|
-| `prompt` | `commands.py` `build_prompt` | `supervisor.py` `ProjectRuntime.prompt` | 无同步响应，靠事件流（`agent_start` … `agent_settled`） | `rpc.fire`（不等响应，`commands.py`） | fake_pi 已验证；真实 pi **未验证** |
-| `steer` | `commands.py` | `supervisor.py` | 同上，追加到进行中的 turn | `fire` | fake_pi 已验证；真实 pi **未验证** |
-| `abort` | `commands.py` | `supervisor.py` | 以 `agent_settled` 收尾 | `fire` | fake_pi 已验证；真实 pi **未验证** |
-| `get_messages` | `commands.py` | `supervisor.py` | 同步响应（`result` / `*_result`），内容含消息数组 | `rpc.request`（30s 超时，`commands.py`） | fake_pi 已验证；真实 pi **未验证** |
-| `new_session` | `commands.py` | `supervisor.py` | 同步响应，需能从响应里挖出 `sessionId` | `request` | fake_pi 已验证；真实 pi **未验证** |
-| `switch_session` | `commands.py`（带 `sessionId`） | `supervisor.py` | 同步响应 | `request` | fake_pi 已验证；真实 pi **未验证** |
-| `compact` | `commands.py` | `supervisor.py` | 同步响应 | `request` | fake_pi 已验证；真实 pi **未验证** |
-| `extension_ui_response` | `commands.py` `build_ui_response` | `supervisor.py` `deliver_permission` | 无同步响应 | `fire` | fake_pi 已验证；真实 pi **未验证** |
+| `get_state` | `build_get_state`（握手处内联同形帧，`rpc/process.py`） | `ProjectRuntime.get_state`、spawn 后握手 | 同步 `result`，证明进程活着 | `request`（握手帧由 `PiProcess` 内部消费） | ✅ pi 0.74 实测（0.3.1 修的就是这条：pi 启动后不主动吐帧） |
+| `prompt` | `build_prompt` | `ProjectRuntime.prompt` | 无同步响应，靠事件流（`agent_start` … `turn_end` → `agent_end`） | `rpc.fire` | ✅ pi 0.74 实测（字段名是 `message`，不是 `text`） |
+| `steer` | `build_steer` | `ProjectRuntime.steer` | 同上，追加到进行中的 turn | `fire` | ✅ pi 0.74 实测（同上字段名） |
+| `abort` | `build_abort` | `ProjectRuntime.abort` | 以 `turn_end` → `agent_end` 收尾 | `fire` | ⚠️ 仅 fake_pi（fake 以 `agent_settled` 收尾） |
+| `get_messages` | `build_get_messages` | `ProjectRuntime.get_messages` | 同步响应，内容含消息数组 | `request`（30s 超时） | ⚠️ 仅 fake_pi |
+| `new_session` | `build_new_session` | `ProjectRuntime.new_session` | 同步响应，需能从响应里挖出 `sessionId` | `request` | ⚠️ 仅 fake_pi |
+| `switch_session` | `build_switch_session` | `ProjectRuntime.switch_session` | 同步响应 | `request` | ⚠️ 仅 fake_pi |
+| `compact` | `build_compact` | `ProjectRuntime.compact` | 同步响应 | `request` | ⚠️ 仅 fake_pi |
+| `get_available_models` | `build_get_available_models` | `ProjectRuntime.available_models` | 同步响应，模型清单 | `request` | ⚠️ 仅 fake_pi |
+| `set_model` / `cycle_model` | `build_set_model` / `build_cycle_model` | `ProjectRuntime.set_model` / `cycle_model` | 同步响应 + `session.state` 广播 | `request` | ⚠️ 仅 fake_pi |
+| `set_thinking_level` / `cycle_thinking_level` | `build_set_thinking_level` / `build_cycle_thinking_level` | 同名方法 | 同步响应 + `session.state` 广播 | `request` | ⚠️ 仅 fake_pi |
+| `set_session_name` | `build_set_session_name` | `ProjectRuntime.set_session_name` | 同步响应 + `session.renamed` 广播 | `request` | ⚠️ 仅 fake_pi |
+| `export_html` | `build_export_html` | `ProjectRuntime.export_html` | 同步响应（导出路径） | `request` | ⚠️ 仅 fake_pi |
+| `get_session_stats` | `build_get_session_stats` | `ProjectRuntime.session_stats` | 同步响应（统计数字） | `request` | ⚠️ 仅 fake_pi |
+| `get_fork_messages` / `fork` / `clone` | 同名 `build_*` | `ProjectRuntime.fork_messages` / `fork` / `clone` | 同步响应 | `request` | ⚠️ 仅 fake_pi |
+| `extension_ui_response` | `build_ui_response` | `ProjectRuntime.deliver_permission` | 无同步响应 | `fire` | ⚠️ 仅 fake_pi |
 
-### 1.1 响应识别的兜底设计（因为没验证过）
+控制面命令（`get_available_models` 起到 `clone`）是 0.3.5 补的，macOS 会话菜单与设置页在用。它们的超时与错误码路径同其他 `request` 命令，没有单独的兜底分支。
+
+### 1.1 响应识别的兜底设计
 
 `is_response`（`commands.py`）不依赖 pi 的单一响应类型名，而是三条并列判据：
 
@@ -45,11 +55,11 @@
 
 并且 `type ∈ EVENT_TYPES`（`commands.py`）时一律**不算**响应，避免事件被误判成响应而提前唤醒等待者。`type == "error"` 且带 `id` 也算响应（`commands.py` 分支），使 `request` 能抛 `RPC_PARSE_ERROR` 而不是死等 30s。
 
-这条兜底正是"未验证"的补偿：只要 pi 的响应能被上面三条击中任意一条，配对就能工作。
+这条兜底是为"响应形状不保证"准备的：pi 0.74 的同步响应走第 1 条判据（`type == "result"`）即可命中；换版本、换命令时只要形状能被三条里任意一条击中，配对仍然成立。
 
-### 1.2 参数形态上的未验证点
+### 1.2 参数形态与真机核对点
 
-| 未验证项 | 当前实现 | 若真实 pi 不接受的降级 |
+| 核对项 | 当前实现 | 若 pi 不接受时的降级 |
 |---|---|---|
 | 图片字段名 | `images: [{mime, data, name?}]`（`commands.py` `prepare_images`） | 单张 >4MB 抛 `FILE_TOO_LARGE`；>2048px 只记 warning 不强缩（`commands.py`、`commands.py`）——若 pi 拒收大图，客户端先缩，服务端不兜底转码 |
 | 单轮并发 | `prompt` 时已有 turn → `AGENT_BUSY`（`supervisor.py`） | 不支持并行多轮；只能 `steer` 追加或 `abort` |
@@ -59,30 +69,32 @@
 
 ## 2. 事件核对表（pi → PiCore）
 
-`EVENT_TYPES`（`commands.py`）声明 11 个事件，实际消费情况：
+`EVENT_TYPES`（`commands.py`）声明 12 个事件（0.3.5 补了 `agent_end`），实际消费情况：
 
 | 事件 | 消费位置 | 转成 Bridge 消息 | 状态 |
 |---|---|---|---|
-| `agent_start` | `supervisor.py` | `event`（`event="agent_start"`），同时状态置 busy | fake_pi 已发过；真实 pi **未验证** |
-| `message_update` | `supervisor.py` → `events.extract_delta`（`events.py`） | `stream.delta`（合批后） | fake_pi 已发过；真实 pi **未验证** |
-| `tool_execution_start` / `_update` / `_end` | `supervisor.py`（`startswith("tool_execution")`） | `event`（`tool_execution_<phase>`，带 `toolCallId/name/args/result/error`） | fake_pi 已发过 start/end；**update 未验证** |
-| `extension_ui_request` | `supervisor.py` `_open_permission` | `ui.request`（四类 payload）或 `event(ui.unsupported)` | fake_pi 已发过（四型可强制） |
-| `session_created` | `supervisor.py` | `session.created` | fake_pi 已发过；真实 pi **未验证** |
-| `session_switched` | `supervisor.py` | `session.switched` | fake_pi 已发过；真实 pi **未验证** |
-| `agent_settled` | `supervisor.py` → `_finish_turn`（`supervisor.py`） | `turn.ended` | fake_pi 已发过；真实 pi **未验证** |
-| `message_start` / `message_end` | **未显式消费**，落到 `events.normalize_event`（`events.py`）兜底成 `event` | `event` | 仅兜底，真实 pi **未验证** |
+| `agent_start` | `supervisor.py` | `event`（`event="agent_start"`），同时状态置 busy | ✅ pi 0.74 实测（0.3.1 联调时观察到） |
+| `message_update` | `supervisor.py` → `events.extract_delta`（`events.py`） | `stream.delta`（合批后） | ✅ pi 0.74 实测（增量在 `assistantMessageEvent.delta`） |
+| `tool_execution_start` / `_update` / `_end` | `supervisor.py`（`startswith("tool_execution")`） | `event`（`tool_execution_<phase>`，带 `toolCallId/name/args/result/error`） | ⚠️ 仅 fake_pi（start/end 已发，中间 update 未覆盖） |
+| `extension_ui_request` | `supervisor.py` `_open_permission` | `ui.request`（四类 payload）或 `event(ui.unsupported)` | ⚠️ 仅 fake_pi（四型可强制） |
+| `session_created` | `supervisor.py` | `session.created` | ⚠️ 仅 fake_pi |
+| `session_switched` | `supervisor.py` | `session.switched` | ⚠️ 仅 fake_pi |
+| `agent_settled` / `agent_end` | `supervisor.py` `_handle_message` → `_finish_turn` | `turn.ended` | ✅ pi 0.74 实测：真机末尾是 `turn_end` → `agent_end`，**没有** `agent_settled`（那是 fake_pi 自造的），两者都认 |
+| `message_start` / `message_end` | `message_end` → `_publish_message_usage` + `normalize_event`；`message_start` 仍落兜底 | `usage.message` / `event` | ✅ `message_end` 的 usage 已按真机对齐（0.3.1）；`message_start` 仅兜底 |
 
-### 2.1 增量文本的提取假设
+### 2.1 增量文本的提取
 
-`extract_delta`（`events.py`）与 `DELTA_KIND_MAP`（`events.py`）假设：delta 的类型名可能是 `text_delta` / `text`（→ text）、`thinking_delta` / `thinking` / `reasoning`（→ thinking）、`tool_delta` / `tool`（→ tool）；messageId 缺失时用 `_message_id`（`events.py`）依次尝试 `messageId` / `message_id` / `id`。
+`extract_delta`（`events.py`）与 `DELTA_KIND_MAP`（`events.py`）：delta 类型名可能是 `text_delta` / `text`（→ text）、`thinking_delta` / `thinking` / `reasoning`（→ thinking）、`tool_delta` / `tool`（→ tool）。**真实 pi 0.74 的增量在 `assistantMessageEvent.delta`，不是顶层 `delta`**——这条是按真机实测补的（0.3.1）。messageId 缺失时 `_message_id`（`events.py`）依次尝试 `messageId` / `message_id` / `id`；真机事件不带 message id，改由 `_turn_scoped_message_id`（`supervisor.py`）按轮次生成 `<turnId>-assistant`，否则客户端按 messageId 记 seq 去重时，第二轮起会被整段误判为重复丢掉。
 
 - 若 pi 的增量类型名不在映射表：该条 `message_update` 被**丢弃**（`supervisor.py` `if delta is None: return`），前端表现为"这段没有流式输出，但 turn 会正常结束"。这是明确的降级行为，不是丢消息 bug。
 - 若 pi 一次性给整段而非增量：`stream` 仍会按 24ms/20 字符切片（`config.py`、`config.py`），seq 语义不受影响。
 
-### 2.2 turn 生命周期假设
+### 2.2 turn 生命周期
 
-- "一轮结束"只认 `agent_settled`（`supervisor.py`）。若 pi 不发该事件，turn 永不结束、`AGENT_BUSY` 会锁死后续 `prompt`，客户端只能 `abort`。这是**最高风险的未验证假设**，接入真机时优先核对。
-- `abort` 不发 `agent_settled` 时同样只能依赖 `abort` 分支自身的状态处理。
+- 一轮结束认 `agent_settled` **或** `agent_end`（`supervisor.py` `_handle_message`）。fake_pi 发前者；真实 pi 0.74 的末尾是 `turn_end` → `agent_end`，**没有** `agent_settled`，只认前者会让真机上的 turn 永远停在 busy、`AGENT_BUSY` 锁死后续 `prompt`——0.3.1 修的就是这条。
+- `agent_end` 带整份 messages，顺手算出会话级累计用量（`_publish_session_usage`，口径同 pi footer）。
+- `turn_end` 本身不单独消费，落到 `normalize_event` 兜底成 `event` 帧，前端忽略，不影响收尾。
+- `abort` 之后同样以 `turn_end` → `agent_end` 收尾；两者都没来则依赖 `abort` 分支自身的状态处理。
 
 ---
 
@@ -91,7 +103,7 @@
 | # | 依赖的 FR / 能力 | 用到的 pi 能力 | 未验证点 | 当前降级 / 兜底 |
 |---|---|---|---|---|
 | 1 | FR-201 流式对话 | `message_update` 增量 | 增量字段名、增量粒度 | 类型名不匹配则该帧丢弃；整段也可被切片；`stream.ring_size`=8192 支持补发 |
-| 2 | FR-202 中止 | `abort` + `agent_settled` | `abort` 后是否必发 `agent_settled` | 未发则 UI 停在"运行中"，用户可再次 abort；服务端不伪造 `turn.ended`（避免假结束） |
+| 2 | FR-202 中止 | `abort` + `turn_end` / `agent_end` | `abort` 后是否必发收尾事件（真机已认出 `agent_end`，但 abort 路径未专门压测） | 未发则 UI 停在"运行中"，用户可再次 abort；服务端不伪造 `turn.ended`（避免假结束） |
 | 3 | FR-301 会话切换 | `new_session` / `switch_session` 同步响应 | 响应结构、`sessionId` 字段名 | `_extract_session_id` 多键兜底（`supervisor.py`）；取不到就沿用旧值 |
 | 4 | FR-302 历史消息 | `get_messages` | 返回体结构（消息数组位置） | 原样透传给客户端 `messages.result`，不在服务端重组；前端按 schema 宽松解析 |
 | 5 | FR-303 压缩 | `compact` | 是否存在该命令、响应形态 | 命令照发；若 pi 返回 `error`，`request` 抛 `RPC_PARSE_ERROR` 并把 pi 的错误文本透出 |
@@ -109,33 +121,34 @@
 
 ## 4. fake_pi 覆盖范围
 
-`picore/fake_pi/fake_pi.py`（423 行）是当前**唯一的 pi 替身**，pytest 通过 `picore/tests/conftest.py` 的 `PI_BIN` 指向它（`conftest.py` 中 `monkeypatch.setenv("PI_BIN", fake_pi_path())`）。
+`picore/fake_pi/fake_pi.py` 是当前**唯一的 pi 替身**（行数随改动变化，别在文档里写死），pytest 通过 `picore/tests/conftest.py` 的 `PI_BIN` 指向它（`conftest.py` 中 `monkeypatch.setenv("PI_BIN", fake_pi_path())`）。
 
 ### 4.1 已覆盖的命令与事件
 
 | 类别 | 覆盖内容 |
 |---|---|
-| 命令 | `prompt`（`fake_pi.py`）、`steer`（`:188`）、`abort`（`:198`）、`get_messages`（`:203`）、`new_session`（`:206`）、`switch_session`（`:214`）、`compact`（`:225`）、`extension_ui_response`（`:228`） |
-| 事件 | `agent_start`、`message_update`（逐片）、`tool_execution_start/end`、`extension_ui_request`、`session_created`、`session_switched`、`agent_settled` |
-| 对话框 | 四类可强制：`FAKE_PI_UI_METHOD=select\|confirm\|input\|editor`（`fake_pi.py`、分支 `:371`） |
-| 会话落盘 | `FAKE_PI_SESSION_DIR`（`:15`），默认 `<cwd>/.fake-pi-sessions`，写 `.jsonl`（`:251`） |
-| 版本 | `FAKE_PI_VERSION`（`:23`），默认 `fake-pi 1.0.0 (pi --mode rpc emulator)`（`:43`） |
+| 命令 | 已覆盖全部 20 条：`prompt`、`steer`、`abort`、`get_messages`、`new_session`、`switch_session`、`compact`、`get_state`、`get_available_models`、`set_model`、`cycle_model`、`set_thinking_level`、`cycle_thinking_level`、`set_session_name`、`export_html`、`get_session_stats`、`get_fork_messages`、`fork`、`clone`、`extension_ui_response` |
+| 事件 | `agent_start`、`message_update`（逐片）、`tool_execution_start/end`、`extension_ui_request`、`session_created`、`session_switched`、`agent_settled`。**注意**：真实 pi 的收尾是 `turn_end` → `agent_end`，fake 用 `agent_settled` 模拟，服务端两种都认（§2.2） |
+| 对话框 | 四类可强制：`FAKE_PI_UI_METHOD=select\|confirm\|input\|editor`（`fake_pi.py`） |
+| 会话落盘 | `FAKE_PI_SESSION_DIR`，默认 `<cwd>/.fake-pi-sessions`，写 `.jsonl` |
+| 版本 | `FAKE_PI_VERSION`，默认 `fake-pi 1.0.0 (pi --mode rpc emulator)` |
 
 ### 4.2 故障注入（`FAKE_PI_MODE`）
 
 | 模式 | 行为 | 用于验证 |
 |---|---|---|
 | `normal` | 正常跑完一轮 | 主链路、e2e |
-| `crash` | 就绪前退出（`:145`） | `PI_SPAWN_FAILED` / `PI_CRASHED` 与重连提示 |
-| `no_ready` | 保持沉默不就绪（`:162`） | 20s 就绪超时 |
-| `garbage` | 输出非 JSON 行（`:148`） | `RPC_PARSE_ERROR` 与日志降噪 |
-| `exit_mid_turn` | 收到 prompt 后中途崩（`:343`） | turn 中断、`turn.ended(status=error)` |
-| `flood` | 大量帧冲击（`:308`） | 发送队列背压（`ClientConnection` maxsize=2048） |
-| `hang_turn` | 永不 settle（`:288`） | `AGENT_BUSY`、客户端静默看门狗、`abort` 路径 |
+| `crash` | 就绪前退出 | `PI_SPAWN_FAILED` / `PI_CRASHED` 与重连提示 |
+| `no_ready` | 保持沉默不就绪 | 20s 就绪超时 |
+| `garbage` | 输出非 JSON 行 | `RPC_PARSE_ERROR` 与日志降噪 |
+| `exit_mid_turn` | 收到 prompt 后中途崩 | turn 中断、`turn.ended(status=error)` |
+| `flood` | 大量帧冲击 | 发送队列背压（`ClientConnection` maxsize=2048） |
+| `hang_turn` | 永不 settle | `AGENT_BUSY`、客户端静默看门狗、`abort` 路径 |
 
 ### 4.3 fake_pi 未覆盖（因此完全无验证）
 
 - `tool_execution_update`（中间更新帧）；
+- `turn_end`（真实 pi 有，fake 不发，直接跳到 `agent_settled`）；
 - `message_start` / `message_end`（只有 `message_update`）；
 - 真实 pi 的错误响应结构（fake 的错误体是自造的）；
 - 图片输入的真实处理（fake 只回显数量）；
@@ -155,18 +168,18 @@
 
 ---
 
-## 6. 真机接入前的核对清单
+## 6. 换真实 pi 时的核对清单
 
-拿到真实 `pi` 1.x 后，按下面顺序核对，每步都有明确的"通过判据"，任何一条失败就在 §1/§2 表里把对应项标为"已证伪"并调整映射层：
+拿到真实 `pi`（已实测版本：0.74）后，按下面顺序核对，每步都有明确的"通过判据"，任何一条失败就在 §1/§2 表里把对应项标为"已证伪"并调整映射层：
 
 1. `pi --version` 首行可解析 → `GET /health` 的 `piVersion` 非 `null`。
 2. `pi --mode rpc` 启动后 20s 内输出首条合法 JSON 行 → `POST /projects` 后首轮对话不报 `PI_SPAWN_FAILED`。
-3. 发 `prompt` 后依次收到 `agent_start` → 若干 `message_update` → `agent_settled` → 前端流式文本连续、`turn.ended` 出现。
+3. 发 `prompt` 后依次收到 `agent_start` → 若干 `message_update` → `turn_end` → `agent_end`（fake_pi 走到的是 `agent_settled`）→ 前端流式文本连续、`turn.ended` 出现。
 4. 核对 `message_update` 的增量字段名是否落在 `DELTA_KIND_MAP`（`events.py`）内；不在就补映射，并同步 `protocol/bridge.schema.json`。
 5. 发 `get_messages` / `new_session` / `switch_session` / `compact`，确认响应能被 `is_response`（`commands.py`）识别且 30s 内返回。
 6. 触发一次权限询问，确认四类 kind 都能归一化（`events.py`），且回答后 pi 能继续执行。
 7. 检查 `<sessions_root>/*.jsonl` 真实格式与 `picore/picore/sessions.py` 的读取假设是否一致。
-8. 全部通过后，把本文件 §1、§2 的"未验证"逐项改为"已验证（pi x.y.z）"。
+8. 全部通过后，把本文件 §1、§2 里仍是 ⚠️ 的项逐个改成 ✅ 并注明 pi 版本；升级 pi 大版本后重跑一遍。
 
 ---
 

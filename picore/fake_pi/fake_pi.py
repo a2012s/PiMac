@@ -84,6 +84,17 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _message_text(record: dict[str, Any]) -> str:
+    """条目里的可见文本（消息取 content，非消息取 type 名）。"""
+    content = record.get("content")
+    if isinstance(content, str):
+        return content[:400]
+    if isinstance(content, list):
+        chunks = [str(part.get("text") or "") for part in content if isinstance(part, dict) and part.get("type") == "text"]
+        return " ".join(chunks)[:400]
+    return str(record.get("type") or "")
+
+
 class FakePi:
     def __init__(self, *, session_dir: Path) -> None:
         self.session_dir = session_dir
@@ -103,6 +114,9 @@ class FakePi:
         self._busy = False
         self.session_id = uuid.uuid4().hex
         self.messages: list[dict[str, Any]] = []
+        # 条目树指针：真实 pi 的 .jsonl 每行带 id/parentId，fake 也照此落盘，
+        # 这样 PiCore 的 read_tree / fork / clone 才有可验证的输入。
+        self._last_entry_id: str | None = None
         self.turn_thread: threading.Thread | None = None
         # 控制面状态：与真实 pi 的 get_state / set_* 行为保持一致的最小实现
         self.session_name: str | None = None
@@ -131,13 +145,25 @@ class FakePi:
         return self.session_dir / f"{self.session_id}.jsonl"
 
     def _append_session(self, record: dict[str, Any]) -> None:
+        self._write_records(self._session_path(), [record])
+
+    def _write_records(self, path: Path, records: list[dict[str, Any]]) -> None:
+        """按真实 pi 的形状落盘：头行无 id，其余行补 ``id`` / ``parentId``。"""
         try:
-            with self._session_path().open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as handle:
+                for record in records:
+                    if record.get("type") != "session" and not record.get("id"):
+                        record["id"] = uuid.uuid4().hex[:8]
+                        record["parentId"] = self._last_entry_id
+                    handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    if record.get("type") != "session":
+                        self._last_entry_id = record["id"]
         except OSError as exc:  # 落盘失败不影响协议流，仅告警
             self.log(f"session write failed: {exc}")
 
     def _init_session(self, *, title: str | None = None) -> None:
+        self._last_entry_id = None
         self._append_session(
             {
                 "type": "session",
@@ -216,6 +242,7 @@ class FakePi:
             with self._lock:
                 self.session_id = uuid.uuid4().hex
                 self.messages = []
+                self._last_entry_id = None
             self._init_session()
             self.send({"type": "session_created", "sessionId": self.session_id})
             self._reply(request_id, {"sessionId": self.session_id})
@@ -228,6 +255,7 @@ class FakePi:
             with self._lock:
                 self.session_id = session_id
                 self.messages = self._load_session(session_id)
+                self._last_entry_id = self._last_entry_of(session_id)
             self.send({"type": "session_switched", "sessionId": session_id})
             self._reply(request_id, {"sessionId": session_id, "messages": list(self.messages)})
             return None
@@ -324,6 +352,44 @@ class FakePi:
                 },
             )
             return None
+        if msg_type == "get_fork_messages":
+            self._reply_response(request_id, "get_fork_messages", {"messages": self._fork_messages()})
+            return None
+        if msg_type in {"fork", "clone"}:
+            entry_id = str(message.get("entryId") or "")
+            records = self._session_records(self.session_id)
+            if msg_type == "fork":
+                if not entry_id:
+                    self._reply_error(request_id, "entryId 缺失", code="BAD_REQUEST")
+                    return None
+                selected = self._chain_upto(records, entry_id)
+                if selected is None:
+                    self._reply_error(request_id, "entry 不存在", code="BAD_REQUEST")
+                    return None
+            else:
+                selected = [item for item in records if item.get("type") != "session"]
+                if not selected:
+                    self._reply_error(request_id, "Cannot clone session: no current entry selected", code="BAD_REQUEST")
+                    return None
+            new_id = uuid.uuid4().hex
+            with self._lock:
+                previous_leaf = self._last_entry_id
+                self._last_entry_id = None
+                header = {"type": "session", "sessionId": new_id, "cwd": os.getcwd(), "createdAt": time.time()}
+                self._write_records(self.session_dir / f"{new_id}.jsonl", [header] + selected)
+                self.session_id = new_id
+                self.messages = [item for item in selected if item.get("type") == "message"]
+                text = ""
+                if msg_type == "fork":
+                    text = _message_text(next((i for i in selected if i.get("id") == entry_id), {}))
+                self.log(f"{msg_type}: {previous_leaf} -> {self._last_entry_id}")
+            self.send({"type": "session_created", "sessionId": self.session_id})
+            self._reply_response(
+                request_id,
+                msg_type,
+                {"cancelled": False, "text": text} if msg_type == "fork" else {"cancelled": False},
+            )
+            return None
         if msg_type == "extension_ui_response":
             permission_id = str(message.get("permissionId") or message.get("id") or "")
             return self._on_ui_response(permission_id, message)
@@ -334,6 +400,59 @@ class FakePi:
         return None
 
     # ---- 会话读取 -------------------------------------------------------
+    def _session_records(self, session_id: str) -> list[dict[str, Any]]:
+        """整份会话文件的原始行（含头行与所有条目）。"""
+        path = self.session_dir / f"{session_id}.jsonl"
+        if not path.exists():
+            return []
+        records: list[dict[str, Any]] = []
+        try:
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(record, dict):
+                    records.append(record)
+        except OSError:
+            return []
+        return records
+
+    def _last_entry_of(self, session_id: str) -> str | None:
+        for record in reversed(self._session_records(session_id)):
+            if record.get("type") != "session" and record.get("id"):
+                return str(record["id"])
+        return None
+
+    def _chain_upto(self, records: list[dict[str, Any]], entry_id: str) -> list[dict[str, Any]] | None:
+        """从根到 ``entry_id`` 的祖先链（含自身），按文件顺序返回。"""
+        entries = [item for item in records if item.get("type") != "session"]
+        by_id = {str(item.get("id")): item for item in entries}
+        if entry_id not in by_id:
+            return None
+        chain_ids: list[str] = []
+        cursor: str | None = entry_id
+        seen: set[str] = set()
+        while cursor and cursor in by_id and cursor not in seen:
+            seen.add(cursor)
+            chain_ids.append(cursor)
+            parent = by_id[cursor].get("parentId")
+            cursor = str(parent) if parent else None
+        wanted = set(chain_ids)
+        return [item for item in entries if str(item.get("id")) in wanted]
+
+    def _fork_messages(self) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        for record in self._session_records(self.session_id):
+            if record.get("type") != "message":
+                continue
+            if str(record.get("role") or "") != "user":
+                continue
+            items.append({"entryId": str(record.get("id") or ""), "text": _message_text(record)})
+        return items
+
     def _load_session(self, session_id: str) -> list[dict[str, Any]]:
         path = self.session_dir / f"{session_id}.jsonl"
         if not path.exists():

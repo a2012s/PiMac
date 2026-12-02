@@ -259,16 +259,19 @@ def test_prompt_streams_deltas_and_ends_turn(
                 continue
             if msg_type == "result" and message.get("action") == "prompt":
                 result = message
-                continue
-            if msg_type == "turn.ended":
+            elif msg_type == "turn.ended":
                 ended = message
-                # result 与 turn.ended 的先后取决于两条投递通道的调度：回执走当前连接
-                # 直写，事件走广播队列。fake_pi 近乎瞬时完成时两者会交叉（CI 的慢 CPU
-                # 上就曾把 result 排到 turn.ended 之后）。协议只保证 result 是对 prompt
-                # 的应答，不保证先于 turn.ended，所以拿到 result 才退出。
-                if result is not None:
-                    break
+            else:
                 continue
+            # result 与 turn.ended 的先后取决于两条投递通道的调度：回执走当前连接直写，
+            # 事件走广播队列。fake_pi 近乎瞬时完成时两者会交叉（CI 的慢 CPU 上就曾把
+            # result 排到 turn.ended 之后）。协议只保证 result 是对 prompt 的应答，不保证
+            # 先后顺序，所以两个分支都必须走同一条退出判断：只让 turn.ended 分支检查
+            # result、result 分支不检查 ended，一旦顺序是 turn.ended → result，先到的
+            # 那帧赋完值就 continue 过去，等 result 到时又没人 break，只能一路卡到
+            # receive_text() 的 30s 超时。
+            if result is not None and ended is not None:
+                break
 
     assert result is not None, f"未收到 prompt 的 result 回执（已收到帧：{seen}）"
     turn_id = result["turnId"]

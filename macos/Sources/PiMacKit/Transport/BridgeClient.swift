@@ -25,7 +25,7 @@ public actor BridgeClient {
             url: URL,
             token: String,
             clientKind: String = "mac",
-            clientVersion: String = "0.3.0",
+            clientVersion: String = BridgeConfiguration.clientVersion,
             protocolVersion: String = "1.0",
             deviceId: String = "mac-unknown",
             capabilities: [String: Bool] = ["session": true, "turn": true, "stream": true, "ui": true, "fs": true],

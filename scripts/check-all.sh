@@ -29,6 +29,7 @@ if [ ! -x picore/.venv/bin/python ]; then
   rc=1
 fi
 
+step "版本号一致性（真源 picore/__init__.py）" node scripts/check-version.mjs
 step "架构约束（strict，无基线兜底）" node scripts/check-arch.mjs --strict
 # 协议样例必须与 protocol/bridge.schema.json 同步：三端契约测试都读这份文件，
 # 漂移了就得重生成，否则三端会一起"绿着错"

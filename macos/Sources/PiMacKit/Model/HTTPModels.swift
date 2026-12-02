@@ -276,3 +276,72 @@ public struct GitDiffPayload: Decodable, Sendable {
     public let lineCount: Int?
     public let diff: String?
 }
+
+// MARK: - 会话操作（侧栏右键菜单一期）
+
+/// 重命名结果（`POST /api/sessions/{id}/rename`）。
+public struct SessionRenameResult: Decodable, Sendable {
+    public let sessionId: String?
+    public let name: String?
+}
+
+/// 导出结果（`POST /api/sessions/{id}/export`）。`path` 为空表示由 pi 决定落点。
+public struct SessionExportResult: Decodable, Sendable {
+    public let path: String?
+}
+
+/// 会话统计（`GET /api/sessions/{id}/stats` 的内层 `stats`）。
+public struct SessionStats: Decodable, Sendable, Equatable {
+    public let sessionId: String?
+    public let messageCount: Int?
+    public let turns: Int?
+    public let tokensIn: Int?
+    public let tokensOut: Int?
+
+    public var totalTokens: Int { (tokensIn ?? 0) + (tokensOut ?? 0) }
+}
+
+public struct SessionStatsResult: Decodable, Sendable {
+    public let stats: SessionStats?
+}
+
+/// fork / clone 的返回：两者都会在 PiCore 侧换到新会话。
+public struct SessionBranchResult: Decodable, Sendable {
+    public let sessionId: String?
+    public let cancelled: Bool?
+    public let text: String?
+}
+
+/// 会话条目树节点（`GET /api/sessions/{id}/tree`）。
+public struct SessionTreeNode: Decodable, Sendable, Identifiable, Equatable {
+    public let entryId: String
+    public let parentId: String?
+    public let type: String?
+    public let timestamp: Double?
+    public let role: String?
+    public let preview: String?
+    public let isLeaf: Bool?
+
+    public var id: String { entryId }
+
+    /// fork 的候选起点：只有用户消息能作为分叉点。
+    public var isForkCandidate: Bool { role == "user" }
+}
+
+public struct SessionTreePayload: Decodable, Sendable {
+    public let sessionId: String?
+    public let path: String?
+    public let title: String?
+    public let cwd: String?
+    public let leafId: String?
+    public let count: Int?
+    public let nodes: [SessionTreeNode]?
+}
+
+/// 删除结果：服务端是「移入回收站」而非物理删除。
+public struct SessionDeleteResult: Decodable, Sendable {
+    public let sessionId: String?
+    public let trashed: Bool?
+    public let trashPath: String?
+    public let originalPath: String?
+}

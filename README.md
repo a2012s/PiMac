@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS%2014%2B-lightgrey.svg)](./macos/Package.swift)
 [![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](./picore/pyproject.toml)
-[![Version](https://img.shields.io/badge/version-0.3.0-blue.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.3.5-blue.svg)](./CHANGELOG.md)
 
 [English](./README.en.md) | 简体中文
 
@@ -98,10 +98,10 @@
 四条真实验收命令，均在仓库根目录下执行：
 
 ```bash
-# 1) Python 核心（267 个用例：263 通过 + 4 跳过；跳过的 4 个是需要真 pi 的 test_real_pi）
+# 1) Python 核心（349 个用例：345 通过 + 4 跳过；跳过的 4 个是需要真 pi 的 test_real_pi）
 cd picore && .venv/bin/python -m pytest -p no:cacheprovider
 
-# 2) macOS 客户端（54 个用例）
+# 2) macOS 客户端（81 个用例）
 cd macos && swift test
 
 # 3) Web 单测（9 个测试文件、126 个用例）
@@ -116,7 +116,7 @@ cd web && PATH=/opt/homebrew/bin:$PATH node scripts/e2e-smoke.mjs
 - 三端一起跑：`bash scripts/check-all.sh`，依次是架构约束（`check-arch.mjs --strict`）→ 协议样例未漂移（`gen-protocol-fixtures.mjs --check`）→ 文档引用（`check-doc-refs.mjs --self-test`，含 32 份文档、82 处符号引用）→ 基线只减不增（`check-baseline-growth.mjs`）→ 重复代码报告（`check-dup.mjs --report-only`）→ semgrep 安全规则（只拦 ERROR 级；未安装 semgrep 时该步 rc=1）→ pytest → `swift build` + `swift test` → `tsc --noEmit` → `vitest run` → 覆盖率基线（`web/scripts/coverage-baseline.mjs`）。
 - 打包 `PiMac.app`：`bash deploy/make_app_bundle.sh`（组装 + `plutil -lint` + ad-hoc 签名，末尾打印绝对路径），细节见 §5.3。
 - Web 冒烟可单跑场景：`node scripts/e2e-smoke.mjs --only pair` / `--only reconnect` / `--only readonly` / `--only rw`；工作目录默认 `${TMPDIR}/pimac-web-e2e`，产物默认 `${WORK}/artifacts`。
-- 最近一次实测（2026-12-01）：pytest `263 passed, 4 skipped`；`swift test` `Executed 54 tests, 0 failures`；`vitest run` `126 passed (9 files)`；`bash scripts/check-all.sh` 全绿。
+- 最近一次实测（2026-12-02）：pytest `345 passed, 4 skipped`；`swift test` `Executed 81 tests, 0 failures`；`vitest run` `126 passed (9 files)`；`bash scripts/check-all.sh` 全绿（含版本号门禁 `check-version.mjs`）。
 
 ---
 

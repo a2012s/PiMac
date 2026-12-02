@@ -366,3 +366,103 @@ class SessionStore:
             "count": len(messages),
             "messages": messages[-limit:],
         }
+
+    # ---- 条目树（/tree）-------------------------------------------------
+    def read_tree(self, session_id: str) -> dict[str, Any]:
+        """把会话 ``.jsonl`` 还原成条目树：每行是 ``{id, parentId, type, ...}``。
+
+        pi 不通过 RPC 暴露树结构（``get_messages`` 只回扁平消息），因此这里直接读盘。
+        只读、不改文件；父节点缺失的条目按根节点处理（旧文件或损坏行不会让整棵树报错）。
+        """
+        path = self.session_path(session_id)
+        if not path.exists():
+            raise PimacError(ErrorCode.SESSION_NOT_FOUND, "会话文件不存在。")
+        nodes: list[dict[str, Any]] = []
+        meta: dict[str, Any] = {}
+        leaf_id: str | None = None
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    payload = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                entry_id = payload.get("id")
+                if not entry_id:
+                    # 头行（type=session）没有 id，只贡献元信息。
+                    for key in ("title", "name", "cwd", "createdAt", "sessionId"):
+                        if key in payload and key not in meta and payload.get(key):
+                            meta[key] = payload[key]
+                    continue
+                entry_id = str(entry_id)
+                nodes.append(
+                    {
+                        "entryId": entry_id,
+                        "parentId": (str(payload["parentId"]) if payload.get("parentId") else None),
+                        "type": str(payload.get("type") or "unknown"),
+                        "timestamp": payload.get("timestamp"),
+                        "role": _entry_role(payload),
+                        "preview": _entry_preview(payload),
+                        "isLeaf": False,
+                    }
+                )
+                leaf_id = entry_id
+        for node in nodes:
+            if node["entryId"] == leaf_id:
+                node["isLeaf"] = True
+        return {
+            "sessionId": session_id,
+            "path": str(path),
+            "title": str(meta.get("title") or meta.get("name") or ""),
+            "cwd": str(meta.get("cwd") or "") or None,
+            "leafId": leaf_id,
+            "count": len(nodes),
+            "nodes": nodes,
+        }
+
+
+def _entry_role(payload: dict[str, Any]) -> str | None:
+    """条目所属角色：``message`` 取 message.role，其余条目按 type 归类。
+
+    真实 pi 把消息体嵌在 ``message`` 里（``{"type":"message","message":{"role":...}}``），
+    但历史文件和替身也可能把 ``role`` 平铺在顶层，两种都要认。
+    """
+    message = payload.get("message")
+    for source in (message, payload):
+        if isinstance(source, dict):
+            role = source.get("role")
+            if isinstance(role, str) and role:
+                return role
+    entry_type = str(payload.get("type") or "")
+    return entry_type or None
+
+
+def _entry_preview(payload: dict[str, Any], limit: int = 160) -> str:
+    """给树视图用的一行摘要：消息取文本，非消息条目取关键字段。"""
+    entry_type = str(payload.get("type") or "")
+    if entry_type != "message":
+        parts: list[str] = []
+        for key in ("provider", "modelId", "thinkingLevel", "name", "summary"):
+            value = payload.get(key)
+            if value:
+                parts.append(str(value))
+        return " · ".join(parts)[:limit]
+    message = payload.get("message")
+    if not isinstance(message, dict):
+        # 平铺格式：role/content 直接挂在条目上
+        message = payload
+    content = message.get("content")
+    text = ""
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, list):
+        chunks: list[str] = []
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "text":
+                chunks.append(str(part.get("text") or ""))
+        text = " ".join(chunks)
+    return " ".join(text.split())[:limit]

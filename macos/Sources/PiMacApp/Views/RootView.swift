@@ -43,6 +43,15 @@ struct RootView: View {
 struct SidebarView: View {
     @EnvironmentObject private var model: AppModel
 
+    // 会话右键菜单的弹窗状态都放在这一层：菜单项本身只负责置位。
+    @State private var renameTarget: SessionSummary?
+    @State private var renameDraft = ""
+    @State private var statsTarget: SessionStatsPayload?
+    @State private var forkTarget: SessionSummary?
+    @State private var forkCandidates: [SessionTreeNode] = []
+    @State private var isLoadingForkCandidates = false
+    @State private var deleteTarget: SessionSummary?
+
     var body: some View {
         List(selection: $model.sidebarSelection) {
             if let bootstrapError = model.bootstrapError {
@@ -67,6 +76,7 @@ struct SidebarView: View {
                 ForEach(model.workspace.sessions) { session in
                     SessionRow(session: session, selected: session.sessionId == model.sessions.sessionId)
                         .tag("session:\(session.sessionId)")
+                        .contextMenu { sessionMenu(for: session) }
                 }
                 if model.workspace.sessions.isEmpty {
                     Text("当前项目暂无历史会话")
@@ -76,6 +86,48 @@ struct SidebarView: View {
             }
         }
         .listStyle(.sidebar)
+        .sheet(item: $renameTarget) { session in
+            SessionRenameSheet(
+                session: session,
+                draft: renameDraft,
+                onCancel: { renameTarget = nil },
+                onCommit: { name in
+                    renameTarget = nil
+                    Task { _ = await model.renameSession(session, to: name) }
+                }
+            )
+        }
+        .sheet(item: $statsTarget) { payload in
+            SessionStatsSheet(payload: payload) { statsTarget = nil }
+        }
+        .sheet(item: $forkTarget) { session in
+            SessionForkSheet(
+                session: session,
+                candidates: forkCandidates,
+                isLoading: isLoadingForkCandidates,
+                onCancel: { forkTarget = nil },
+                onPick: { entryId in
+                    forkTarget = nil
+                    Task { _ = await model.forkSession(session, at: entryId) }
+                }
+            )
+        }
+        .alert(
+            "删除会话？",
+            isPresented: Binding(
+                get: { deleteTarget != nil },
+                set: { if !$0 { deleteTarget = nil } }
+            ),
+            presenting: deleteTarget
+        ) { session in
+            Button("移到回收站", role: .destructive) {
+                deleteTarget = nil
+                Task { await model.deleteSession(session) }
+            }
+            Button("取消", role: .cancel) { deleteTarget = nil }
+        } message: { session in
+            Text("「\(session.displayTitle)」会被移入回收站（不会立刻从磁盘抹掉），可在 PiCore 的会话回收站里恢复或清理。")
+        }
         .onChange(of: model.sidebarSelection) { _, newValue in
             guard let newValue else { return }
             if newValue.hasPrefix("project:") {
@@ -130,6 +182,117 @@ struct SidebarView: View {
             .padding(.bottom, 10)
             .background(.thinMaterial)
         }
+    }
+
+    // MARK: - 会话右键菜单（一期）
+
+    @ViewBuilder
+    private func sessionMenu(for session: SessionSummary) -> some View {
+        // 除了「切换 / 复制 / Finder / 删除」，其余操作 PiCore 只认当前打开的会话，
+        // 这里提前置灰并在菜单里给出原因，避免用户点了才吃到 SESSION_FILE_LOCKED。
+        let isActive = session.sessionId == model.currentSessionId
+        let draft = model.workspace.isSessionActionBusy
+
+        Button("切换到该会话") {
+            model.sidebarSelection = "session:\(session.sessionId)"
+            Task { await model.openSession(session) }
+        }
+        .disabled(isActive || draft)
+
+        Divider()
+
+        Button("重命名…") {
+            renameDraft = session.displayTitle
+            renameTarget = session
+        }
+        .disabled(!isActive || draft)
+        .help(isActive ? "修改当前会话名称" : "先切换到该会话")
+
+        // 分享＝导出到本机自己发出去（微信 / 邮件 / 内网盘）。不上传任何第三方中继，
+        // 与 IMPLEMENTATION_PLAN「/share 不纳入 v0.1 命令面板」一致。
+        Button("导出为 HTML…") {
+            Task {
+                if let path = await model.exportSession(session) {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+                }
+            }
+        }
+        .disabled(!isActive || draft)
+        .help(isActive ? "导出到本机，自行通过微信 / 邮件发送" : "先切换到该会话")
+
+        Button("压缩上下文…") {
+            Task { await model.compactSession() }
+        }
+        .disabled(!isActive || draft)
+        .help(isActive ? "与 CLI 的 /compact 等价" : "先切换到该会话")
+
+        Button("查看会话统计…") {
+            Task {
+                if let stats = await model.sessionStats(session) {
+                    statsTarget = SessionStatsPayload(session: session, stats: stats)
+                }
+            }
+        }
+        .disabled(!isActive || draft)
+        .help(isActive ? "查看消息数、轮次与 token 用量" : "先切换到该会话")
+
+        Divider()
+
+        // 分叉要先读条目树选起点，所以这一项点开后才去拉 candidates。
+        Button("分叉出新会话…") {
+            forkCandidates = []
+            forkTarget = session
+            isLoadingForkCandidates = true
+            Task {
+                forkCandidates = await model.forkCandidates(for: session)
+                isLoadingForkCandidates = false
+            }
+        }
+        .disabled(!isActive || draft)
+        .help(isActive ? "从某条历史消息处分叉" : "先切换到该会话")
+
+        Button("克隆会话") {
+            Task { _ = await model.cloneSession(session) }
+        }
+        .disabled(!isActive || draft)
+        .help(isActive ? "复制整段会话为新会话" : "先切换到该会话")
+
+        Divider()
+
+        Button("复制会话 ID") {
+            copyToPasteboard(session.sessionId)
+        }
+
+        Button("复制会话文件路径") {
+            copyToPasteboard(session.path)
+        }
+
+        Button("在 Finder 中显示") {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: session.path)])
+        }
+
+        Divider()
+
+        Button("移到回收站…", role: .destructive) {
+            deleteTarget = session
+        }
+        // 删除当前打开的会话会被 PiCore 拒绝，菜单层直接禁掉。
+        .disabled(isActive || draft)
+        .help(isActive ? "先切换到其他会话再删除" : "移入回收站，可恢复")
+
+        if !isActive {
+            Divider()
+            Text("灰显项需先切换到该会话")
+        }
+        if draft {
+            Text("上一个会话操作还在进行中…")
+        }
+    }
+
+    private func copyToPasteboard(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        model.toast = "已复制"
     }
 
     private var connectionColor: Color {

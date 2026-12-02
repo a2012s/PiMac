@@ -16,11 +16,14 @@
 7. **路径校验在服务端**：前端只做辅助，`realpath` + 项目根前缀判定必须在 PiCore。
 8. **配置写入走原子替换 + `.bak`**：直接覆盖 `state.json` 或 `~/.pi/agent/settings.json` 属于 bug。
 9. **venv 只能用系统解释器建**：`picore/.venv` 曾软链到 agent 运行时的版本化目录（10508），运行时升级后整个目录消失，pytest 直接报 `No such file or directory`。重建用 `cd picore && /opt/homebrew/bin/python3.11 -m venv .venv && ./.venv/bin/python -m pip install -e '.[dev]'`。
-10. **不得放宽基线**：`scripts/arch-baseline.json`（当前为空，全绿）只许减少。想加条目请先解释为什么不能改代码。
+10. **不得放宽架构基线**：`scripts/arch-baseline.json` 是棘轮基线，只许减少。想加条目请先解释为什么不能改代码。
+    > 现状：该文件**当前不存在**——`scripts/check-arch.mjs` 用 `fs.existsSync` 判断，缺失即按空基线 `{}` 处理，所以 `--strict` 全绿。这是"还没有存量违规"的记录形式，不是"文件内容为空"。不要因为找不到文件就新建一个空 JSON：一旦落盘，`check-baseline-growth.mjs` 就会把它当成既成基线。
+11. **版本号只有一个真源**：`picore/picore/__init__.py` 的 `__version__`。其余落点（`pyproject.toml`、两份 README 的 badge、`docs/PROTOCOL.md`、Swift `BridgeConfiguration.clientVersion`）都是派生，`config.py` 与 `BridgeClient.swift` **不得**出现第二个版本字面量。改版本跑 `node scripts/check-version.mjs`，不要手改多处。
 
 ## 提交前必跑
 
 ```bash
+node scripts/check-version.mjs            # 版本号派生落点与真源一致
 node scripts/check-arch.mjs --diff        # 只查本次改动 + 未跟踪文件（秒级）
 node scripts/check-baseline-growth.mjs    # 基线只许减少
 node scripts/check-dup.mjs --report-only  # 重复代码（初期只报告）
@@ -32,9 +35,9 @@ semgrep --config semgrep/pi-guard.yml --severity ERROR --error --quiet   # 安�
 按语言各跑一次，改哪端跑哪端（三端都动就都跑）：
 
 ```bash
-cd picore && .venv/bin/python -m pytest -q          # 101 现有用例
-cd macos && swift build && swift test               # 22 现有用例
-cd web && npx tsc --noEmit && npx vitest run        # 31 个单测（lib/state 纯逻辑，组件无覆盖）
+cd picore && .venv/bin/python -m pytest -q          # ~340 个用例，全绿（含 real_pi 的 4 个默认 skip）
+cd macos && swift build && swift test               # 81 个用例
+cd web && npx tsc --noEmit && npx vitest run        # 126 个单测 / 9 个文件
 ```
 
 ## 答四问
@@ -48,7 +51,11 @@ cd web && npx tsc --noEmit && npx vitest run        # 31 个单测（lib/state �
 
 ## 已知缺口（不要假装有覆盖）
 
-- `web/` 有 31 个单测，但只覆盖 `lib/` 与 `state/` 的纯逻辑；React 组件零覆盖，也没有覆盖率门槛。
-- Swift 侧没有 semgrep 规则（semgrep 对 Swift 支持差），只有 `swift test`（38 用例）+ 架构检查。
-- 协议一致性（`protocol/bridge.schema.json` ↔ 三端实现）**没有自动校验**，只有 Python 侧 `test_schema.py`。
-- 没有 CI 远端（`.github/workflows/quality.yml` 已写好），实际靠 pre-commit + `bash scripts/check-all.sh`。
+- **Web 组件覆盖薄**：`web/tests/` 9 个文件 126 个用例，主体是 `lib/` 与 `state/` 的纯逻辑，组件只覆盖 `Composer`、`PermissionCard` 与 Markdown 渲染；整体组件覆盖率低，且只出覆盖率报告、不设 thresholds 门槛。
+- **Swift 侧只有 `swift test`（81 个用例）+ 架构检查**：没有 semgrep 规则（semgrep 对 Swift 支持差）。视图层行为（含侧栏右键菜单、各类 sheet）靠人工点击验证，没有 UI 自动化。
+- **协议一致性只是单侧报警**：`schema ↔ fixtures` 有硬门禁（`scripts/gen-protocol-fixtures.mjs --check`，CI 与 `check-all.sh` 都跑）；但 `schema ↔ 三端实现` 仍靠 Python 侧 `test_schema.py` / `test_schema_fixtures.py`，没有"三端对同一 fixture 输出逐字段一致"的交叉断言。
+- **pi 真机覆盖有限**：`picore/tests/test_real_pi.py` 默认 skip（需 `PIMAC_REAL_PI_BIN`）。0.3.1 用 pi 0.74 联调过主链路（就绪、`prompt`/`steer`、增量、turn 收尾），其余命令与事件仍只有 `fake_pi` 一条证据链，逐项状态见 `docs/PI_RPC.md` 的 ✅ / ⚠️ 标注。
+- **pi 版本门禁未落地**：`PI_VERSION_UNSUPPORTED` 只有错误码与 schema 枚举，**没有抛出点**；版本不匹配只展示不拦截。
+- **后台任务不可用**：PRD 标 P0 的后台任务扩展契约，既没有 pi 命令构造，也没有事件消费。
+- **打包与分发没闭环**：本机无代码签名身份，只能 ad-hoc 签名，不能正式签名 / 公证 / 出 DMG，「下载即用」未成立。
+- **CI 有跑但不拦人**：`.github/workflows/quality.yml`（arch / semgrep / picore / swift / web 五个 job）在 GitHub 上跑，但没有分支保护与必需检查，直接 push 到 main 不会被拦；本地门禁靠 pre-commit + `bash scripts/check-all.sh`。

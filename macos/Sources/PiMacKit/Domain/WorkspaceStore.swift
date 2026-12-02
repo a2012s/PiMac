@@ -1,9 +1,11 @@
 import Foundation
 
-/// 工作区状态（项目 / 会话列表 / Changes / Files 只读浏览）。
+/// 工作区状态（项目 / 会话列表 / Changes / Files 浏览）。
 ///
 /// 所有数据都来自 PiCore HTTP 接口，客户端不做本地索引，也不缓存磁盘内容。
-/// 只读约束：这里没有任何写文件、删文件、执行命令的方法。
+/// 只读约束：这里没有任何写文件、删工作区文件、执行命令的方法。会话操作
+/// （重命名 / 导出 / 压缩 / 删除 / 分叉 / 分享）只作用于会话元数据与会话文件，
+/// 且全部委托给 PiCore，客户端不直接碰磁盘。
 @MainActor
 public final class WorkspaceStore: ObservableObject {
 
@@ -226,6 +228,123 @@ public final class WorkspaceStore: ObservableObject {
 
     public func closeFile() {
         openFile = nil
+    }
+
+    // MARK: - 会话操作（右键菜单一期）
+    //
+    // 统一约定：返回 `nil` 表示失败，失败原因写进 `lastSessionActionError`，
+    // 由 UI 决定用 toast 还是 alert 呈现；成功路径自己刷新会话列表。
+
+    /// 会话操作进行中的标记（用于菜单项显示进度并防重复点击）。
+    @Published public private(set) var sessionActionInFlight: String?
+    @Published public private(set) var lastSessionActionError: String?
+
+    public var isSessionActionBusy: Bool { sessionActionInFlight != nil }
+
+    private func beginSessionAction(_ label: String) throws -> PiCoreHTTPClient {
+        let client = try requireClient()
+        sessionActionInFlight = label
+        lastSessionActionError = nil
+        return client
+    }
+
+    private func endSessionAction() {
+        sessionActionInFlight = nil
+    }
+
+    @discardableResult
+    private func runSessionAction<T>(_ label: String, _ body: (PiCoreHTTPClient) async throws -> T) async -> T? {
+        do {
+            let client = try beginSessionAction(label)
+            defer { endSessionAction() }
+            return try await body(client)
+        } catch {
+            lastSessionActionError = Self.describe(error)
+            return nil
+        }
+    }
+
+    public func clearSessionActionError() {
+        lastSessionActionError = nil
+    }
+
+    /// 重命名当前会话（只对活动会话有效）。
+    @discardableResult
+    public func renameSession(sessionId: String, name: String) async -> Bool {
+        let result: SessionRenameResult? = await runSessionAction("重命名") { client in
+            try await client.renameSession(sessionId: sessionId, name: name)
+        }
+        guard result != nil else { return false }
+        await refreshSessions()
+        return true
+    }
+
+    /// 导出为 HTML。返回落盘路径；失败返回 nil。
+    public func exportSession(sessionId: String, path: String? = nil) async -> String? {
+        let result: SessionExportResult? = await runSessionAction("导出") { client in
+            try await client.exportSession(sessionId: sessionId, path: path)
+        }
+        guard let path = result?.path, !path.isEmpty else {
+            if result != nil { lastSessionActionError = "导出完成但没有返回文件路径。" }
+            return nil
+        }
+        return path
+    }
+
+    public func sessionStats(sessionId: String) async -> SessionStats? {
+        let result: SessionStatsResult? = await runSessionAction("统计") { client in
+            try await client.sessionStats(sessionId: sessionId)
+        }
+        return result?.stats
+    }
+
+    /// 分叉：成功后 PiCore 已切到新会话，这里同步刷新列表并返回新会话 ID。
+    public func forkSession(sessionId: String, entryId: String) async -> String? {
+        let result: SessionBranchResult? = await runSessionAction("分叉") { client in
+            try await client.forkSession(sessionId: sessionId, entryId: entryId)
+        }
+        guard let result else { return nil }
+        if result.cancelled == true { return nil }
+        await refreshSessions()
+        if let newId = result.sessionId {
+            selectedSessionId = newId
+            return newId
+        }
+        return nil
+    }
+
+    /// 克隆：整段会话复制为新会话。
+    public func cloneSession(sessionId: String) async -> String? {
+        let result: SessionBranchResult? = await runSessionAction("克隆") { client in
+            try await client.cloneSession(sessionId: sessionId)
+        }
+        guard let result, result.cancelled != true else { return nil }
+        await refreshSessions()
+        if let newId = result.sessionId {
+            selectedSessionId = newId
+            return newId
+        }
+        return nil
+    }
+
+    /// 会话条目树（只读，任何会话都能查）。
+    public func sessionTree(sessionId: String) async -> SessionTreePayload? {
+        await runSessionAction("读取条目树") { client in
+            try await client.sessionTree(sessionId: sessionId)
+        }
+    }
+
+    /// 删除：服务端把会话文件移进回收站，不物理删除。
+    @discardableResult
+    public func deleteSession(sessionId: String) async -> Bool {
+        let ok: Bool? = await runSessionAction("删除") { client in
+            try await client.deleteSession(sessionId: sessionId)
+            return true
+        }
+        guard ok == true else { return false }
+        if selectedSessionId == sessionId { selectedSessionId = nil }
+        await refreshSessions()
+        return true
     }
 
     // MARK: - 工具

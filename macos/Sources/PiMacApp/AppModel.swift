@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 import PiMacKit
@@ -716,6 +717,119 @@ public final class AppModel: ObservableObject {
         } catch {
             toast = WorkspaceStore.describe(error)
         }
+    }
+
+    // MARK: - 会话右键菜单（一期）
+
+    /// 当前活动会话 ID（PiCore 侧同一时刻只有一个打开的会话）。
+    public var currentSessionId: String? { sessions.sessionId }
+
+    /// 已有会话操作在跑时不再叠加，避免同一会话并发写。
+    private func sessionActionAllowed() -> Bool {
+        guard !workspace.isSessionActionBusy else {
+            toast = "上一个会话操作还在进行中，请稍候。"
+            return false
+        }
+        return true
+    }
+
+    @discardableResult
+    private func reportSessionError() -> Bool {
+        if let error = workspace.lastSessionActionError {
+            toast = error
+            workspace.clearSessionActionError()
+            return false
+        }
+        return true
+    }
+
+    public func renameSession(_ session: SessionSummary, to name: String) async -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            toast = "会话名称不能为空。"
+            return false
+        }
+        guard sessionActionAllowed() else { return false }
+        let ok = await workspace.renameSession(sessionId: session.sessionId, name: trimmed)
+        guard ok, reportSessionError() else { return false }
+        toast = "已重命名为「\(trimmed)」"
+        return true
+    }
+
+    /// 导出 HTML，返回落盘路径（失败返回 nil 并已弹 toast）。
+    public func exportSession(_ session: SessionSummary) async -> String? {
+        guard sessionActionAllowed() else { return nil }
+        let path = await workspace.exportSession(sessionId: session.sessionId)
+        guard let path, reportSessionError() else { return nil }
+        toast = "已导出：\((path as NSString).lastPathComponent)"
+        return path
+    }
+
+    /// 压缩上下文：走 WS 控制面（`compact`），与 CLI 的 `/compact` 同一条链路。
+    public func compactSession() async {
+        guard sessionActionAllowed() else { return }
+        guard let projectId = workspace.selectedProject?.projectId, let bridge else {
+            toast = "尚未连接 PiCore。"
+            return
+        }
+        do {
+            _ = try await bridge.compactSession(projectId: projectId)
+            toast = "已请求压缩上下文"
+        } catch {
+            toast = WorkspaceStore.describe(error)
+        }
+    }
+
+    public func sessionStats(_ session: SessionSummary) async -> SessionStats? {
+        guard sessionActionAllowed() else { return nil }
+        let stats = await workspace.sessionStats(sessionId: session.sessionId)
+        guard stats != nil, reportSessionError() else { return nil }
+        return stats
+    }
+
+    /// 分叉候选：条目树里 role=user 的节点（PiCore 的 fork 只接受用户消息 entryId）。
+    public func forkCandidates(for session: SessionSummary) async -> [SessionTreeNode] {
+        guard sessionActionAllowed() else { return [] }
+        let tree = await workspace.sessionTree(sessionId: session.sessionId)
+        guard reportSessionError() else { return [] }
+        return (tree?.nodes ?? []).filter(\.isForkCandidate)
+    }
+
+    public func forkSession(_ session: SessionSummary, at entryId: String) async -> String? {
+        guard sessionActionAllowed() else { return nil }
+        let newId = await workspace.forkSession(sessionId: session.sessionId, entryId: entryId)
+        guard let newId, reportSessionError() else { return nil }
+        // PiCore 侧已经切到新会话，本地跟着换到新 id 再拉一次转录，
+        // 否则界面还停在旧会话的消息上。
+        sessions.switchSession(newId)
+        permissions.clearAll()
+        await reloadMessages()
+        toast = "已从该消息分叉出新会话"
+        return newId
+    }
+
+    public func cloneSession(_ session: SessionSummary) async -> String? {
+        guard sessionActionAllowed() else { return nil }
+        let newId = await workspace.cloneSession(sessionId: session.sessionId)
+        guard let newId, reportSessionError() else { return nil }
+        sessions.switchSession(newId)
+        permissions.clearAll()
+        await reloadMessages()
+        toast = "已克隆出新会话"
+        return newId
+    }
+
+    /// 删除（移入回收站）。调用方负责弹确认框；这里只执行。
+    public func deleteSession(_ session: SessionSummary) async {
+        guard sessionActionAllowed() else { return }
+        guard session.sessionId != currentSessionId else {
+            // 后端同样会拒绝，这里提前拦住，避免用户白点一次。
+            toast = "该会话当前处于打开状态，请先切换到其他会话再删除。"
+            return
+        }
+        let ok = await workspace.deleteSession(sessionId: session.sessionId)
+        guard ok, reportSessionError() else { return }
+        toast = "已移入回收站"
     }
 
     // MARK: - 自动化冒烟（PIMAC_AUTOPROMPT）

@@ -75,7 +75,12 @@
       "cycle_thinking_level",
       "set_session_name",
       "export_html",
-      "get_session_stats"
+      "get_session_stats",
+      "fork_session",
+      "clone_session",
+      "get_fork_messages",
+      "share_session",
+      "get_session_tree"
     ],
     "message": [
       "message.user"
@@ -213,6 +218,21 @@
     },
     {
       "$ref": "#/$defs/getSessionStats"
+    },
+    {
+      "$ref": "#/$defs/forkSession"
+    },
+    {
+      "$ref": "#/$defs/cloneSession"
+    },
+    {
+      "$ref": "#/$defs/getForkMessages"
+    },
+    {
+      "$ref": "#/$defs/shareSession"
+    },
+    {
+      "$ref": "#/$defs/getSessionTree"
     },
     {
       "$ref": "#/$defs/sessionState"
@@ -2356,6 +2376,127 @@
         },
         "at": {
           "type": "number"
+        }
+      }
+    },
+    "forkSession": {
+      "title": "forkSession",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId",
+        "entryId"
+      ],
+      "properties": {
+        "type": {
+          "const": "fork_session"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "entryId": {
+          "type": "string",
+          "description": "分叉起点条目 id（来自 get_fork_messages 或会话树）。"
+        }
+      }
+    },
+    "cloneSession": {
+      "title": "cloneSession",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId"
+      ],
+      "properties": {
+        "type": {
+          "const": "clone_session"
+        },
+        "projectId": {
+          "type": "string"
+        }
+      }
+    },
+    "getForkMessages": {
+      "title": "getForkMessages",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId"
+      ],
+      "properties": {
+        "type": {
+          "const": "get_fork_messages"
+        },
+        "projectId": {
+          "type": "string"
+        }
+      }
+    },
+    "shareSession": {
+      "title": "shareSession",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId"
+      ],
+      "properties": {
+        "type": {
+          "const": "share_session"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "gist 描述，缺省由服务端按会话生成。"
+        }
+      }
+    },
+    "getSessionTree": {
+      "title": "getSessionTree",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId"
+      ],
+      "properties": {
+        "type": {
+          "const": "get_session_tree"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string",
+          "description": "目标会话 id；缺省用当前打开的会话。"
         }
       }
     }

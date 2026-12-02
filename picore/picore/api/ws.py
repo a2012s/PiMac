@@ -18,6 +18,7 @@ from typing import Any, Mapping
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from .auth import AuthContext, authenticate_ws
+from ..paths import resolve_export_path
 from ..errors import ErrorCode, PimacError
 
 SERVER_CAPABILITIES = {
@@ -46,6 +47,11 @@ TYPE_ALIASES = {
     "setSessionName": "set_session_name",
     "exportHtml": "export_html",
     "getSessionStats": "get_session_stats",
+    "forkSession": "fork_session",
+    "cloneSession": "clone_session",
+    "getForkMessages": "get_fork_messages",
+    "shareSession": "share_session",
+    "getSessionTree": "get_session_tree",
 }
 
 #: 只读模式（PI_WEB_TOKEN=off）下必须拒绝的命令：都会改变 pi 的状态或写盘。
@@ -62,6 +68,9 @@ WRITE_COMMANDS = {
     "cycle_thinking_level",
     "set_session_name",
     "export_html",
+    "fork_session",
+    "clone_session",
+    "share_session",
 }
 
 
@@ -94,24 +103,8 @@ def _origin_of(connection: ClientConnection) -> tuple[str, str]:
     return "api", device_name
 
 
-def _resolve_export_path(project_path: Path, raw: Any) -> str | None:
-    """导出的 HTML 只允许落在项目目录内（FR-504 路径前缀校验）；不传则交给 pi 决定。"""
-    if raw is None or str(raw).strip() == "":
-        return None
-    candidate = Path(str(raw)).expanduser()
-    if not candidate.is_absolute():
-        raise PimacError(ErrorCode.BAD_REQUEST, "导出路径必须是绝对路径。")
-    root = Path(project_path).resolve()
-    resolved = candidate.resolve()
-    if resolved != root and root not in resolved.parents:
-        raise PimacError(
-            ErrorCode.BAD_REQUEST,
-            "导出路径必须位于项目目录内。",
-            details={"path": str(resolved), "project": str(root)},
-        )
-    if resolved.suffix.lower() not in {".html", ".htm"}:
-        resolved = resolved.with_suffix(".html")
-    return str(resolved)
+#: 导出落点校验与 REST 端点共用同一份实现，避免两条入口校验不一致。
+_resolve_export_path = resolve_export_path
 
 
 @dataclass
@@ -459,6 +452,68 @@ async def _dispatch(engine, connection: ClientConnection, message: dict[str, Any
                 raise PimacError(ErrorCode.PROJECT_NOT_FOUND, "项目未登记。", details={"projectId": project_id})
             result = await asyncio.to_thread(runtime.session_stats)
             reply({"type": "result", "action": "get_session_stats", "result": result})
+            return
+        # ---- 分叉 / 克隆 / 分享（CLI 的 /fork /clone /tree /share）--------
+        if msg_type == "get_fork_messages":
+            if runtime is None:
+                raise PimacError(ErrorCode.PROJECT_NOT_FOUND, "项目未登记。", details={"projectId": project_id})
+            result = await asyncio.to_thread(runtime.fork_messages)
+            reply({"type": "result", "action": "get_fork_messages", "result": result})
+            return
+        if msg_type == "fork_session":
+            if runtime is None:
+                raise PimacError(ErrorCode.PROJECT_NOT_FOUND, "项目未登记。", details={"projectId": project_id})
+            entry_id = str(message.get("entryId") or "").strip()
+            if not entry_id:
+                raise PimacError(ErrorCode.BAD_REQUEST, "fork_session 需要 entryId。")
+            result = await asyncio.to_thread(runtime.fork_session, entry_id)
+            reply(
+                {
+                    "type": "result",
+                    "action": "fork_session",
+                    "sessionId": result.get("sessionId"),
+                    "result": result,
+                }
+            )
+            return
+        if msg_type == "clone_session":
+            if runtime is None:
+                raise PimacError(ErrorCode.PROJECT_NOT_FOUND, "项目未登记。", details={"projectId": project_id})
+            result = await asyncio.to_thread(runtime.clone_session)
+            reply(
+                {
+                    "type": "result",
+                    "action": "clone_session",
+                    "sessionId": result.get("sessionId"),
+                    "result": result,
+                }
+            )
+            return
+        if msg_type == "share_session":
+            if runtime is None:
+                raise PimacError(ErrorCode.PROJECT_NOT_FOUND, "项目未登记。", details={"projectId": project_id})
+            result = await asyncio.to_thread(
+                runtime.share_session,
+                message.get("description"),
+                upload=bool(message.get("upload")),
+            )
+            reply(
+                {
+                    "type": "result",
+                    "action": "share_session",
+                    "sessionId": result.get("sessionId"),
+                    "result": result,
+                }
+            )
+            return
+        if msg_type == "get_session_tree":
+            if runtime is None:
+                raise PimacError(ErrorCode.PROJECT_NOT_FOUND, "项目未登记。", details={"projectId": project_id})
+            session_id = str(message.get("sessionId") or runtime.session_id or "")
+            if not session_id:
+                raise PimacError(ErrorCode.BAD_REQUEST, "get_session_tree 需要 sessionId。")
+            result = await asyncio.to_thread(engine.sessions.read_tree, session_id)
+            reply({"type": "result", "action": "get_session_tree", "result": result})
             return
         if msg_type == "stream.resend":
             if runtime is None:

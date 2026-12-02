@@ -18,15 +18,19 @@ from ..errors import ErrorCode, PimacError
 from ..permissions import PermissionCenter, PermissionRequest
 from ..providers import KIND_SECRET, TIER_STANDARD, is_injectable, resolve
 from ..secrets import SecretStore
+from ..share import create_gist
 from . import events as event_utils
 from .commands import (
     RpcClient,
     build_abort,
+    build_clone,
     build_compact,
     build_cycle_model,
     build_cycle_thinking_level,
     build_export_html,
+    build_fork,
     build_get_available_models,
+    build_get_fork_messages,
     build_get_messages,
     build_get_session_stats,
     build_get_state,
@@ -134,6 +138,12 @@ class ProjectRuntime:
         if self._rpc is None:
             raise PimacError(ErrorCode.PI_SPAWN_FAILED, "pi 尚未启动。")
         return self._rpc
+
+    @property
+    def started(self) -> bool:
+        """pi 是否已在运行。**纯读取**：不触发 spawn，只读路径据此决定能不能向 pi 问话。"""
+        process = self._process
+        return process is not None and process.alive
 
     def status(self) -> dict[str, Any]:
         process = self._process
@@ -501,9 +511,17 @@ class ProjectRuntime:
         }
 
     def _ensure_session_id(self) -> str:
-        """会话 ID 可能尚未由 pi 事件回填，写操作广播前补齐一次，避免下发空串。"""
+        """会话 ID 可能尚未由 pi 事件回填，补齐一次。
+
+        **只在 pi 已经跑起来时才向它问**（``state_snapshot`` 会 ``ensure_started``）。
+        历史上这里无条件补一次，结果是「只读地看一眼会话 ID」也会把注册表里
+        所有未启动的 pi 拉起来：缺 ``pi`` 二进制时每个要等 20s spawn 超时，
+        HTTP 端点遍历 runtimes 时一个按钮能卡几分钟，异常还被静默吞掉。
+        """
         if self.session_id:
             return self.session_id
+        if not self.started:
+            return ""
         try:
             state = self.state_snapshot()
         except PimacError:
@@ -512,6 +530,15 @@ class ProjectRuntime:
         if session_id:
             self.session_id = session_id
         return session_id
+
+    def current_session_id(self) -> str:
+        """对外的会话 ID 读取口：**纯读取，绝不启动 pi**。
+
+        GUI 刚连上、还没 new/switch 时 ``session_id`` 仍是 ``None``：若 pi 已经在跑，
+        这里顺带补一次（不产生新进程）；pi 没跑就返回空串，由调用方按「找不到活动会话」
+        处理——宁可报一次「不是当前会话」，也不为了读 ID 拉起一堆进程。
+        """
+        return self._ensure_session_id()
 
     def _publish_state(self) -> dict[str, Any]:
         state = self.state_snapshot()
@@ -664,6 +691,131 @@ class ProjectRuntime:
         response = self.rpc.request(build_get_session_stats())
         data = response.get("data")
         return {"stats": dict(data) if isinstance(data, Mapping) else {}, "raw": dict(response)}
+
+    # ---- 分叉 / 克隆 / 分享（与 CLI 的 /fork /clone /share 对齐）--------
+    def fork_messages(self) -> dict[str, Any]:
+        """可作为分叉起点的用户消息列表（``[{entryId, text}]``）。"""
+        self.ensure_started()
+        response = self.rpc.request(build_get_fork_messages())
+        data = response.get("data")
+        data = data if isinstance(data, Mapping) else {}
+        messages = data.get("messages")
+        messages = messages if isinstance(messages, list) else []
+        return {"messages": [dict(item) for item in messages if isinstance(item, Mapping)]}
+
+    def fork_session(self, entry_id: str) -> dict[str, Any]:
+        """从指定条目分叉出**新会话**：pi 会切换当前会话，这里同步重绑并广播。"""
+        self._require_writable()
+        self.ensure_started()
+        response = self.rpc.request(build_fork(entry_id))
+        data = response.get("data")
+        data = data if isinstance(data, Mapping) else {}
+        cancelled = bool(data.get("cancelled"))
+        session_id = self.session_id or ""
+        if not cancelled:
+            session_id = self._rebind_after_branch()
+        self._audit.record(
+            actor="user",
+            action="pi.fork",
+            argv=["fork"],
+            project=self.project_id,
+            result="cancelled" if cancelled else "ok",
+            detail={"entryId": entry_id, "sessionId": session_id},
+        )
+        return {
+            "sessionId": session_id,
+            "cancelled": cancelled,
+            "text": str(data.get("text") or ""),
+            "raw": dict(response),
+        }
+
+    def clone_session(self) -> dict[str, Any]:
+        """克隆当前会话（对当前叶子条目分叉），成功后同样重绑到新会话。"""
+        self._require_writable()
+        self.ensure_started()
+        response = self.rpc.request(build_clone())
+        data = response.get("data")
+        data = data if isinstance(data, Mapping) else {}
+        cancelled = bool(data.get("cancelled"))
+        session_id = self.session_id or ""
+        if not cancelled:
+            session_id = self._rebind_after_branch()
+        self._audit.record(
+            actor="user",
+            action="pi.clone",
+            argv=["clone"],
+            project=self.project_id,
+            result="cancelled" if cancelled else "ok",
+            detail={"sessionId": session_id},
+        )
+        return {"sessionId": session_id, "cancelled": cancelled, "raw": dict(response)}
+
+    def share_session(self, description: str | None = None, *, upload: bool = False) -> dict[str, Any]:
+        """导出当前会话 HTML；只有 ``upload=True`` 才上传为 GitHub secret gist。
+
+        默认只落盘（``upload=False``）：分享＝把导出的 HTML 交给用户自己发出去（微信 /
+        邮件 / 内网盘），不经过任何第三方中继，与 IMPLEMENTATION_PLAN「``/share`` 不纳入
+        v0.1 命令面板（与"无第三方中继"冲突）」一致。上传 gist 必须由调用方**显式**要求，
+        客户端还需先做本机二次确认，本模块不做任何隐式上传。
+
+        导出路径沿用 pi 的默认位置（不指定路径，避免触碰"导出必须落在项目内"的校验）。
+        """
+        self._require_writable()
+        exported = self.export_html(None)
+        path = str(exported.get("path") or "")
+        if not path:
+            raise PimacError(
+                ErrorCode.INTERNAL_ERROR,
+                "导出会话 HTML 失败，无法创建分享链接。",
+                details={"sessionId": self._ensure_session_id()},
+            )
+        session_id = self._ensure_session_id()
+        if not upload:
+            self._audit.record(
+                actor="user",
+                action="pi.share",
+                argv=["share"],
+                project=self.project_id,
+                result="ok",
+                detail={"path": path, "uploaded": False},
+            )
+            return {"sessionId": session_id, "path": path, "uploaded": False}
+        result = create_gist(path, description=description or f"PiMac session {session_id}")
+        self._audit.record(
+            actor="user",
+            action="pi.share",
+            argv=["share"],
+            project=self.project_id,
+            result="ok",
+            detail={"url": result["url"], "path": path, "uploaded": True},
+        )
+        return {
+            "sessionId": session_id,
+            "url": result["url"],
+            "gistId": result["id"],
+            "path": path,
+            "uploaded": True,
+        }
+
+    def _rebind_after_branch(self) -> str:
+        """fork / clone 之后 pi 已切到新会话：清空 turn、重置流、广播新会话。"""
+        with self._lock:
+            self.turn = None
+            self.state = STATE_READY
+        self._stream.reset(self.project_id)
+        state = self._publish_state()
+        session_id = str(state.get("sessionId") or self.session_id or "")
+        if session_id:
+            self.session_id = session_id
+        self._publish(
+            {
+                "type": "session.switched",
+                "id": uuid.uuid4().hex,
+                "projectId": self.project_id,
+                "sessionId": self.session_id or "",
+            }
+        )
+        return self.session_id or ""
 
     # ---- 权限回传 -------------------------------------------------------
     def deliver_permission(self, request: PermissionRequest) -> None:

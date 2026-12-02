@@ -68,7 +68,7 @@ semgrep 12 条规则用正例/反例夹具验证（夹具必须是 git 仓库—
 
 ## web 单测覆盖了什么（2026-12-01 补上）
 
-`web/` 之前零测试，这是最危险的一端（一次改动 `state/model.ts` 就有 +92 行）。现在 `npx vitest run` 跑 31 个用例，覆盖四个纯逻辑面：
+`web/` 之前零测试，这是最危险的一端（一次改动 `state/model.ts` 就有 +92 行）。现在 `npx vitest run` 跑 126 个用例 / 9 个文件，以纯逻辑为主，另含三处组件交互：
 
 | 文件 | 覆盖点 |
 |---|---|
@@ -99,8 +99,8 @@ cd picore && /opt/homebrew/bin/python3.11 -m venv .venv && ./.venv/bin/python -m
 
 ## 已知缺口（不要假装有覆盖）
 
-1. **web 没有覆盖率门槛**：31 个用例只覆盖 lib/state 的纯逻辑，React 组件（`ChatView` / `Composer` / `PermissionCard`）零覆盖，也没有 changed-line coverage。下一步是接 `@vitest/coverage-v8` + 改动行门禁，但那要先把组件测试跑起来（jsdom + 交互），成本明显更高。
-2. **Swift 无 semgrep**：semgrep 对 Swift 支持弱，靠 `swift test`（38 用例）+ 架构检查兜底。
-3. **协议一致性无人守**：`protocol/bridge.schema.json` 是三端真源，但没有脚本校验 Swift/TS/Python 的字段与消息类型是否跟 schema 对齐；`picore/tests/test_schema.py` 只守 Python 侧。
-4. **无 CI 远端**：`.github/workflows/quality.yml` 有 arch/semgrep/picore/swift/web 五个 job，但仓库还没 remote，实际靠 pre-commit + 手动 `check-all.sh`。
+1. **web 没有覆盖率门槛**：126 个用例仍以 lib/state 纯逻辑为主，组件只覆盖 `Composer` / `PermissionCard` / Markdown 渲染三处，`ChatView` 等主体视图仍为零覆盖，也没有 changed-line coverage。下一步是接 `@vitest/coverage-v8` + 改动行门禁，但那要先把组件测试跑起来（jsdom + 交互），成本明显更高。
+2. **Swift 无 semgrep**：semgrep 对 Swift 支持弱，靠 `swift test`（81 个用例）+ 架构检查兜底。
+3. **协议一致性只有单侧**：`protocol/bridge.schema.json` 是三端真源，但有脚本校验的只是 `schema ↔ fixtures`（`scripts/gen-protocol-fixtures.mjs --check`）；Swift/TS/Python 的字段与消息类型是否跟 schema 对齐仍无交叉断言，`picore/tests/test_schema.py` 只守 Python 侧。
+4. **CI 跑了但不拦人**：`.github/workflows/quality.yml` 有 arch/semgrep/picore/swift/web 五个 job，在 GitHub 上会跑，但没有分支保护与必需检查，直推 main 拦不住；本地仍靠 pre-commit + 手动 `check-all.sh`。
 5. **`check-dup` 未阻断**：窗口 12 行在三端混合扫描下还没调阈值，先观察。

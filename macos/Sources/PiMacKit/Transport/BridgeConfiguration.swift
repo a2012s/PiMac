@@ -11,6 +11,12 @@ import Foundation
 ///   3. `<baseDir>/token`，baseDir 默认 `~/Library/Application Support/PiMac`
 ///      （可用 `PIMAC_BASE_DIR` 覆盖）
 public struct BridgeConfiguration: Sendable, Equatable {
+    /// 客户端上报的版本号，与 PiCore 的 `picore/picore/__init__.py` `__version__` 对齐。
+    ///
+    /// 全仓唯一一处 Swift 字面量：`BridgeClient.RequestBuilder` 的默认参数引用它，避免两处
+    /// 各写一个数字后各漂各的（历史上两处都是 `"0.3.0"`，真源早已是 `0.3.5`）。
+    public static let clientVersion = "0.3.5"
+
     public let baseDirectory: URL
     public let tokenFile: URL
     public let baseURL: URL
@@ -28,7 +34,7 @@ public struct BridgeConfiguration: Sendable, Equatable {
         webSocketURL: URL,
         token: String,
         clientKind: String = "mac",
-        clientVersion: String = "0.3.0",
+        clientVersion: String = BridgeConfiguration.clientVersion,
         protocolVersion: String = "1.0",
         deviceId: String = BridgeConfiguration.persistentDeviceId()
     ) {

@@ -13,6 +13,8 @@ if [ -x "$NODE_PREFIX/node" ]; then
   esac
 fi
 
+node scripts/check-version.mjs || {
+  echo "✗ 版本号与真源不一致。真源是 picore/picore/__init__.py 的 __version__，别处只能派生或引用。"; exit 1; }
 node scripts/check-arch.mjs --diff || {
   echo "✗ 架构约束被打破。见 AGENTS.md 前五条；改代码而不是改规则。"; exit 1; }
 node scripts/check-baseline-growth.mjs || exit 1
@@ -25,7 +27,7 @@ fi
 # 改了 web 就顺手类型检查（tsc 约 1s，值得）
 if git diff --cached --name-only | grep -q '^web/'; then
   ( cd web && npx tsc --noEmit ) || exit 1
-  # 31 个单测约 1.3s，比"到 CI 才发现"便宜
+  # 126 个单测（9 个文件）约 2s，比"到 CI 才发现"便宜
   ( cd web && npx vitest run --reporter=dot ) >/dev/null || {
     echo "✗ web 单测失败：cd web && npx vitest run"; exit 1; }
 fi
