@@ -109,6 +109,64 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertEqual(store.messages.last?.role, .user)
     }
 
+    // MARK: - message.user（手机端来源）
+
+    private func userMessage(
+        _ text: String,
+        messageId: String = "m-phone",
+        origin: String = "pwa",
+        originLabel: String? = "iPhone"
+    ) -> MessageUser {
+        MessageUser(
+            projectId: "p1",
+            turnId: "t1",
+            messageId: messageId,
+            text: text,
+            imageCount: nil,
+            origin: origin,
+            originLabel: originLabel,
+            at: nil,
+            steer: nil
+        )
+    }
+
+    func testAdoptExternalUserMessageFromPhone() {
+        let store = SessionStore()
+        store.adoptExternalUserMessage(userMessage("手机上说的一句"))
+
+        XCTAssertEqual(store.messages.count, 1)
+        XCTAssertEqual(store.messages.last?.role, .user)
+        XCTAssertEqual(store.messages.last?.text, "手机上说的一句")
+        XCTAssertEqual(store.messages.last?.messageId, "m-phone")
+        XCTAssertEqual(store.messages.last?.origin, "pwa")
+        XCTAssertEqual(store.messages.last?.originLabel, "iPhone")
+    }
+
+    /// 本机自己发的 prompt：服务端会同一句话再广播一次，界面不能出现两条。
+    func testLocalEchoIsReplacedByServerMessage() {
+        let store = SessionStore()
+        store.appendUserPrompt("本机说的话")
+        XCTAssertEqual(store.messages.count, 1)
+
+        store.adoptExternalUserMessage(
+            userMessage("本机说的话", messageId: "m-local", origin: "mac", originLabel: "本机")
+        )
+
+        XCTAssertEqual(store.messages.count, 1, "本机回显必须被服务端帧接管，不能重复")
+        XCTAssertEqual(store.messages.last?.messageId, "m-local")
+        XCTAssertEqual(store.messages.last?.origin, "mac")
+    }
+
+    /// 断线重放同一条 messageId：只刷新内容，不追加。
+    func testAdoptExternalUserMessageIsIdempotent() {
+        let store = SessionStore()
+        store.adoptExternalUserMessage(userMessage("第一版", messageId: "m-1"))
+        store.adoptExternalUserMessage(userMessage("第二版", messageId: "m-1"))
+
+        XCTAssertEqual(store.messages.count, 1)
+        XCTAssertEqual(store.messages.last?.text, "第二版")
+    }
+
     /// 回归：补发只覆盖重叠 seq，不能把 fromSeq 之前已渲染的前缀清掉。
     func testResendKeepsLocalPrefixBeforeFromSeq() {
         let store = SessionStore()

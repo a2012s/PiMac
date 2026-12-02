@@ -2,7 +2,7 @@
   "$comment": "由 scripts/gen-protocol-fixtures.mjs 依据 protocol/bridge.schema.json 生成，请勿手改；macos / picore / web 三端共用本文件。",
   "schema": "protocol/bridge.schema.json",
   "protocolVersion": "1.0",
-  "fixtureCount": 37,
+  "fixtureCount": 50,
   "fixtures": {
     "hello": {
       "type": "hello",
@@ -101,6 +101,15 @@
           "kind": "text"
         }
       ]
+    },
+    "message.user": {
+      "type": "message.user",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001",
+      "turnId": "fx-turn-0001",
+      "messageId": "fx-message-0001",
+      "text": "fixture text",
+      "origin": "mac"
     },
     "turn.started": {
       "type": "turn.started",
@@ -281,6 +290,75 @@
       "id": "fx-msg-0001",
       "pairingId": "fx-pairing-0001",
       "deviceId": "fx-device-0001"
+    },
+    "get_state": {
+      "type": "get_state",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001"
+    },
+    "get_available_models": {
+      "type": "get_available_models",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001"
+    },
+    "set_model": {
+      "type": "set_model",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001",
+      "provider": "fixture-provider",
+      "modelId": "fixture-modelId"
+    },
+    "cycle_model": {
+      "type": "cycle_model",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001"
+    },
+    "set_thinking_level": {
+      "type": "set_thinking_level",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001",
+      "level": "off"
+    },
+    "cycle_thinking_level": {
+      "type": "cycle_thinking_level",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001"
+    },
+    "set_session_name": {
+      "type": "set_session_name",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001",
+      "name": "fixture-name"
+    },
+    "export_html": {
+      "type": "export_html",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001"
+    },
+    "get_session_stats": {
+      "type": "get_session_stats",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001"
+    },
+    "session.state": {
+      "type": "session.state",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001",
+      "sessionId": "fx-session-0001"
+    },
+    "session.renamed": {
+      "type": "session.renamed",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001",
+      "sessionId": "fx-session-0001",
+      "name": "fixture-name"
+    },
+    "session.exported": {
+      "type": "session.exported",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001",
+      "sessionId": "fx-session-0001",
+      "path": "/tmp/pimac-fixture"
     }
   }
 }

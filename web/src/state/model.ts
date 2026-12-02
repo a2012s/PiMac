@@ -61,6 +61,10 @@ export interface ChatEntry {
   turnId?: string;
   notice?: 'error' | 'info';
   at: number;
+  /** 用户消息的来源键（mac / pwa / cli / api / unknown） */
+  origin?: string;
+  /** 来源展示名（「本机」「手机」或配对设备名） */
+  originLabel?: string;
 }
 
 export interface PermissionState {
@@ -363,6 +367,10 @@ export class AppModel {
         }
         return;
       }
+      case 'message.user': {
+        this.applyIncomingUserMessage(frame as Extract<ServerFrame, { type: 'message.user' }>);
+        return;
+      }
       case 'turn.started': {
         const started = frame as Extract<ServerFrame, { type: 'turn.started' }>;
         this.patch({ streamingTurnId: started.turnId, sending: true });
@@ -448,6 +456,61 @@ export class AppModel {
       default:
         return;
     }
+  }
+
+  /**
+   * 采纳服务端广播的用户消息：手机端发来的那条要显示出来，
+   * 本机自己发的则用服务端 messageId 接管本地回显（同一句话不能出现两遍）。
+   */
+  private applyIncomingUserMessage(frame: Extract<ServerFrame, { type: 'message.user' }>): void {
+    const text = (frame.text ?? '').trim();
+    if (!text) return;
+    const origin = frame.origin ?? 'unknown';
+    const originLabel = (frame.originLabel ?? '').trim() || undefined;
+    const entries = [...this.state.entries];
+
+    const sameId = frame.messageId
+      ? entries.findIndex((entry) => entry.messageId && entry.messageId === frame.messageId)
+      : -1;
+    if (sameId >= 0) {
+      // 断线重放同一条：只刷新正文，不新增
+      entries[sameId] = { ...entries[sameId], text, origin, originLabel };
+      this.patch({ entries });
+      return;
+    }
+
+    if (origin === 'pwa') {
+      for (let index = entries.length - 1; index >= 0; index -= 1) {
+        const entry = entries[index];
+        if (entry.role === 'user' && !entry.messageId && entry.text === text) {
+          entries[index] = {
+            ...entry,
+            messageId: frame.messageId ?? entry.messageId,
+            turnId: frame.turnId ?? entry.turnId,
+            origin,
+            originLabel,
+          };
+          this.patch({ entries });
+          return;
+        }
+      }
+    }
+
+    entries.push({
+      key: nextKey('user-remote'),
+      role: 'user',
+      text,
+      thinking: '',
+      toolStream: '',
+      tools: [],
+      streaming: false,
+      messageId: frame.messageId ?? undefined,
+      turnId: frame.turnId ?? undefined,
+      origin,
+      originLabel,
+      at: frame.at ?? Date.now(),
+    });
+    this.patch({ entries });
   }
 
   private handleEvent(frame: Extract<ServerFrame, { type: 'event' }>): void {

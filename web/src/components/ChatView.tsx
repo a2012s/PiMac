@@ -67,9 +67,14 @@ function ThinkingRow({ text }: { text: string }): ReactElement {
 
 function EntryView({ entry }: { entry: ChatEntry }): ReactElement {
   if (entry.role === 'user') {
+    // 非本机来源（手机 / 终端 / 接口）标一下出处，避免"这句话不是我在这儿说的"看起来像自己说的
+    const tag = entry.origin && entry.origin !== 'mac' ? entry.originLabel || entry.origin : '';
     return (
       <article className="msg user">
-        <div className="bubble">{entry.text}</div>
+        <div className="bubble">
+          {tag ? <span className="origin-tag" title={`来自${tag}`}>来自{tag}</span> : null}
+          {entry.text}
+        </div>
       </article>
     );
   }

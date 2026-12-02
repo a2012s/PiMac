@@ -95,6 +95,48 @@ public final class SessionStore: ObservableObject {
         return messageId
     }
 
+    /// 采纳服务端广播的 `message.user`（手机端发来的、或本机自己发的那条的权威版本）。
+    ///
+    /// 本机发 prompt 时会先本地回显一条，服务端随后把同一条消息也广播回来，
+    /// 这里用服务端 messageId 接管那条回显，避免同一句话出现两遍；
+    /// 来源不是本机（手机 / 终端 / 接口）时直接追加一条带来源标签的用户消息。
+    @discardableResult
+    public func adoptExternalUserMessage(_ user: MessageUser) -> String? {
+        let text = user.text
+        guard !text.isEmpty else { return nil }
+        let createdAt = user.at.map { $0 > 1_000_000_000_000 ? $0 / 1000 : $0 } ?? Date().timeIntervalSince1970
+        let messageId = user.messageId ?? "remote-user-\(userMessageCounter + 1)-\(Int(createdAt * 1000))"
+
+        if let index = messages.firstIndex(where: { $0.messageId == messageId }) {
+            // 断线重放同一条：只刷新正文与来源，不新增。
+            messages[index].text = text
+            messages[index].origin = user.origin
+            messages[index].originLabel = user.originLabel
+            return messages[index].messageId
+        }
+
+        if user.isLocalEcho,
+           let index = messages.lastIndex(where: {
+               $0.role == .user && $0.messageId.hasPrefix("local-user-") && $0.text == text
+           }) {
+            messages.remove(at: index)
+        }
+
+        userMessageCounter += 1
+        messages.append(
+            ChatMessage(
+                messageId: messageId,
+                role: .user,
+                text: text,
+                status: .done,
+                createdAt: user.at ?? createdAt,
+                origin: user.origin,
+                originLabel: user.originLabel
+            )
+        )
+        return messageId
+    }
+
     public func finish(_ ended: TurnEnded) {
         rememberEndedTurn(ended.turnId)
         activeTurnId = nil

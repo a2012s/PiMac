@@ -30,7 +30,10 @@
       "session.compacted",
       "session.deleted",
       "session.list",
-      "messages.result"
+      "messages.result",
+      "session.state",
+      "session.renamed",
+      "session.exported"
     ],
     "ui": [
       "ui.request",
@@ -62,6 +65,20 @@
     "usage": [
       "usage.message",
       "usage.session"
+    ],
+    "control": [
+      "get_state",
+      "get_available_models",
+      "set_model",
+      "cycle_model",
+      "set_thinking_level",
+      "cycle_thinking_level",
+      "set_session_name",
+      "export_html",
+      "get_session_stats"
+    ],
+    "message": [
+      "message.user"
     ]
   },
   "oneOf": [
@@ -106,6 +123,9 @@
     },
     {
       "$ref": "#/$defs/streamResend"
+    },
+    {
+      "$ref": "#/$defs/messageUser"
     },
     {
       "$ref": "#/$defs/turnStarted"
@@ -166,6 +186,42 @@
     },
     {
       "$ref": "#/$defs/pairApproved"
+    },
+    {
+      "$ref": "#/$defs/getState"
+    },
+    {
+      "$ref": "#/$defs/getAvailableModels"
+    },
+    {
+      "$ref": "#/$defs/setModel"
+    },
+    {
+      "$ref": "#/$defs/cycleModel"
+    },
+    {
+      "$ref": "#/$defs/setThinkingLevel"
+    },
+    {
+      "$ref": "#/$defs/cycleThinkingLevel"
+    },
+    {
+      "$ref": "#/$defs/setSessionName"
+    },
+    {
+      "$ref": "#/$defs/exportHtml"
+    },
+    {
+      "$ref": "#/$defs/getSessionStats"
+    },
+    {
+      "$ref": "#/$defs/sessionState"
+    },
+    {
+      "$ref": "#/$defs/sessionRenamed"
+    },
+    {
+      "$ref": "#/$defs/sessionExported"
     }
   ],
   "$defs": {
@@ -537,9 +593,11 @@
           ],
           "enum": [
             "off",
+            "minimal",
             "low",
             "medium",
             "high",
+            "xhigh",
             null
           ]
         }
@@ -688,7 +746,8 @@
             "string",
             "null"
           ],
-          "maxLength": 8192
+          "maxLength": 8192,
+          "description": "自定义压缩指令，传给 pi 的 customInstructions。"
         }
       }
     },
@@ -1893,6 +1952,410 @@
         },
         "deviceId": {
           "type": "string"
+        }
+      }
+    },
+    "getState": {
+      "title": "读取运行态（客户端 → 服务端）",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId"
+      ],
+      "properties": {
+        "type": {
+          "const": "get_state"
+        },
+        "projectId": {
+          "type": "string"
+        }
+      }
+    },
+    "getAvailableModels": {
+      "title": "列出可用模型（客户端 → 服务端）",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId"
+      ],
+      "properties": {
+        "type": {
+          "const": "get_available_models"
+        },
+        "projectId": {
+          "type": "string"
+        }
+      }
+    },
+    "setModel": {
+      "title": "切换模型（客户端 → 服务端）",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId",
+        "provider",
+        "modelId"
+      ],
+      "properties": {
+        "type": {
+          "const": "set_model"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string",
+          "description": "模型提供方，如 anthropic。"
+        },
+        "modelId": {
+          "type": "string",
+          "description": "模型 id，如 claude-sonnet-4。"
+        }
+      }
+    },
+    "cycleModel": {
+      "title": "循环切换模型（客户端 → 服务端）",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId"
+      ],
+      "properties": {
+        "type": {
+          "const": "cycle_model"
+        },
+        "projectId": {
+          "type": "string"
+        }
+      }
+    },
+    "setThinkingLevel": {
+      "title": "设置思考等级（客户端 → 服务端）",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId",
+        "level"
+      ],
+      "properties": {
+        "type": {
+          "const": "set_thinking_level"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "level": {
+          "type": "string",
+          "enum": [
+            "off",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ],
+          "description": "off/minimal/low/medium/high/xhigh，与 pi --thinking 同源。"
+        }
+      }
+    },
+    "cycleThinkingLevel": {
+      "title": "循环切换思考等级（客户端 → 服务端）",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId"
+      ],
+      "properties": {
+        "type": {
+          "const": "cycle_thinking_level"
+        },
+        "projectId": {
+          "type": "string"
+        }
+      }
+    },
+    "setSessionName": {
+      "title": "命名会话（客户端 → 服务端）",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId",
+        "name"
+      ],
+      "properties": {
+        "type": {
+          "const": "set_session_name"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      }
+    },
+    "exportHtml": {
+      "title": "导出会话为 HTML（客户端 → 服务端）",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId"
+      ],
+      "properties": {
+        "type": {
+          "const": "export_html"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "导出目标绝对路径，必须位于项目目录内；留空由 pi 决定。"
+        }
+      }
+    },
+    "getSessionStats": {
+      "title": "读取会话统计（客户端 → 服务端）",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId"
+      ],
+      "properties": {
+        "type": {
+          "const": "get_session_stats"
+        },
+        "projectId": {
+          "type": "string"
+        }
+      }
+    },
+    "sessionState": {
+      "title": "运行态快照（服务端 → 客户端）",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId",
+        "sessionId"
+      ],
+      "properties": {
+        "type": {
+          "const": "session.state"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "modelId": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "modelName": {
+          "type": "string"
+        },
+        "thinkingLevel": {
+          "type": "string",
+          "enum": [
+            "off",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        "sessionName": {
+          "type": "string"
+        },
+        "isStreaming": {
+          "type": "boolean"
+        },
+        "isCompacting": {
+          "type": "boolean"
+        },
+        "messageCount": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "sessionRenamed": {
+      "title": "会话已命名（服务端 → 客户端）",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId",
+        "sessionId",
+        "name"
+      ],
+      "properties": {
+        "type": {
+          "const": "session.renamed"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 200
+        }
+      }
+    },
+    "sessionExported": {
+      "title": "会话已导出（服务端 → 客户端）",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId",
+        "sessionId",
+        "path"
+      ],
+      "properties": {
+        "type": {
+          "const": "session.exported"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string",
+          "description": "生成的 HTML 文件绝对路径。"
+        }
+      }
+    },
+    "messageUser": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId",
+        "turnId",
+        "messageId",
+        "text",
+        "origin"
+      ],
+      "properties": {
+        "type": {
+          "const": "message.user"
+        },
+        "turnId": {
+          "type": "string"
+        },
+        "messageId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 20000
+        },
+        "imageCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "origin": {
+          "enum": [
+            "mac",
+            "pwa",
+            "cli",
+            "api",
+            "unknown"
+          ]
+        },
+        "originLabel": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "steer": {
+          "type": "boolean",
+          "description": "true 表示这是打断当前轮次追加的补充指令"
+        },
+        "at": {
+          "type": "number"
         }
       }
     }

@@ -104,6 +104,15 @@ class FakePi:
         self.session_id = uuid.uuid4().hex
         self.messages: list[dict[str, Any]] = []
         self.turn_thread: threading.Thread | None = None
+        # 控制面状态：与真实 pi 的 get_state / set_* 行为保持一致的最小实现
+        self.session_name: str | None = None
+        self.models: list[dict[str, Any]] = [
+            {"id": "fake-model", "provider": "fake", "name": "Fake Model"},
+            {"id": "fake-model-2", "provider": "fake", "name": "Fake Model 2"},
+        ]
+        self.model: dict[str, Any] = dict(self.models[0])
+        self.thinking_levels = ["off", "minimal", "low", "medium", "high", "xhigh"]
+        self.thinking_level = "off"
 
     # ---- 输出 -----------------------------------------------------------
     def send(self, payload: dict[str, Any]) -> None:
@@ -223,7 +232,97 @@ class FakePi:
             self._reply(request_id, {"sessionId": session_id, "messages": list(self.messages)})
             return None
         if msg_type == "compact":
-            self._reply(request_id, {"compacted": True, "tokensBefore": 1200, "tokensAfter": 300})
+            instructions = str(message.get("customInstructions") or "")
+            self._reply(
+                request_id,
+                {"compacted": True, "tokensBefore": 1200, "tokensAfter": 300, "instructions": instructions},
+            )
+            return None
+        # ---- 控制面（与真实 pi rpc-types.ts 对齐）------------------------
+        if msg_type == "get_state":
+            self._reply_response(request_id, "get_state", self._state())
+            return None
+        if msg_type == "get_available_models":
+            self._reply_response(request_id, "get_available_models", {"models": list(self.models)})
+            return None
+        if msg_type == "set_model":
+            provider = str(message.get("provider") or "")
+            model_id = str(message.get("modelId") or "")
+            match = next(
+                (item for item in self.models if item["id"] == model_id and item["provider"] == provider),
+                None,
+            )
+            if match is None:
+                self._reply_error(request_id, f"unknown model: {provider}/{model_id}", code="BAD_REQUEST")
+                return None
+            with self._lock:
+                self.model = dict(match)
+            self._reply_response(request_id, "set_model", dict(match))
+            return None
+        if msg_type == "cycle_model":
+            with self._lock:
+                index = next((i for i, item in enumerate(self.models) if item["id"] == self.model["id"]), -1)
+                self.model = dict(self.models[(index + 1) % len(self.models)])
+                current = dict(self.model)
+                level = self.thinking_level
+            self._reply_response(
+                request_id, "cycle_model", {"model": current, "thinkingLevel": level, "isScoped": False}
+            )
+            return None
+        if msg_type == "set_thinking_level":
+            level = str(message.get("level") or "")
+            if level not in self.thinking_levels:
+                self._reply_error(request_id, f"unknown thinking level: {level}", code="BAD_REQUEST")
+                return None
+            with self._lock:
+                self.thinking_level = level
+            self._reply_response(request_id, "set_thinking_level", {"level": level})
+            return None
+        if msg_type == "cycle_thinking_level":
+            with self._lock:
+                index = self.thinking_levels.index(self.thinking_level)
+                self.thinking_level = self.thinking_levels[(index + 1) % len(self.thinking_levels)]
+                level = self.thinking_level
+            self._reply_response(request_id, "cycle_thinking_level", {"level": level})
+            return None
+        if msg_type == "set_session_name":
+            name = str(message.get("name") or "").strip()
+            if not name:
+                self._reply_error(request_id, "name 缺失", code="BAD_REQUEST")
+                return None
+            with self._lock:
+                self.session_name = name
+            self._append_session({"type": "session_name", "sessionId": self.session_id, "name": name})
+            self._reply_response(request_id, "set_session_name", {"name": name})
+            return None
+        if msg_type == "export_html":
+            raw_target = message.get("outputPath")
+            target = Path(str(raw_target)) if raw_target else self.session_dir / f"{self.session_id}.html"
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(
+                    f"<!doctype html><html><body><h1>{self.session_id}</h1></body></html>",
+                    encoding="utf-8",
+                )
+            except OSError as exc:
+                self._reply_error(request_id, f"export failed: {exc}", code="INTERNAL_ERROR")
+                return None
+            self._reply_response(request_id, "export_html", {"path": str(target)})
+            return None
+        if msg_type == "get_session_stats":
+            with self._lock:
+                count = len(self.messages)
+            self._reply_response(
+                request_id,
+                "get_session_stats",
+                {
+                    "sessionId": self.session_id,
+                    "messageCount": count,
+                    "turns": max(0, count // 2),
+                    "tokensIn": 1200,
+                    "tokensOut": 300,
+                },
+            )
             return None
         if msg_type == "extension_ui_response":
             permission_id = str(message.get("permissionId") or message.get("id") or "")
@@ -257,6 +356,35 @@ class FakePi:
     # ---- 响应 -----------------------------------------------------------
     def _reply(self, request_id: Any, result: dict[str, Any]) -> None:
         self.send({"type": "result", "id": request_id, "ok": True, "result": result})
+
+    def _reply_response(self, request_id: Any, command: str, data: dict[str, Any]) -> None:
+        """pi 真实回包形状：``{"type":"response","command":..,"success":true,"data":{..}}``。"""
+        self.send({"type": "response", "id": request_id, "command": command, "success": True, "data": data})
+
+    def _state(self) -> dict[str, Any]:
+        with self._lock:
+            session_id = self.session_id
+            name = self.session_name
+            model = dict(self.model)
+            level = self.thinking_level
+            count = len(self.messages)
+            busy = self._busy
+        state: dict[str, Any] = {
+            "model": model,
+            "thinkingLevel": level,
+            "isStreaming": busy,
+            "isCompacting": False,
+            "steeringMode": "all",
+            "followUpMode": "all",
+            "sessionFile": str(self.session_dir / f"{session_id}.jsonl"),
+            "sessionId": session_id,
+            "autoCompactionEnabled": True,
+            "messageCount": count,
+            "pendingMessageCount": 0,
+        }
+        if name:
+            state["sessionName"] = name
+        return state
 
     def _reply_error(self, request_id: Any, message: str, *, code: str = "INTERNAL_ERROR") -> None:
         self.send({"type": "error", "id": request_id, "error": {"code": code, "message": message}})

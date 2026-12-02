@@ -52,6 +52,7 @@ public enum BridgeEvent: Sendable {
     case helloAck(HelloAck)
     case streamDelta(StreamDelta)
     case streamResend(StreamResend)
+    case messageUser(MessageUser)
     case turnStarted(TurnStarted)
     case turnEnded(TurnEnded)
     case permissionRequest(UiRequest)

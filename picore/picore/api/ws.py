@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Mapping
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -36,6 +37,31 @@ TYPE_ALIASES = {
     "getMessages": "get_messages",
     "newSession": "new_session",
     "switchSession": "switch_session",
+    "getState": "get_state",
+    "getAvailableModels": "get_available_models",
+    "setModel": "set_model",
+    "cycleModel": "cycle_model",
+    "setThinkingLevel": "set_thinking_level",
+    "cycleThinkingLevel": "cycle_thinking_level",
+    "setSessionName": "set_session_name",
+    "exportHtml": "export_html",
+    "getSessionStats": "get_session_stats",
+}
+
+#: 只读模式（PI_WEB_TOKEN=off）下必须拒绝的命令：都会改变 pi 的状态或写盘。
+WRITE_COMMANDS = {
+    "prompt",
+    "steer",
+    "abort",
+    "new_session",
+    "switch_session",
+    "compact",
+    "set_model",
+    "cycle_model",
+    "set_thinking_level",
+    "cycle_thinking_level",
+    "set_session_name",
+    "export_html",
 }
 
 
@@ -43,6 +69,49 @@ def _major(version: str | None) -> str:
     if not version:
         return ""
     return str(version).split(".")[0]
+
+
+def _origin_of(connection: ClientConnection) -> tuple[str, str]:
+    """按连接信息推断用户消息来源 ``(origin, originLabel)``。
+
+    优先认 hello 里的 clientKind；缺失时按认证身份回落：配对设备的 token 说明是手机端，
+    静态 token（或本机直连）说明是 Mac 壳，其余按接口调用处理。
+    """
+    kind = (connection.client_kind or "").strip().lower()
+    device_kind = (connection.auth.device_kind or "").strip().lower()
+    # 静态 token 场景 auth 会造一个 device_kind="mac"、name="local" 的占位身份，
+    # 那里的 name 不是设备名（取来展示会变成「来自 local」），只在真实配对设备上采用。
+    paired = bool(device_kind) and device_kind != "mac"
+    device_name = (connection.auth.device_name or "").strip() if paired else ""
+    if kind in {"mac", "macos", "desktop", "app"}:
+        return "mac", device_name
+    if kind in {"pwa", "web", "mobile", "ios", "android"}:
+        return "pwa", device_name
+    if paired:
+        return "pwa", device_name
+    if device_kind == "mac" or connection.auth.is_local:
+        return "mac", device_name
+    return "api", device_name
+
+
+def _resolve_export_path(project_path: Path, raw: Any) -> str | None:
+    """导出的 HTML 只允许落在项目目录内（FR-504 路径前缀校验）；不传则交给 pi 决定。"""
+    if raw is None or str(raw).strip() == "":
+        return None
+    candidate = Path(str(raw)).expanduser()
+    if not candidate.is_absolute():
+        raise PimacError(ErrorCode.BAD_REQUEST, "导出路径必须是绝对路径。")
+    root = Path(project_path).resolve()
+    resolved = candidate.resolve()
+    if resolved != root and root not in resolved.parents:
+        raise PimacError(
+            ErrorCode.BAD_REQUEST,
+            "导出路径必须位于项目目录内。",
+            details={"path": str(resolved), "project": str(root)},
+        )
+    if resolved.suffix.lower() not in {".html", ".htm"}:
+        resolved = resolved.with_suffix(".html")
+    return str(resolved)
 
 
 @dataclass
@@ -54,6 +123,8 @@ class ClientConnection:
     queue: asyncio.Queue[str] = field(default_factory=lambda: asyncio.Queue(maxsize=2048))
     connected_at: float = field(default_factory=time.time)
     dropped: int = 0
+    #: hello.clientKind 原样保存（mac / pwa / unknown），用于给用户消息标注来源。
+    client_kind: str = ""
 
     def push(self, message: Mapping[str, Any]) -> None:
         payload = json.dumps(message, ensure_ascii=False, default=str)
@@ -154,6 +225,7 @@ def create_ws_router(*, app_state) -> APIRouter:
                 "capabilities": dict(SERVER_CAPABILITIES),
                 "ts": time.time(),
             }
+            connection.client_kind = str(hello.get("clientKind") or "")
             await connection.queue.put(json.dumps(ack, ensure_ascii=False))
             # 断点续传：hello.lastSeq = {messageId: seq}
             project_id = hello.get("projectId")
@@ -259,21 +331,33 @@ async def _dispatch(engine, connection: ClientConnection, message: dict[str, Any
         if not project_id:
             raise PimacError(ErrorCode.BAD_REQUEST, "该消息必须携带 projectId。")
         runtime = engine.supervisor.find(str(project_id))
-        if msg_type in {"prompt", "steer", "abort", "new_session", "switch_session", "compact"} and connection.auth.readonly:
+        if msg_type in WRITE_COMMANDS and connection.auth.readonly:
             raise PimacError(ErrorCode.READ_ONLY_MODE, "当前为只读模式，服务端拒绝执行类请求。")
 
         if msg_type == "prompt":
             if runtime is None:
                 raise PimacError(ErrorCode.PROJECT_NOT_FOUND, "项目未登记。", details={"projectId": project_id})
+            origin, origin_label = _origin_of(connection)
             turn_id = await asyncio.to_thread(
-                runtime.prompt, message.get("text") or "", message.get("images")
+                runtime.prompt,
+                message.get("text") or "",
+                message.get("images"),
+                origin,
+                origin_label,
             )
             reply({"type": "result", "action": "prompt", "turnId": turn_id})
             return
         if msg_type == "steer":
             if runtime is None:
                 raise PimacError(ErrorCode.PROJECT_NOT_FOUND, "项目未登记。", details={"projectId": project_id})
-            request = await asyncio.to_thread(runtime.steer, message.get("text") or "", message.get("images"))
+            origin, origin_label = _origin_of(connection)
+            request = await asyncio.to_thread(
+                runtime.steer,
+                message.get("text") or "",
+                message.get("images"),
+                origin,
+                origin_label,
+            )
             reply({"type": "result", "action": "steer", "requestId": request})
             return
         if msg_type == "abort":
@@ -310,8 +394,71 @@ async def _dispatch(engine, connection: ClientConnection, message: dict[str, Any
         if msg_type == "compact":
             if runtime is None:
                 raise PimacError(ErrorCode.PROJECT_NOT_FOUND, "项目未登记。", details={"projectId": project_id})
-            result = await asyncio.to_thread(runtime.compact)
+            result = await asyncio.to_thread(runtime.compact, message.get("instructions"))
             reply({"type": "result", "action": "compact", "result": result})
+            return
+        # ---- 控制面（与 CLI 对齐）-----------------------------------------
+        if msg_type == "get_state":
+            if runtime is None:
+                raise PimacError(ErrorCode.PROJECT_NOT_FOUND, "项目未登记。", details={"projectId": project_id})
+            state = await asyncio.to_thread(runtime.state_snapshot)
+            reply({"type": "session.state", **state})
+            return
+        if msg_type == "get_available_models":
+            if runtime is None:
+                raise PimacError(ErrorCode.PROJECT_NOT_FOUND, "项目未登记。", details={"projectId": project_id})
+            result = await asyncio.to_thread(runtime.list_models)
+            reply({"type": "result", "action": "get_available_models", "result": result})
+            return
+        if msg_type == "set_model":
+            if runtime is None:
+                raise PimacError(ErrorCode.PROJECT_NOT_FOUND, "项目未登记。", details={"projectId": project_id})
+            result = await asyncio.to_thread(
+                runtime.set_model, str(message.get("provider") or ""), str(message.get("modelId") or "")
+            )
+            reply({"type": "result", "action": "set_model", "result": result})
+            return
+        if msg_type == "cycle_model":
+            if runtime is None:
+                raise PimacError(ErrorCode.PROJECT_NOT_FOUND, "项目未登记。", details={"projectId": project_id})
+            result = await asyncio.to_thread(runtime.cycle_model)
+            reply({"type": "result", "action": "cycle_model", "result": result})
+            return
+        if msg_type == "set_thinking_level":
+            if runtime is None:
+                raise PimacError(ErrorCode.PROJECT_NOT_FOUND, "项目未登记。", details={"projectId": project_id})
+            result = await asyncio.to_thread(runtime.set_thinking_level, str(message.get("level") or ""))
+            reply({"type": "result", "action": "set_thinking_level", "result": result})
+            return
+        if msg_type == "cycle_thinking_level":
+            if runtime is None:
+                raise PimacError(ErrorCode.PROJECT_NOT_FOUND, "项目未登记。", details={"projectId": project_id})
+            result = await asyncio.to_thread(runtime.cycle_thinking_level)
+            reply({"type": "result", "action": "cycle_thinking_level", "result": result})
+            return
+        if msg_type == "set_session_name":
+            if runtime is None:
+                raise PimacError(ErrorCode.PROJECT_NOT_FOUND, "项目未登记。", details={"projectId": project_id})
+            name = str(message.get("name") or "").strip()
+            if not name:
+                raise PimacError(ErrorCode.BAD_REQUEST, "会话名称不能为空。")
+            if len(name) > 200:
+                raise PimacError(ErrorCode.BAD_REQUEST, "会话名称过长（上限 200 字符）。")
+            result = await asyncio.to_thread(runtime.rename_session, name)
+            reply({"type": "result", "action": "set_session_name", "result": result})
+            return
+        if msg_type == "export_html":
+            if runtime is None:
+                raise PimacError(ErrorCode.PROJECT_NOT_FOUND, "项目未登记。", details={"projectId": project_id})
+            output_path = _resolve_export_path(runtime.project.path, message.get("path") or message.get("outputPath"))
+            result = await asyncio.to_thread(runtime.export_html, output_path)
+            reply({"type": "result", "action": "export_html", "result": result})
+            return
+        if msg_type == "get_session_stats":
+            if runtime is None:
+                raise PimacError(ErrorCode.PROJECT_NOT_FOUND, "项目未登记。", details={"projectId": project_id})
+            result = await asyncio.to_thread(runtime.session_stats)
+            reply({"type": "result", "action": "get_session_stats", "result": result})
             return
         if msg_type == "stream.resend":
             if runtime is None:

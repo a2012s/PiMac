@@ -204,6 +204,9 @@ public final class AppModel: ObservableObject {
         case .streamResend(let resend):
             sessions.apply(resend)
 
+        case .messageUser(let user):
+            sessions.adoptExternalUserMessage(user)
+
         case .turnStarted(let started):
             sessions.startTurn(started)
 

@@ -59,8 +59,70 @@ def build_switch_session(session_id: str, *, request_id: str | None = None) -> d
     return {"type": "switch_session", "id": request_id or new_id("switch-"), "sessionId": session_id}
 
 
-def build_compact(*, request_id: str | None = None) -> dict[str, Any]:
-    return {"type": "compact", "id": request_id or new_id("compact-")}
+def build_compact(instructions: str | None = None, *, request_id: str | None = None) -> dict[str, Any]:
+    payload: dict[str, Any] = {"type": "compact", "id": request_id or new_id("compact-")}
+    if instructions:
+        payload["customInstructions"] = instructions
+    return payload
+
+
+# ---- 控制面命令（模型 / 思考等级 / 会话命名 / 导出 / 统计）----------------
+#: pi 的 ThinkingLevel 全集（``pi --thinking`` 同源）。
+THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh")
+
+
+def build_get_state(*, request_id: str | None = None) -> dict[str, Any]:
+    return {"type": "get_state", "id": request_id or new_id("state-")}
+
+
+def build_get_available_models(*, request_id: str | None = None) -> dict[str, Any]:
+    return {"type": "get_available_models", "id": request_id or new_id("models-")}
+
+
+def build_set_model(provider: str, model_id: str, *, request_id: str | None = None) -> dict[str, Any]:
+    if not provider or not model_id:
+        raise PimacError(ErrorCode.BAD_REQUEST, "切换模型需要 provider 与 modelId。")
+    return {
+        "type": "set_model",
+        "id": request_id or new_id("setmodel-"),
+        "provider": provider,
+        "modelId": model_id,
+    }
+
+
+def build_cycle_model(*, request_id: str | None = None) -> dict[str, Any]:
+    return {"type": "cycle_model", "id": request_id or new_id("cyclemodel-")}
+
+
+def build_set_thinking_level(level: str, *, request_id: str | None = None) -> dict[str, Any]:
+    if level not in THINKING_LEVELS:
+        raise PimacError(
+            ErrorCode.BAD_REQUEST,
+            f"未知的思考等级：{level}（可选：{'/'.join(THINKING_LEVELS)}）。",
+            details={"level": level},
+        )
+    return {"type": "set_thinking_level", "id": request_id or new_id("setthinking-"), "level": level}
+
+
+def build_cycle_thinking_level(*, request_id: str | None = None) -> dict[str, Any]:
+    return {"type": "cycle_thinking_level", "id": request_id or new_id("cyclethinking-")}
+
+
+def build_set_session_name(name: str, *, request_id: str | None = None) -> dict[str, Any]:
+    if not name.strip():
+        raise PimacError(ErrorCode.BAD_REQUEST, "会话名称不能为空。")
+    return {"type": "set_session_name", "id": request_id or new_id("setname-"), "name": name}
+
+
+def build_export_html(output_path: str | None = None, *, request_id: str | None = None) -> dict[str, Any]:
+    payload: dict[str, Any] = {"type": "export_html", "id": request_id or new_id("export-")}
+    if output_path:
+        payload["outputPath"] = output_path
+    return payload
+
+
+def build_get_session_stats(*, request_id: str | None = None) -> dict[str, Any]:
+    return {"type": "get_session_stats", "id": request_id or new_id("stats-")}
 
 
 def build_ui_response(permission_id: str, decision: Mapping[str, Any], *, request_id: str | None = None) -> dict[str, Any]:

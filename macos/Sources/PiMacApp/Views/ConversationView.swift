@@ -247,7 +247,7 @@ struct MessageRowView: View {
 
     private var iconName: String {
         switch message.role {
-        case .user: return "person.fill"
+        case .user: return isFromMobile ? "iphone" : "person.fill"
         case .assistant: return "sparkles"
         case .system: return "gearshape.fill"
         }
@@ -321,9 +321,20 @@ struct MessageRowView: View {
         return parts.joined(separator: " ")
     }
 
+    /// 手机端发来的消息：换手机图标并加来源标签，让「这句话不是我在这台机器上说的」一眼可见。
+    private var isFromMobile: Bool {
+        guard message.role == .user else { return false }
+        return (message.origin ?? "") == "pwa"
+    }
+
     private var roleLabel: String {
         switch message.role {
-        case .user: return "我"
+        case .user:
+            if let label = message.originLabel?.trimmingCharacters(in: .whitespaces), !label.isEmpty,
+               (message.origin ?? "") != "mac" {
+                return "我 · 来自\(label)"
+            }
+            return "我"
         case .assistant: return "pi"
         case .system: return "系统"
         }

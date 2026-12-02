@@ -23,9 +23,18 @@ from .commands import (
     RpcClient,
     build_abort,
     build_compact,
+    build_cycle_model,
+    build_cycle_thinking_level,
+    build_export_html,
+    build_get_available_models,
     build_get_messages,
+    build_get_session_stats,
+    build_get_state,
     build_new_session,
     build_prompt,
+    build_set_model,
+    build_set_session_name,
+    build_set_thinking_level,
     build_steer,
     build_switch_session,
     build_ui_response,
@@ -42,6 +51,31 @@ STATE_READY = "ready"
 STATE_BUSY = "busy"
 STATE_CRASHED = "crashed"
 
+#: 用户消息来源。服务端只认这几种，其余一律归为 unknown（避免客户端塞任意字符串）。
+MESSAGE_ORIGINS = ("mac", "pwa", "cli", "api", "unknown")
+ORIGIN_LABELS = {
+    "mac": "本机",
+    "pwa": "手机",
+    "cli": "终端",
+    "api": "接口",
+    "unknown": "未知来源",
+}
+
+
+def normalize_origin(origin: str | None, label: str | None = None) -> tuple[str, str]:
+    """把客户端声明的来源收敛成 ``(origin, originLabel)``。
+
+    originLabel 优先用客户端给的设备名（如 ``iPhone``），否则回落到中文默认名。
+    两个字段都只做展示用途，不参与任何鉴权判定。
+    """
+    key = (origin or "").strip().lower()
+    if key not in MESSAGE_ORIGINS:
+        key = "unknown"
+    text = (label or "").strip()[:64]
+    if not text:
+        text = ORIGIN_LABELS[key]
+    return key, text
+
 
 @dataclass(slots=True)
 class TurnState:
@@ -50,6 +84,7 @@ class TurnState:
     started_at: float
     prompt_preview: str = ""
     aborted: bool = False
+    origin: str = "unknown"
 
 
 class ProjectRuntime:
@@ -266,9 +301,16 @@ class ProjectRuntime:
                 "当前为只读模式（PI_WEB_TOKEN=off），服务端拒绝执行类请求。",
             )
 
-    def prompt(self, text: str, images: list[dict[str, Any]] | None = None) -> str:
+    def prompt(
+        self,
+        text: str,
+        images: list[dict[str, Any]] | None = None,
+        origin: str | None = None,
+        origin_label: str | None = None,
+    ) -> str:
         self._require_writable()
         self.ensure_started()
+        source, source_label = normalize_origin(origin, origin_label)
         with self._lock:
             if self.turn is not None:
                 raise PimacError(
@@ -282,6 +324,7 @@ class ProjectRuntime:
                 message_id=uuid.uuid4().hex,
                 started_at=self._clock(),
                 prompt_preview=text[:200],
+                origin=source,
             )
             self.turn = turn
             self.state = STATE_BUSY
@@ -293,7 +336,31 @@ class ProjectRuntime:
             argv=["prompt"],
             project=self.project_id,
             result="ok",
-            detail={"turnId": turn.turn_id, "requestId": request_id, "chars": len(text), "images": len(prepared["images"])},
+            detail={
+                "turnId": turn.turn_id,
+                "requestId": request_id,
+                "chars": len(text),
+                "images": len(prepared["images"]),
+                "origin": source,
+            },
+        )
+        # 用户消息由服务端统一广播：pi 不会把 prompt 文本回推，各端各自本地回显的
+        # 话，一端发的消息另一端永远看不到（手机发起的对话在 Mac 上整段缺失）。
+        # 先发 message.user 再发 turn.started，保证接收方按「用户先说话、AI 后响应」排序。
+        self._publish(
+            {
+                "type": "message.user",
+                "id": uuid.uuid4().hex,
+                "projectId": self.project_id,
+                "turnId": turn.turn_id,
+                "messageId": turn.message_id,
+                "sessionId": self.session_id,
+                "text": text[:20000],
+                "imageCount": len(prepared["images"]),
+                "origin": source,
+                "originLabel": source_label,
+                "at": turn.started_at,
+            }
         )
         self._publish(
             {
@@ -309,9 +376,16 @@ class ProjectRuntime:
         )
         return turn.turn_id
 
-    def steer(self, text: str, images: list[dict[str, Any]] | None = None) -> str:
+    def steer(
+        self,
+        text: str,
+        images: list[dict[str, Any]] | None = None,
+        origin: str | None = None,
+        origin_label: str | None = None,
+    ) -> str:
         self._require_writable()
         self.ensure_started()
+        source, source_label = normalize_origin(origin, origin_label)
         with self._lock:
             if self.turn is None:
                 raise PimacError(ErrorCode.AGENT_BUSY, "当前没有进行中的 turn，无法 steer。")
@@ -324,7 +398,25 @@ class ProjectRuntime:
             argv=["steer"],
             project=self.project_id,
             result="ok",
-            detail={"turnId": turn_id, "requestId": request_id, "chars": len(text)},
+            detail={"turnId": turn_id, "requestId": request_id, "chars": len(text), "origin": source},
+        )
+        # steer 不新开 turn，没有自己的 messageId；用 requestId 作为这条用户消息的标识，
+        # 各端按 origin 决定是本地已回显还是补一条。
+        self._publish(
+            {
+                "type": "message.user",
+                "id": uuid.uuid4().hex,
+                "projectId": self.project_id,
+                "turnId": turn_id,
+                "messageId": request_id,
+                "sessionId": self.session_id,
+                "text": text[:20000],
+                "imageCount": len(prepared["images"]),
+                "origin": source,
+                "originLabel": source_label,
+                "at": self._clock(),
+                "steer": True,
+            }
         )
         return request_id
 
@@ -380,12 +472,198 @@ class ProjectRuntime:
         self._publish({"type": "session.switched", "projectId": self.project_id, "sessionId": session_id})
         return response
 
-    def compact(self) -> dict[str, Any]:
+    def compact(self, instructions: str | None = None) -> dict[str, Any]:
         self._require_writable()
         self.ensure_started()
-        response = self.rpc.request(build_compact())
+        response = self.rpc.request(build_compact(instructions))
         self._publish({"type": "session.compacted", "projectId": self.project_id, "sessionId": self.session_id or ""})
         return response
+
+    # ---- 控制面（与 CLI 对齐：模型 / 思考等级 / 命名 / 导出 / 统计）-----
+    def state_snapshot(self) -> dict[str, Any]:
+        """只读：把 pi ``get_state`` 的 data 收敛成协议里的 sessionState。"""
+        self.ensure_started()
+        response = self.rpc.request(build_get_state())
+        data = response.get("data")
+        data = data if isinstance(data, Mapping) else {}
+        model = data.get("model")
+        model = model if isinstance(model, Mapping) else {}
+        return {
+            "sessionId": str(data.get("sessionId") or self.session_id or ""),
+            "modelId": str(model.get("id") or model.get("modelId") or ""),
+            "provider": str(model.get("provider") or ""),
+            "modelName": str(model.get("name") or model.get("displayName") or ""),
+            "thinkingLevel": str(data.get("thinkingLevel") or "off"),
+            "sessionName": str(data.get("sessionName") or ""),
+            "isStreaming": bool(data.get("isStreaming")),
+            "isCompacting": bool(data.get("isCompacting")),
+            "messageCount": int(data.get("messageCount") or 0),
+        }
+
+    def _ensure_session_id(self) -> str:
+        """会话 ID 可能尚未由 pi 事件回填，写操作广播前补齐一次，避免下发空串。"""
+        if self.session_id:
+            return self.session_id
+        try:
+            state = self.state_snapshot()
+        except PimacError:
+            return ""
+        session_id = str(state.get("sessionId") or "")
+        if session_id:
+            self.session_id = session_id
+        return session_id
+
+    def _publish_state(self) -> dict[str, Any]:
+        state = self.state_snapshot()
+        self._publish(
+            {
+                "type": "session.state",
+                "id": uuid.uuid4().hex,
+                "projectId": self.project_id,
+                **state,
+            }
+        )
+        return state
+
+    def list_models(self) -> dict[str, Any]:
+        self.ensure_started()
+        response = self.rpc.request(build_get_available_models())
+        data = response.get("data")
+        data = data if isinstance(data, Mapping) else {}
+        models = data.get("models")
+        models = models if isinstance(models, list) else []
+        items = [
+            {
+                "id": str((item or {}).get("id") or (item or {}).get("modelId") or ""),
+                "provider": str((item or {}).get("provider") or ""),
+                "name": str((item or {}).get("name") or (item or {}).get("displayName") or ""),
+            }
+            for item in models
+            if isinstance(item, Mapping)
+        ]
+        return {"models": [item for item in items if item["id"]], "count": len(items)}
+
+    def set_model(self, provider: str, model_id: str) -> dict[str, Any]:
+        self._require_writable()
+        self.ensure_started()
+        response = self.rpc.request(build_set_model(provider, model_id))
+        self._audit.record(
+            actor="user",
+            action="pi.set_model",
+            argv=["set_model"],
+            project=self.project_id,
+            result="ok",
+            detail={"provider": provider, "modelId": model_id},
+        )
+        self._publish_state()
+        return response
+
+    def cycle_model(self) -> dict[str, Any]:
+        self._require_writable()
+        self.ensure_started()
+        response = self.rpc.request(build_cycle_model())
+        data = response.get("data")
+        detail = {"cycle": "model"}
+        if isinstance(data, Mapping) and isinstance(data.get("model"), Mapping):
+            detail["modelId"] = str(data["model"].get("id") or "")
+            detail["provider"] = str(data["model"].get("provider") or "")
+        self._audit.record(
+            actor="user",
+            action="pi.cycle_model",
+            argv=["cycle_model"],
+            project=self.project_id,
+            result="ok",
+            detail=detail,
+        )
+        self._publish_state()
+        return response
+
+    def set_thinking_level(self, level: str) -> dict[str, Any]:
+        self._require_writable()
+        self.ensure_started()
+        response = self.rpc.request(build_set_thinking_level(level))
+        self._audit.record(
+            actor="user",
+            action="pi.set_thinking",
+            argv=["set_thinking_level"],
+            project=self.project_id,
+            result="ok",
+            detail={"level": level},
+        )
+        self._publish_state()
+        return response
+
+    def cycle_thinking_level(self) -> dict[str, Any]:
+        self._require_writable()
+        self.ensure_started()
+        response = self.rpc.request(build_cycle_thinking_level())
+        data = response.get("data")
+        level = str(data.get("level") or "") if isinstance(data, Mapping) else ""
+        self._audit.record(
+            actor="user",
+            action="pi.cycle_thinking",
+            argv=["cycle_thinking_level"],
+            project=self.project_id,
+            result="ok",
+            detail={"level": level},
+        )
+        self._publish_state()
+        return response
+
+    def rename_session(self, name: str) -> dict[str, Any]:
+        self._require_writable()
+        self.ensure_started()
+        response = self.rpc.request(build_set_session_name(name))
+        self._audit.record(
+            actor="user",
+            action="pi.set_session_name",
+            argv=["set_session_name"],
+            project=self.project_id,
+            result="ok",
+            detail={"name": name},
+        )
+        self._publish(
+            {
+                "type": "session.renamed",
+                "id": uuid.uuid4().hex,
+                "projectId": self.project_id,
+                "sessionId": self._ensure_session_id(),
+                "name": name,
+            }
+        )
+        self._publish_state()
+        return response
+
+    def export_html(self, output_path: str | None = None) -> dict[str, Any]:
+        self._require_writable()
+        self.ensure_started()
+        response = self.rpc.request(build_export_html(output_path))
+        data = response.get("data")
+        path = str(data.get("path") or "") if isinstance(data, Mapping) else ""
+        self._audit.record(
+            actor="user",
+            action="pi.export_html",
+            argv=["export_html"],
+            project=self.project_id,
+            result="ok",
+            detail={"path": path},
+        )
+        self._publish(
+            {
+                "type": "session.exported",
+                "id": uuid.uuid4().hex,
+                "projectId": self.project_id,
+                "sessionId": self._ensure_session_id(),
+                "path": path,
+            }
+        )
+        return {"path": path, "raw": dict(response)}
+
+    def session_stats(self) -> dict[str, Any]:
+        self.ensure_started()
+        response = self.rpc.request(build_get_session_stats())
+        data = response.get("data")
+        return {"stats": dict(data) if isinstance(data, Mapping) else {}, "raw": dict(response)}
 
     # ---- 权限回传 -------------------------------------------------------
     def deliver_permission(self, request: PermissionRequest) -> None:

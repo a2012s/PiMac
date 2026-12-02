@@ -160,6 +160,25 @@ public struct TurnStarted: Decodable, Sendable, Equatable {
     public let startedAt: Double?
 }
 
+/// `message.user`：一轮里真正被送进 pi 的用户消息（含手机端/PWA 发来的），
+/// 先于 `turn.started` 广播，用于把别的客户端说的话也显示在本机会话里。
+public struct MessageUser: Decodable, Sendable, Equatable {
+    public let projectId: String?
+    public let turnId: String?
+    public let messageId: String?
+    public let text: String
+    public let imageCount: Int?
+    /// mac / pwa / cli / api / unknown
+    public let origin: String?
+    /// 「本机」「手机」或配对设备名
+    public let originLabel: String?
+    public let at: Double?
+    public let steer: Bool?
+
+    /// 本机自己发起的消息：服务端也会广播回来，界面需接管本地回显而不是重复一条。
+    public var isLocalEcho: Bool { (origin ?? "unknown") == "mac" }
+}
+
 public struct TurnEnded: Decodable, Sendable, Equatable {
     public let projectId: String?
     public let turnId: String

@@ -125,7 +125,7 @@ Token 校验顺序（`picore/picore/api/auth.py` `_resolve`）：
 
 ## 3. 消息族
 
-`protocol/bridge.schema.json` 的 `x-message-families` 定义了 11 个族：
+`protocol/bridge.schema.json` 的 `x-message-families` 定义了 14 个族：
 
 | 族 | 消息 |
 |---|---|
@@ -141,6 +141,8 @@ Token 校验顺序（`picore/picore/api/auth.py` `_resolve`）：
 | sys | `sys.health`、`error` |
 | pair | `pair.approve`、`pair.pending`、`pair.approved` |
 | result | `result` |
+| control | `get_state`、`get_available_models`、`set_model`、`cycle_model`、`set_thinking_level`、`cycle_thinking_level`、`set_session_name`、`export_html`、`get_session_stats` |
+| message | `message.user` |
 
 ### 3.1 客户端 → 服务端请求与响应映射
 
@@ -159,6 +161,15 @@ Token 校验顺序（`picore/picore/api/auth.py` `_resolve`）：
 | `compact` | 是 | 是 | `result`，`action="compact"`（`ws.py`） |
 | `stream.resend` | 是 | 否 | `stream.resend`（`ws.py`） |
 | `ui.response` | 是 | 否 | `result`，`action="ui.response"`（`ws.py`） |
+| `get_state` | 是 | 否 | `session.state`（`ws.py`） |
+| `get_available_models` | 是 | 否 | `result`，`action="get_available_models"`（`ws.py`） |
+| `set_model` | 是 | 是 | `session.state`（`ws.py`） |
+| `cycle_model` | 是 | 是 | `session.state`（`ws.py`） |
+| `set_thinking_level` | 是 | 是 | `session.state`（`ws.py`） |
+| `cycle_thinking_level` | 是 | 是 | `session.state`（`ws.py`） |
+| `set_session_name` | 是 | 是 | `session.renamed`（`ws.py`） |
+| `export_html` | 是 | 是 | `session.exported`（`ws.py`） |
+| `get_session_stats` | 是 | 否 | `result`，`action="get_session_stats"`（`ws.py`） |
 
 规则：
 
@@ -166,6 +177,17 @@ Token 校验顺序（`picore/picore/api/auth.py` `_resolve`）：
 - 只读模式下 `prompt` / `steer` / `abort` / `new_session` / `switch_session` / `compact` 六类一律抛 `READ_ONLY_MODE`（`ws.py`）。这是**服务端拒绝**，不是前端灰化按钮。
 - 未知 `type` → `BAD_REQUEST`，`details.type` 给出原值（`ws.py`）。
 - 所有响应帧统一带 `replyTo`（= 请求 `id`）、`id`、`ts`，若请求带 `projectId` 则回填（`ws.py`）。
+
+### 3.1.1 用户消息广播（`message.user`）
+
+`prompt` / `steer` 落进 pi 之前，PiCore 先向**该项目所有连接**广播一条 `message.user`，再发 `turn.started`
+（`supervisor.py` 的 `prompt` / `steer`）。pi 自己不会把 prompt 文本回推，所以这条广播是"谁在说话"的唯一来源：
+
+- 字段：`type`、`id`、`projectId`、`turnId`、`messageId`、`sessionId`、`text`（≤20000 字）、`imageCount`、`origin`、`originLabel`、`at`；`steer` 为 `true` 时表示这是打断当前轮次追加的补充指令（此时 `messageId` 取请求 `id`）。
+- `origin` 取值：`mac` / `pwa` / `cli` / `api` / `unknown`（`supervisor.py` `MESSAGE_ORIGINS`）。
+- `originLabel` 是给界面看的展示名，默认「本机」「手机」「终端」「接口」「未知来源」；配对设备可用设备名覆盖（`normalize_origin`）。仅配对设备（device token）才采用设备名——静态 token 的身份占位名是 `local`，取来展示会变成「来自 local」。
+- 判定顺序（`ws.py` `_origin_of`）：`hello.clientKind` → 已配对设备（判 `pwa`）→ 静态 token / 本机直连（判 `mac`）→ 其余判 `api`。
+- 客户端约定：**本机回显与服务端广播会重复**，收到 `origin="mac"` 且与自己刚发出的文本相同时，应以 `messageId` 接管本地回显而不是再追加一条（Mac 侧 `SessionStore.adoptExternalUserMessage`、web 侧 `applyIncomingUserMessage`）。
 
 ### 3.2 兼容别名
 

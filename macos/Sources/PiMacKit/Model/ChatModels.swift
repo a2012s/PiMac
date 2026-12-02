@@ -57,6 +57,10 @@ public struct ChatMessage: Sendable, Equatable, Identifiable {
     /// 这条 assistant 消息的 token 用量与模型（来自 `usage.message` 帧，可缺失）。
     public var usage: TokenUsage?
     public var model: String?
+    /// 用户消息的来源键（`mac` / `pwa` / `cli` / `api` / `unknown`），仅 user 消息有值。
+    public var origin: String?
+    /// 来源展示名（「本机」「手机」或配对设备名），仅 user 消息有值。
+    public var originLabel: String?
 
     public var id: String { messageId }
 
@@ -70,7 +74,9 @@ public struct ChatMessage: Sendable, Equatable, Identifiable {
         createdAt: Double? = nil,
         permissionIds: [String] = [],
         usage: TokenUsage? = nil,
-        model: String? = nil
+        model: String? = nil,
+        origin: String? = nil,
+        originLabel: String? = nil
     ) {
         self.messageId = messageId
         self.role = role
@@ -82,6 +88,8 @@ public struct ChatMessage: Sendable, Equatable, Identifiable {
         self.permissionIds = permissionIds
         self.usage = usage
         self.model = model
+        self.origin = origin
+        self.originLabel = originLabel
     }
 
     public var isEmpty: Bool {

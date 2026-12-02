@@ -412,6 +412,11 @@ public actor BridgeClient {
             // "覆盖"分支，把已渲染的前缀清掉），表现为历史内容被新流覆盖、丢字。
             continuation.yield(.streamResend(resend))
 
+        case "message.user":
+            if let user = try? decoder.decode(MessageUser.self, from: data) {
+                continuation.yield(.messageUser(user))
+            }
+
         case "turn.started":
             if let started = try? decoder.decode(TurnStarted.self, from: data) {
                 currentTurnId = started.turnId

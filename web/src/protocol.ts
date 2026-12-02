@@ -124,6 +124,22 @@ export interface UiResolved extends Omit<Envelope, 'projectId'> {
   resolvedAt?: number;
 }
 
+/** `message.user`：一轮里真正送进 pi 的用户消息（含手机端发来的），先于 turn.started 广播。 */
+export interface MessageUserFrame extends Envelope {
+  type: 'message.user';
+  projectId: string;
+  turnId?: string | null;
+  messageId?: string | null;
+  text: string;
+  imageCount?: number | null;
+  /** mac / pwa / cli / api / unknown */
+  origin?: string | null;
+  /** 「本机」「手机」或配对设备名 */
+  originLabel?: string | null;
+  at?: number | null;
+  steer?: boolean | null;
+}
+
 export interface TurnStarted extends Envelope {
   type: 'turn.started';
   projectId: string;
@@ -212,6 +228,7 @@ export type ServerFrame =
   | StreamResend
   | UiRequest
   | UiResolved
+  | MessageUserFrame
   | TurnStarted
   | TurnEnded
   | PiEvent
