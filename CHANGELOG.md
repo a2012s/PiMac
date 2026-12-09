@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-10
+
+### 新增
+
+- macOS 设置面板新增「本机 Token」区块：直接读取 `~/Library/Application Support/PiMac/token` 并展示，提供一键复制到剪贴板，免去手动翻文件。token 仍只落在该 0600 文件与环境变量中，不写入 `state.json`、不进日志。
+
 ## [0.4.0] - 2026-12-03
 
 ### 新增

@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS%2014%2B-lightgrey.svg)](./macos/Package.swift)
 [![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](./picore/pyproject.toml)
-[![Version](https://img.shields.io/badge/version-0.4.0-blue.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.4.1-blue.svg)](./CHANGELOG.md)
 
 [English](./README.en.md) | 简体中文
 
@@ -35,7 +35,7 @@
 | 命令风险识别 | `GET /api/translate/rules`、`POST /api/translate` | 41 条规则表（`picore/picore/translate/commands.json`），输出风险等级与理由，**不执行命令** |
 | 审计 | `GET /api/audit` | 每条敏感动作写 `logs/audit.log`（JSONL）：时间、argv、发起端、结果 |
 
-服务端同时也是一台静态文件服务器：`picore/picore/static/` 存在时，`/`、`/index.html`、`/manifest.webmanifest`、`/sw.js` 与 `/static/*` 会把 Web 构建产物直接送出去（`api/static.py`），所以 PWA 可以先挂在这台本机服务上装到手机桌面，不必另起前端服务。
+服务端同时也是一台静态文件服务器（`api/static.py`）：`picore/picore/static/` 里有构建产物时，`/`、`/index.html`、`/manifest.webmanifest`、`/sw.js` 优先送 `web/dist` 的内容，`/static/*`、`/assets/*`（Vite 产物）、`/icons/*`（PWA 图标）按同名前缀托管；目录不存在或缺对应文件时才回落到内置自检页，所以 PWA 可以先挂在这台本机服务上装到手机桌面，不必另起前端服务。产物同步用 `bash deploy/sync_pwa.sh`（`--skip-build` 只同步不构建，`--clean` 摘掉产物），同步后需重启 picore 才生效。
 
 ### macOS 原生壳（`macos/`）
 
@@ -50,7 +50,7 @@
 - React + Vite，零依赖 Markdown 渲染（零 KaTeX、零 WebView），`web/src/bridge/client.ts` 复用同一份 WS 协议。
 - 界面：连接页（`ConnectScreen`）、对话流（`ChatView` / `Composer`）、会话抽屉、文件、权限卡片、只读模式横幅；模型选择在 `hooks/useModel.ts`，网络错误统一在 `state/model.ts` 归一化。
 - 单测在 `web/tests/`（Vitest + Testing Library，jsdom 环境，126 个用例）：断线台账按 seq 重建、Markdown 与链接安全、协议样例、权限卡片与输入框交互。
-- 可装成 PWA：`public/manifest.webmanifest` + `public/sw.js`，构建产物既可自己 `npm run dev`，也可由 picore 静态托管（见上一节）。
+- 可装成 PWA：`public/manifest.webmanifest` + `public/sw.js`，构建产物既可自己 `npm run dev`，也可由 picore 静态托管（`bash deploy/sync_pwa.sh` 同步到 `picore/picore/static/` 后重启后端，手机用 `http://<Mac局域网IP>:8787/` 打开）。注意 PWA 的 service worker 只在安全上下文（HTTPS 或 localhost）注册，手机经局域网 http 访问时页面可用、离线壳不生效，需要完整 PWA 能力得走 HTTPS 入口。
 
 ---
 
