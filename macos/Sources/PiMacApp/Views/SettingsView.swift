@@ -19,6 +19,13 @@ struct SettingsView: View {
     @State private var statusIsError = false
     @State private var isWorking = false
 
+    // MARK: - 本机 Token
+
+    /// 从 ~/Library/Application Support/PiMac/token 读取的本机 token；nil 表示尚未就绪或未找到。
+    @State private var tokenText: String? = nil
+    @State private var tokenLoading = false
+    @State private var tokenError: String? = nil
+
     private var effectiveName: String {
         let trimmed = customName.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? selectedName : trimmed
@@ -66,6 +73,8 @@ struct SettingsView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     Divider()
+                    tokenSection
+                    Divider()
                     startupSection
                     footnote
                 }
@@ -79,6 +88,8 @@ struct SettingsView: View {
             await model.refreshProviderCatalog()
             await model.refreshSecretStatuses()
             model.refreshLaunchAtLogin()
+            // 本机 Token：从本地文件读取（不经过网络，不写入任何配置）。
+            await loadToken()
         }
         // 输入一变，上一次的绿灯就作废——避免换了 key 还挂着旧结论。
         .onChange(of: secretValue) { _, _ in
@@ -350,6 +361,86 @@ struct SettingsView: View {
                 Spacer()
             }
         }
+    }
+
+    // MARK: - 本机 Token（B8：token 只读，不写入任何配置）
+
+    private var tokenSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("本机 Token")
+                .font(.subheadline.weight(.semibold))
+
+            if tokenLoading {
+                ProgressView().frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 4)
+            } else if let error = tokenError {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(Color.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let text = tokenText {
+                HStack(spacing: 6) {
+                    Text(text)
+                        .font(.system(.body, design: .monospaced))
+                        .lineLimit(2)
+                        .textSelection(.enabled)
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                        .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+                        .padding(4)
+
+                    Button(action: copyToken) {
+                        Image(systemName: "doc.on.doc.fill")
+                            .foregroundStyle(Color.accentColor)
+                            .help("复制本机 token")
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(tokenText == nil || tokenText!.isEmpty)
+                }
+                .padding(.horizontal, -2)
+
+                Text("该 token 用于本机 PiCore 鉴权（Authorization / x-pimac-token / ?token=），仅本机有效。如需在局域网手机 PWA 中使用，请确保连接的是同一台机器。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("尚未找到本机 token：请先启动 PiCore（python -m picore）后再查看。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// 读取 ~/Library/Application Support/PiMac/token 并复制到剪贴板。
+    private func loadToken() async {
+        tokenLoading = true
+        defer { tokenLoading = false }
+        do {
+            let home = NSHomeDirectory()
+            let tokenPath = URL(fileURLWithPath: home)
+                .appendingPathComponent("Library/Application Support/PiMac/token")
+            if !FileManager.default.fileExists(atPath: tokenPath.path) {
+                tokenError = "未找到本机 token 文件：\(tokenPath.path)"
+                return
+            }
+            let text = try String(contentsOf: tokenPath, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.isEmpty {
+                tokenError = "本机 token 文件为空，请重新启动 PiCore。"
+                return
+            }
+            tokenText = text
+        } catch {
+            tokenError = "读取本机 token 失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 将当前已读取的 token 复制到剪贴板。
+    private func copyToken() {
+        guard let text = tokenText, !text.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        statusMessage = "已复制本机 token"
+        statusIsError = false
     }
 
     private var footnote: some View {

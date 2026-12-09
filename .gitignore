@@ -23,3 +23,6 @@ picore/build/
 
 # 本机临时诊断脚本 / 日志 / 截图（不入库）
 temp/
+
+# PWA 静态产物：由 deploy/sync_pwa.sh 从 web/dist 同步生成，不入库
+picore/picore/static/

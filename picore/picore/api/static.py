@@ -83,41 +83,96 @@ self.addEventListener('fetch', () => {});
 """
 
 
+def _resolve_under_static(rel: str) -> tuple[Path | None, Response | None]:
+    """把相对路径解析到静态目录内。
+
+    返回 ``(target, error)``：成功时 ``error is None`` 且 ``target`` 为可读文件；
+    失败时 ``target is None``，``error`` 为带状态码的响应。``.svg`` 一律视为不存在
+    （PRD FR-504：服务端不渲染 SVG）。
+    """
+    if not STATIC_ROOT.is_dir():
+        return None, JSONResponse(
+            {"error": {"code": "NOT_FOUND", "message": "未安装静态资源。"}}, status_code=404
+        )
+    root = STATIC_ROOT.resolve()
+    try:
+        target = (root / rel).resolve()
+    except (OSError, ValueError):
+        return None, JSONResponse(
+            {"error": {"code": "PATH_ESCAPE", "message": "路径越界。"}}, status_code=403
+        )
+    if not target.is_relative_to(root):
+        return None, JSONResponse(
+            {"error": {"code": "PATH_ESCAPE", "message": "路径越界。"}}, status_code=403
+        )
+    if target.suffix.lower() == ".svg" or not target.is_file():
+        return None, JSONResponse(
+            {"error": {"code": "NOT_FOUND", "message": "文件不存在。"}}, status_code=404
+        )
+    return target, None
+
+
+def _file_response(rel: str) -> Response | None:
+    """有构建产物则返回它，没有则返回 ``None``（调用方回落到内置页）。"""
+    target, _error = _resolve_under_static(rel)
+    if target is None:
+        return None
+    mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+    return Response(
+        content=target.read_bytes(),
+        media_type=mime,
+        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-cache"},
+    )
+
+
 def create_static_router() -> APIRouter:
     router = APIRouter(include_in_schema=False)
 
-    @router.get("/", response_class=HTMLResponse)
-    def index() -> HTMLResponse:
-        return HTMLResponse(INDEX_HTML)
-
-    @router.get("/index.html", response_class=HTMLResponse)
-    def index_html() -> HTMLResponse:
-        return HTMLResponse(INDEX_HTML)
-
-    @router.get("/manifest.webmanifest")
-    def manifest() -> JSONResponse:
-        return JSONResponse(MANIFEST, media_type="application/manifest+json")
-
-    @router.get("/sw.js")
-    def service_worker() -> Response:
-        return Response(content=SERVICE_WORKER, media_type="application/javascript")
-
-    @router.get("/static/{path:path}")
-    def static_file(path: str) -> Response:
-        if not STATIC_ROOT.is_dir():
-            return JSONResponse({"error": {"code": "NOT_FOUND", "message": "未安装静态资源。"}}, status_code=404)
-        target = (STATIC_ROOT / path).resolve()
-        try:
-            target.relative_to(STATIC_ROOT.resolve())
-        except ValueError:
-            return JSONResponse({"error": {"code": "PATH_ESCAPE", "message": "路径越界。"}}, status_code=403)
-        if target.suffix.lower() == ".svg" or not target.is_file():
-            return JSONResponse({"error": {"code": "NOT_FOUND", "message": "文件不存在。"}}, status_code=404)
+    def _required(rel: str) -> Response:
+        target, error = _resolve_under_static(rel)
+        if error is not None:
+            return error
+        assert target is not None
         mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
         return Response(
             content=target.read_bytes(),
             media_type=mime,
             headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-cache"},
         )
+
+    @router.get("/", response_class=HTMLResponse)
+    def index() -> Response:
+        # 装好 PWA 构建产物时优先送它；否则回落内置自检页。
+        return _file_response("index.html") or HTMLResponse(INDEX_HTML)
+
+    @router.get("/index.html", response_class=HTMLResponse)
+    def index_html() -> Response:
+        return _file_response("index.html") or HTMLResponse(INDEX_HTML)
+
+    @router.get("/manifest.webmanifest")
+    def manifest() -> Response:
+        return _file_response("manifest.webmanifest") or JSONResponse(
+            MANIFEST, media_type="application/manifest+json"
+        )
+
+    @router.get("/sw.js")
+    def service_worker() -> Response:
+        return _file_response("sw.js") or Response(
+            content=SERVICE_WORKER, media_type="application/javascript"
+        )
+
+    @router.get("/static/{path:path}")
+    def static_file(path: str) -> Response:
+        return _required(path)
+
+    # 构建产物里的 index.html 用相对路径引用资源（Vite base="."），
+    # 从 ``/`` 打开时会落到 ``/assets/*`` 与 ``/icons/*``，需一并托管。
+    @router.get("/assets/{path:path}")
+    def assets(path: str) -> Response:
+        return _required(f"assets/{path}")
+
+    @router.get("/icons/{path:path}")
+    def icons(path: str) -> Response:
+        return _required(f"icons/{path}")
 
     return router
