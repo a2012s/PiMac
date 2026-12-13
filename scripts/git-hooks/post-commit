@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# L0 自检闭环入口：commit 之后跑全量门禁，没全绿就软回滚这次提交。
+#
+# 注意别把它当纯检查看：post-commit 的退出码对已完成的提交没有约束力，
+# 真正起作用的是 gate-l0.sh 里那次 git reset --soft。细节见 scripts/gate-l0.sh 文件头。
+set -uo pipefail
+exec bash "$(git rev-parse --show-toplevel)/scripts/gate-l0.sh"

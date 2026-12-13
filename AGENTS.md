@@ -40,6 +40,15 @@ cd macos && swift build && swift test               # 81 个用例
 cd web && npx tsc --noEmit && npx vitest run        # 126 个单测 / 9 个文件
 ```
 
+## L0 自检闭环（commit 后自动跑全量）
+
+`scripts/git-hooks/post-commit` 在每次提交后跑 `bash scripts/check-all.sh`（版本号一致性、架构、协议 fixtures、文档引用、基线、semgrep、pytest、swift test、tsc、vitest，约 45 秒）。没全绿就 `git reset --soft HEAD~1` 把这次提交撤掉，改动全部留在暂存区，修好重新 commit 会自动再跑一遍——"跑全量"从此不靠人记得，而是每次提交必然发生。
+
+- **被回滚不是事故，是正常回路**：脚本会打印日志路径，照着改，再提交。
+- `PIMAC_SKIP_L0=1 git commit ...` 只等于"跳过验证"，不等于"通过验证"；真用了要在提交说明里写清为什么。
+- **rebase 进行中、以及合并提交（多 parent）不做自动回滚**，只报错：这两类 HEAD 一动就容易把别人的工作拆散。别指望 hook 帮你收尾，自己处理完再提交。
+- 生效前提是 `git config core.hooksPath scripts/git-hooks`（当前仓库已配置；换机器 clone 后要重新设一次）。
+
 ## 答四问
 
 改完必须回答，不要写「已检查没问题」这种空话：
