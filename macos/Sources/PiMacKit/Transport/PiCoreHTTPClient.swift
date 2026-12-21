@@ -94,8 +94,12 @@ public struct PiCoreHTTPClient: Sendable {
 
     // MARK: - 会话
 
-    public func sessions() async throws -> (items: [SessionSummary], root: String?) {
-        let payload = try await send(SessionsPayload.self, request: request(path: "api/sessions"))
+    public func sessions(keyword: String? = nil) async throws -> (items: [SessionSummary], root: String?) {
+        var query: [URLQueryItem] = []
+        if let keyword, !keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            query.append(URLQueryItem(name: "keyword", value: keyword))
+        }
+        let payload = try await send(SessionsPayload.self, request: request(path: "api/sessions", query: query))
         return (payload.items ?? [], payload.root)
     }
 
@@ -315,6 +319,123 @@ public struct PiCoreHTTPClient: Sendable {
         if let path { query.append(URLQueryItem(name: "path", value: path)) }
         if staged { query.append(URLQueryItem(name: "staged", value: "true")) }
         return try await send(GitDiffPayload.self, request: request(path: "api/git/diff", query: query))
+    }
+
+    // MARK: - 变更操作（暂存 / 提交 / 还原 / 定位文件）
+
+    public func stage(projectId: String, paths: [String]? = nil) async throws -> [GitChange] {
+        struct Body: Encodable {
+            let projectId: String
+            let paths: [String]?
+        }
+        let body = try JSONEncoder().encode(Body(projectId: projectId, paths: paths))
+        let payload = try await send(
+            GitChangesPayload.self,
+            request: request(path: "api/git/stage", method: "POST", body: body)
+        )
+        return payload.files ?? []
+    }
+
+    public func commit(projectId: String, message: String, paths: [String]? = nil) async throws -> GitCommitResult {
+        struct Body: Encodable {
+            let projectId: String
+            let message: String
+            let paths: [String]?
+        }
+        let body = try JSONEncoder().encode(Body(projectId: projectId, message: message, paths: paths))
+        return try await send(
+            GitCommitResult.self,
+            request: request(path: "api/git/commit", method: "POST", body: body)
+        )
+    }
+
+    public func revert(projectId: String, path: String) async throws -> GitMutationResult {
+        struct Body: Encodable {
+            let projectId: String
+            let path: String
+        }
+        let body = try JSONEncoder().encode(Body(projectId: projectId, path: path))
+        return try await send(
+            GitMutationResult.self,
+            request: request(path: "api/git/revert", method: "POST", body: body)
+        )
+    }
+
+    /// 在 Finder 中定位文件（`open=true` 用默认程序打开）。
+    public func reveal(projectId: String, path: String, open: Bool = false) async throws {
+        struct Body: Encodable {
+            let projectId: String
+            let path: String
+            let open: Bool
+        }
+        let body = try JSONEncoder().encode(Body(projectId: projectId, path: path, open: open))
+        _ = try await send(
+            EmptyPayload.self,
+            request: request(path: "api/fs/reveal", method: "POST", body: body)
+        )
+    }
+
+    // MARK: - 检查点
+
+    public func checkpoints(projectId: String) async throws -> [CheckpointRecord] {
+        let payload = try await send(
+            CheckpointsPayload.self,
+            request: request(path: "api/checkpoints", query: [URLQueryItem(name: "projectId", value: projectId)])
+        )
+        return payload.checkpoints ?? []
+    }
+
+    public func restoreCheckpoint(projectId: String, checkpointId: String) async throws -> CheckpointRestoreResult {
+        struct Body: Encodable {
+            let projectId: String
+            let checkpointId: String
+        }
+        let body = try JSONEncoder().encode(Body(projectId: projectId, checkpointId: checkpointId))
+        return try await send(
+            CheckpointRestoreResult.self,
+            request: request(path: "api/checkpoints/restore", method: "POST", body: body)
+        )
+    }
+
+    // MARK: - worktree 并行工作区
+
+    public func worktrees(projectId: String) async throws -> [WorktreeInfo] {
+        let payload = try await send(
+            WorktreeListPayload.self,
+            request: request(path: "api/git/worktrees", query: [URLQueryItem(name: "projectId", value: projectId)])
+        )
+        return payload.worktrees ?? []
+    }
+
+    public func addWorktree(projectId: String, branch: String, path: String? = nil) async throws -> WorktreeAddResult {
+        struct Body: Encodable {
+            let projectId: String
+            let branch: String
+            let path: String?
+        }
+        let body = try JSONEncoder().encode(Body(projectId: projectId, branch: branch, path: path))
+        return try await send(
+            WorktreeAddResult.self,
+            request: request(path: "api/git/worktrees", method: "POST", body: body)
+        )
+    }
+
+    public func removeWorktree(projectId: String, path: String) async throws {
+        struct Body: Encodable {
+            let projectId: String
+            let path: String
+        }
+        let body = try JSONEncoder().encode(Body(projectId: projectId, path: path))
+        _ = try await send(
+            EmptyPayload.self,
+            request: request(path: "api/git/worktrees/remove", method: "POST", body: body)
+        )
+    }
+
+    // MARK: - 跨会话收件箱
+
+    public func inbox() async throws -> InboxPayload {
+        try await send(InboxPayload.self, request: request(path: "api/inbox"))
     }
 }
 

@@ -115,22 +115,34 @@ describe('Composer 回车提交只发一次', () => {
   });
 });
 
-describe('Composer streaming 中禁止提交', () => {
-  it('streaming 时发送按钮消失，换成停止按钮', () => {
+describe('Composer streaming 中追加指令（steer）', () => {
+  it('streaming 时显示追加与停止按钮，不再显示发送按钮', () => {
     snapshotSpy.mockReturnValue(stateWith({ streamingTurnId: 'turn-1' }));
     render(<Composer />);
     expect(screen.queryByTestId('pi-send')).toBeNull();
+    expect(screen.getByTestId('pi-steer')).toBeInTheDocument();
     expect(screen.getByTestId('pi-stop')).toBeInTheDocument();
   });
 
-  it('streaming 时按 Enter 不发 prompt，草稿留在输入框', async () => {
+  it('streaming 时按 Enter 走 steer（调用 sendPrompt），并清空草稿', async () => {
     snapshotSpy.mockReturnValue(stateWith({ streamingTurnId: 'turn-1' }));
     const user = userEvent.setup();
     render(<Composer />);
     const box = screen.getByTestId('pi-prompt');
-    await user.type(box, '再来一条{Enter}');
-    expect(sendSpy).not.toHaveBeenCalled();
-    expect(box).toHaveValue('再来一条');
+    await user.type(box, '补充一句{Enter}');
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(sendSpy).toHaveBeenCalledWith('补充一句');
+    expect(box).toHaveValue('');
+  });
+
+  it('streaming 时「追加」按钮调用 sendPrompt，空输入禁用', async () => {
+    snapshotSpy.mockReturnValue(stateWith({ streamingTurnId: 'turn-1' }));
+    const user = userEvent.setup();
+    render(<Composer />);
+    expect(screen.getByTestId('pi-steer')).toBeDisabled();
+    await user.type(screen.getByTestId('pi-prompt'), '继续');
+    await user.click(screen.getByTestId('pi-steer'));
+    expect(sendSpy).toHaveBeenCalledWith('继续');
   });
 
   it('streaming 结束（streamingTurnId 归 null）后恢复可发送', async () => {
@@ -151,6 +163,108 @@ describe('Composer streaming 中禁止提交', () => {
     render(<Composer />);
     await user.click(screen.getByTestId('pi-stop'));
     expect(abortSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Composer 运行态控制（模型 / 思考 / Plan / 重试 / 上下文）', () => {
+  it('切换模型调用 selectModel(provider, id)', async () => {
+    const selectSpy = vi.spyOn(appModel, 'selectModel').mockReturnValue(true);
+    snapshotSpy.mockReturnValue(
+      stateWith({
+        availableModels: [
+          { id: 'claude-sonnet', provider: 'anthropic', name: 'Sonnet' },
+          { id: 'gpt-5', provider: 'openai', name: 'GPT-5' },
+        ],
+        sessionState: {
+          type: 'session.state',
+          projectId: 'proj-1',
+          sessionId: 's-1',
+          provider: 'anthropic',
+          modelId: 'claude-sonnet',
+          thinkingLevel: 'medium',
+        },
+      }),
+    );
+    const user = userEvent.setup();
+    render(<Composer />);
+    const select = screen.getByTestId('pi-model');
+    await user.selectOptions(select, 'openai::gpt-5');
+    expect(selectSpy).toHaveBeenCalledWith('openai', 'gpt-5');
+    selectSpy.mockRestore();
+  });
+
+  it('切换思考等级调用 setThinkingLevel', async () => {
+    const thinkSpy = vi.spyOn(appModel, 'setThinkingLevel').mockReturnValue(true);
+    snapshotSpy.mockReturnValue(
+      stateWith({
+        sessionState: {
+          type: 'session.state',
+          projectId: 'proj-1',
+          sessionId: 's-1',
+          thinkingLevel: 'medium',
+        },
+      }),
+    );
+    const user = userEvent.setup();
+    render(<Composer />);
+    await user.selectOptions(screen.getByTestId('pi-thinking'), 'high');
+    expect(thinkSpy).toHaveBeenCalledWith('high');
+    thinkSpy.mockRestore();
+  });
+
+  it('勾选 Plan 开关调用 setPlanMode(true) 并显示提示条', async () => {
+    const planSpy = vi.spyOn(appModel, 'setPlanMode').mockReturnValue(true);
+    const user = userEvent.setup();
+    const { rerender } = render(<Composer />);
+    await user.click(screen.getByTestId('pi-plan-toggle'));
+    expect(planSpy).toHaveBeenCalledWith(true);
+    planSpy.mockRestore();
+
+    snapshotSpy.mockReturnValue(stateWith({ planMode: true }));
+    rerender(<Composer />);
+    expect(screen.getByTestId('pi-plan-banner')).toBeInTheDocument();
+  });
+
+  it('上一轮出错后可点击「重试本轮」', async () => {
+    const retrySpy = vi.spyOn(appModel, 'retryLastTurn').mockReturnValue(true);
+    snapshotSpy.mockReturnValue(stateWith({ canRetryLastTurn: true }));
+    const user = userEvent.setup();
+    render(<Composer />);
+    expect(screen.getByTestId('pi-retry-banner')).toBeInTheDocument();
+    await user.click(screen.getByTestId('pi-retry'));
+    expect(retrySpy).toHaveBeenCalledTimes(1);
+    retrySpy.mockRestore();
+  });
+
+  it('上下文占用 >= 80% 显示预警样式与百分比', () => {
+    snapshotSpy.mockReturnValue(
+      stateWith({
+        sessionUsage: {
+          type: 'usage.session',
+          projectId: 'proj-1',
+          contextPercent: 86,
+          contextTokens: 172000,
+          contextWindow: 200000,
+        },
+      }),
+    );
+    render(<Composer />);
+    const chip = screen.getByTestId('pi-context');
+    expect(chip).toHaveTextContent('86%');
+    expect(chip.className).toContain('warn');
+  });
+
+  it('压缩按钮调用 compactSession，只读时禁用', async () => {
+    const compactSpy = vi.spyOn(appModel, 'compactSession').mockImplementation(() => undefined);
+    const user = userEvent.setup();
+    const { rerender } = render(<Composer />);
+    await user.click(screen.getByTestId('pi-compact'));
+    expect(compactSpy).toHaveBeenCalledTimes(1);
+
+    snapshotSpy.mockReturnValue(stateWith({ readonly: true }));
+    rerender(<Composer />);
+    expect(screen.getByTestId('pi-compact')).toBeDisabled();
+    compactSpy.mockRestore();
   });
 });
 

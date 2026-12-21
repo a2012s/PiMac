@@ -12,11 +12,15 @@ from __future__ import annotations
 import hashlib
 import mimetypes
 import os
+import re
 import shutil
 import subprocess
+import sys
+import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from .audit import AuditLog
 from .errors import ErrorCode, PimacError
@@ -69,6 +73,12 @@ MIME_OVERRIDES = {
 
 STATUS_LETTERS = ("M", "A", "U", "D", "R", "!")
 
+#: 轮次检查点：每轮开始前把工作树写成 commit 对象，挂在独立命名空间下，
+#: 不污染分支历史与 ``git log``；回退即把工作树恢复到该 commit。
+CHECKPOINT_REF_PREFIX = "refs/pimac/checkpoints/"
+_SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_SAFE_BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
+
 
 def project_id_for(path: Path) -> str:
     return hashlib.sha256(str(path.resolve()).encode("utf-8")).hexdigest()[:16]
@@ -88,8 +98,16 @@ class Project:
         }
 
 
-def _run(argv: Sequence[str], cwd: Path, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
-    """argv 直传、不经过 shell（B9）。"""
+def _run(
+    argv: Sequence[str],
+    cwd: Path,
+    timeout: float = 30.0,
+    env: Mapping[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """argv 直传、不经过 shell（B9）。``env`` 只做追加覆盖，继承当前环境。"""
+    merged: dict[str, str] | None = None
+    if env:
+        merged = {**os.environ, **env}
     return subprocess.run(
         list(argv),
         cwd=str(cwd),
@@ -97,6 +115,7 @@ def _run(argv: Sequence[str], cwd: Path, timeout: float = 30.0) -> subprocess.Co
         text=True,
         timeout=timeout,
         check=False,
+        env=merged,
     )
 
 
@@ -201,10 +220,17 @@ class WorkspaceService:
         }
 
     # ---- git ------------------------------------------------------------
-    def _git(self, project: Project, args: Sequence[str], *, actor: str = "picore") -> subprocess.CompletedProcess[str]:
+    def _git(
+        self,
+        project: Project,
+        args: Sequence[str],
+        *,
+        actor: str = "picore",
+        env: Mapping[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         argv = ["git", *args]
         try:
-            result = _run(argv, project.path)
+            result = _run(argv, project.path, env=env)
         except FileNotFoundError as exc:
             self._audit.record(
                 actor=actor,
@@ -348,6 +374,261 @@ class WorkspaceService:
             "diff": "\n".join(lines),
         }
 
+    # ---- 变更操作：暂存 / 提交 / 还原 / 在 Finder 中打开 -----------------
+    def _require_git(self, project_id: str) -> Project:
+        project = self.get(project_id)
+        if not self.is_git_repo(project_id):
+            raise PimacError(ErrorCode.GIT_NOT_REPO, "该项目不是 git 仓库。", details={"projectId": project_id})
+        return project
+
+    def _relative_paths(self, project: Project, paths: Sequence[str] | None) -> list[str]:
+        rels: list[str] = []
+        for raw in paths or []:
+            target = resolve_project_relative(project.path, raw)
+            rels.append(to_posix_relative(project.path, target))
+        return rels
+
+    def git_stage(self, project_id: str, paths: Sequence[str] | None = None, *, actor: str = "mac") -> dict[str, Any]:
+        """暂存指定路径（``paths`` 为空表示全部改动，含未跟踪文件）。"""
+        project = self._require_git(project_id)
+        args = ["add", "-A"]
+        if paths:
+            args.extend(["--", *self._relative_paths(project, paths)])
+        result = self._git(project, args, actor=actor)
+        if result.returncode != 0:
+            raise PimacError(ErrorCode.INTERNAL_ERROR, f"暂存失败：{result.stderr.strip()[:300]}")
+        return self.git_changes(project_id)
+
+    def git_commit(
+        self,
+        project_id: str,
+        message: str,
+        paths: Sequence[str] | None = None,
+        *,
+        actor: str = "mac",
+    ) -> dict[str, Any]:
+        """提交改动；``paths`` 非空时先只暂存这些路径再提交。"""
+        project = self._require_git(project_id)
+        text = (message or "").strip()
+        if not text:
+            raise PimacError(ErrorCode.BAD_REQUEST, "提交说明不能为空。")
+        if len(text) > 5000:
+            raise PimacError(ErrorCode.BAD_REQUEST, "提交说明过长（上限 5000 字符）。")
+        if paths:
+            staged = self.git_stage(project_id, paths, actor=actor)
+            if staged.get("count", 0) == 0:
+                raise PimacError(ErrorCode.BAD_REQUEST, "没有可提交的改动。")
+        else:
+            status = self._git(project, ["status", "--porcelain"])
+            if not status.stdout.strip():
+                raise PimacError(ErrorCode.BAD_REQUEST, "没有可提交的改动。")
+        result = self._git(project, ["commit", "-m", text], actor=actor)
+        if result.returncode != 0:
+            stderr = result.stderr.strip() or result.stdout.strip()
+            if "nothing to commit" in stderr.lower():
+                raise PimacError(ErrorCode.BAD_REQUEST, "没有可提交的改动。")
+            raise PimacError(ErrorCode.INTERNAL_ERROR, f"提交失败：{stderr[:300]}")
+        head = self._git(project, ["rev-parse", "--short", "HEAD"]).stdout.strip()
+        return {
+            "projectId": project_id,
+            "commit": head,
+            "message": text,
+            "output": result.stdout.strip()[:1000],
+            "changes": self.git_changes(project_id),
+        }
+
+    def git_revert(self, project_id: str, path: str, *, actor: str = "mac") -> dict[str, Any]:
+        """把单个文件还原到 HEAD；未跟踪文件则直接删除（路径先做项目根校验）。"""
+        project = self._require_git(project_id)
+        if not path:
+            raise PimacError(ErrorCode.BAD_REQUEST, "必须指定要还原的文件路径。")
+        target = resolve_project_relative(project.path, path)
+        rel = to_posix_relative(project.path, target)
+        tracked = self._git(project, ["ls-files", "--error-unmatch", "--", rel])
+        if tracked.returncode != 0:
+            if target.is_dir():
+                raise PimacError(ErrorCode.BAD_REQUEST, "只能还原文件，不能删除目录。", details={"path": rel})
+            if not target.exists():
+                raise PimacError(ErrorCode.NOT_FOUND, "文件不存在。", details={"path": rel})
+            target.unlink()
+            self._audit.record(
+                actor=actor,
+                action="git.revert",
+                argv=["git", "revert", rel],
+                project=project_id,
+                result="ok",
+                detail={"path": rel, "action": "deleted-untracked"},
+            )
+            return {"projectId": project_id, "path": rel, "action": "deleted-untracked"}
+        has_head = self._git(project, ["rev-parse", "--verify", "HEAD"]).returncode == 0
+        if has_head:
+            result = self._git(project, ["restore", "--source=HEAD", "--staged", "--worktree", "--", rel], actor=actor)
+            if result.returncode != 0:
+                result = self._git(project, ["checkout", "HEAD", "--", rel], actor=actor)
+        else:
+            # 还没有任何提交：把新增文件从索引里撤掉
+            result = self._git(project, ["rm", "--cached", "--ignore-unmatch", "--", rel], actor=actor)
+        if result.returncode != 0:
+            raise PimacError(ErrorCode.INTERNAL_ERROR, f"还原失败：{result.stderr.strip()[:300]}")
+        self._audit.record(
+            actor=actor,
+            action="git.revert",
+            argv=["git", "restore", rel],
+            project=project_id,
+            result="ok",
+            detail={"path": rel, "action": "restored"},
+        )
+        return {"projectId": project_id, "path": rel, "action": "restored"}
+
+    def reveal(self, project_id: str, path: str, *, open_file: bool = False, actor: str = "mac") -> dict[str, Any]:
+        """在系统文件管理器里定位文件（``open_file=True`` 用默认程序打开）。"""
+        project = self.get(project_id)
+        target = resolve_project_relative(project.path, path)
+        if not target.exists():
+            raise PimacError(ErrorCode.NOT_FOUND, "文件不存在。", details={"path": path})
+        if sys.platform == "darwin":
+            argv = ["open", str(target)] if open_file else ["open", "-R", str(target)]
+        elif sys.platform.startswith("win"):
+            argv = ["explorer", f"/select,{target}"]
+        else:
+            argv = ["xdg-open", str(target if open_file else target.parent)]
+        try:
+            _run(argv, project.path, timeout=10.0)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise PimacError(ErrorCode.INTERNAL_ERROR, f"无法打开文件：{exc}") from exc
+        self._audit.record(
+            actor=actor,
+            action="fs.reveal",
+            argv=argv,
+            project=project_id,
+            result="ok",
+            detail={"path": to_posix_relative(project.path, target), "open": open_file},
+        )
+        return {"projectId": project_id, "path": to_posix_relative(project.path, target), "opened": True}
+
+    # ---- 轮次检查点（git 快照）------------------------------------------
+    def checkpoint_create(
+        self,
+        project_id: str,
+        checkpoint_id: str,
+        label: str = "",
+        *,
+        actor: str = "picore",
+    ) -> dict[str, Any] | None:
+        """把当前工作树（含未跟踪、遵循 .gitignore）写成 commit 对象挂到独立 ref。
+
+        非 git 仓库或检查点 ID 非法时返回 ``None`` / 抛 BAD_REQUEST；用临时
+        ``GIT_INDEX_FILE`` 打包，**不改动**真实索引与工作树。
+        """
+        if not _SAFE_ID.match(checkpoint_id or ""):
+            raise PimacError(ErrorCode.BAD_REQUEST, "检查点 ID 不合法。", details={"checkpointId": checkpoint_id})
+        project = self.get(project_id)
+        if not self.is_git_repo(project_id):
+            return None
+        with tempfile.TemporaryDirectory(prefix="pimac-ckpt-") as tmp:
+            env = {
+                "GIT_INDEX_FILE": str(Path(tmp) / "index"),
+                "GIT_AUTHOR_NAME": "PiMac Checkpoint",
+                "GIT_AUTHOR_EMAIL": "checkpoint@pimac.local",
+                "GIT_COMMITTER_NAME": "PiMac Checkpoint",
+                "GIT_COMMITTER_EMAIL": "checkpoint@pimac.local",
+            }
+            add = self._git(project, ["add", "-A"], env=env, actor=actor)
+            if add.returncode != 0:
+                raise PimacError(ErrorCode.INTERNAL_ERROR, f"创建检查点失败：{add.stderr.strip()[:300]}")
+            tree = self._git(project, ["write-tree"], env=env, actor=actor)
+            if tree.returncode != 0:
+                raise PimacError(ErrorCode.INTERNAL_ERROR, f"创建检查点失败：{tree.stderr.strip()[:300]}")
+            message = (label or checkpoint_id).strip()[:200]
+            commit = self._git(project, ["commit-tree", tree.stdout.strip(), "-m", message], env=env, actor=actor)
+            if commit.returncode != 0:
+                raise PimacError(ErrorCode.INTERNAL_ERROR, f"创建检查点失败：{commit.stderr.strip()[:300]}")
+            commit_id = commit.stdout.strip()
+            self._git(
+                project,
+                ["update-ref", f"{CHECKPOINT_REF_PREFIX}{checkpoint_id}", commit_id],
+                actor=actor,
+            )
+        return {
+            "projectId": project_id,
+            "checkpointId": checkpoint_id,
+            "commit": commit_id,
+            "label": message,
+            "createdAt": time.time(),
+        }
+
+    def checkpoint_list(self, project_id: str) -> dict[str, Any]:
+        project = self.get(project_id)
+        if not self.is_git_repo(project_id):
+            return {"projectId": project_id, "checkpoints": []}
+        result = self._git(
+            project,
+            [
+                "for-each-ref",
+                "--format=%(refname)%09%(objectname)%09%(creatordate:unix)%09%(subject)",
+                CHECKPOINT_REF_PREFIX,
+            ],
+        )
+        items: list[dict[str, Any]] = []
+        for line in result.stdout.splitlines():
+            parts = line.split("\t", 3)
+            if len(parts) < 4:
+                continue
+            ref, commit, created, subject = parts
+            if not ref.startswith(CHECKPOINT_REF_PREFIX):
+                continue
+            try:
+                created_at = float(created or 0)
+            except ValueError:
+                created_at = 0.0
+            items.append(
+                {
+                    "checkpointId": ref[len(CHECKPOINT_REF_PREFIX) :],
+                    "commit": commit,
+                    "createdAt": created_at,
+                    "label": subject,
+                }
+            )
+        items.sort(key=lambda item: item["createdAt"], reverse=True)
+        return {"projectId": project_id, "checkpoints": items}
+
+    def _resolve_checkpoint(self, project: Project, checkpoint_id: str) -> str:
+        if not _SAFE_ID.match(checkpoint_id or ""):
+            raise PimacError(ErrorCode.BAD_REQUEST, "检查点 ID 不合法。", details={"checkpointId": checkpoint_id})
+        ref = f"{CHECKPOINT_REF_PREFIX}{checkpoint_id}"
+        result = self._git(project, ["rev-parse", "--verify", f"{ref}^{{commit}}"])
+        if result.returncode != 0:
+            raise PimacError(ErrorCode.NOT_FOUND, "检查点不存在。", details={"checkpointId": checkpoint_id})
+        return result.stdout.strip()
+
+    def checkpoint_restore(self, project_id: str, checkpoint_id: str, *, actor: str = "mac") -> dict[str, Any]:
+        """把工作树恢复到指定检查点（已跟踪/已暂存文件回滚；未跟踪文件保留）。"""
+        project = self._require_git(project_id)
+        commit = self._resolve_checkpoint(project, checkpoint_id)
+        result = self._git(project, ["checkout", commit, "--", "."], actor=actor)
+        if result.returncode != 0:
+            raise PimacError(ErrorCode.INTERNAL_ERROR, f"恢复检查点失败：{result.stderr.strip()[:300]}")
+        current = [p for p in self._git(project, ["ls-files", "-z"]).stdout.split("\0") if p]
+        tree = {p for p in self._git(project, ["ls-tree", "-r", "--name-only", "-z", commit]).stdout.split("\0") if p}
+        extra = [p for p in current if p not in tree]
+        if extra:
+            self._git(project, ["rm", "-f", "--ignore-unmatch", "--", *extra], actor=actor)
+        self._audit.record(
+            actor=actor,
+            action="checkpoint.restore",
+            argv=["checkpoint", "restore", checkpoint_id],
+            project=project_id,
+            result="ok",
+            detail={"checkpointId": checkpoint_id, "commit": commit, "removed": len(extra)},
+        )
+        return {
+            "projectId": project_id,
+            "checkpointId": checkpoint_id,
+            "commit": commit,
+            "removed": len(extra),
+            "changes": self.git_changes(project_id),
+        }
+
     # ---- worktree -------------------------------------------------------
     def worktree_list(self, project_id: str) -> dict[str, Any]:
         project = self.get(project_id)
@@ -376,6 +657,43 @@ class WorkspaceService:
         if current:
             items.append(current)
         return {"projectId": project_id, "worktrees": items}
+
+    def worktree_add(
+        self,
+        project_id: str,
+        branch: str,
+        path: str | None = None,
+        *,
+        actor: str = "mac",
+    ) -> dict[str, Any]:
+        """新建并行工作树（默认落在主仓库同级 ``<项目名>-<分支>``）。
+
+        分支已存在则直接检出该分支；路径禁止落在主工作树内部（避免递归污染）。
+        """
+        project = self._require_git(project_id)
+        name = (branch or "").strip()
+        if not name or ".." in name or not _SAFE_BRANCH.match(name):
+            raise PimacError(ErrorCode.BAD_REQUEST, "分支名不合法。", details={"branch": branch})
+        if path:
+            target = Path(os.path.realpath(Path(path).expanduser()))
+        else:
+            target = project.path.parent / f"{project.name}-{name.replace('/', '-')}"
+        target_str = str(target)
+        if target == project.path or target_str.startswith(str(project.path) + os.sep):
+            raise PimacError(ErrorCode.BAD_REQUEST, "worktree 路径不能位于主工作树内部。", details={"path": target_str})
+        if target.exists():
+            raise PimacError(ErrorCode.BAD_REQUEST, "目标路径已存在。", details={"path": target_str})
+        exists = self._git(project, ["rev-parse", "--verify", f"refs/heads/{name}"]).returncode == 0
+        args = ["worktree", "add", target_str, name] if exists else ["worktree", "add", "-b", name, target_str]
+        result = self._git(project, args, actor=actor)
+        if result.returncode != 0:
+            raise PimacError(ErrorCode.INTERNAL_ERROR, f"创建 worktree 失败：{result.stderr.strip()[:300]}")
+        return {
+            "projectId": project_id,
+            "path": target_str,
+            "branch": name,
+            "worktrees": self.worktree_list(project_id)["worktrees"],
+        }
 
     def worktree_remove(self, project_id: str, target: str, *, actor: str = "picore") -> dict[str, Any]:
         project = self.get(project_id)

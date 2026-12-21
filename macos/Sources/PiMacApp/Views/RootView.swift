@@ -1,3 +1,4 @@
+import AppKit
 import PiMacKit
 import SwiftUI
 
@@ -52,6 +53,9 @@ struct SidebarView: View {
     @State private var forkCandidates: [SessionTreeNode] = []
     @State private var isLoadingForkCandidates = false
     @State private var deleteTarget: SessionSummary?
+    @State private var sessionSearch = ""
+    @State private var showWorktreeSheet = false
+    @State private var worktreeBranch = ""
 
     var body: some View {
         List(selection: $model.sidebarSelection) {
@@ -80,13 +84,72 @@ struct SidebarView: View {
                         .contextMenu { sessionMenu(for: session) }
                 }
                 if model.workspace.sessions.isEmpty {
-                    Text("当前项目暂无历史会话")
+                    Text(model.workspace.sessionKeyword.isEmpty ? "当前项目暂无历史会话" : "没有匹配「\(model.workspace.sessionKeyword)」的会话")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             }
+
+            if !model.workspace.worktrees.isEmpty {
+                Section("并行工作树") {
+                    ForEach(model.workspace.worktrees) { worktree in
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(worktree.shortBranch.isEmpty ? (worktree.path as NSString).lastPathComponent : worktree.shortBranch)
+                                .font(.callout)
+                                .lineLimit(1)
+                            Text(worktree.path)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                                .truncationMode(.head)
+                        }
+                        .contextMenu {
+                            Button("复制路径") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(worktree.path, forType: .string)
+                            }
+                            if worktree.path != model.workspace.selectedProject?.path {
+                                Button("移除 worktree…", role: .destructive) {
+                                    Task { await model.removeWorktree(worktree) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         .listStyle(.sidebar)
+        .searchable(text: $sessionSearch, placement: .sidebar, prompt: "搜索会话（标题 / 路径）")
+        .task(id: sessionSearch) {
+            // 输入防抖：250ms 内的连续输入只发一次查询
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
+            await model.searchSessions(keyword: sessionSearch)
+        }
+        .sheet(isPresented: $showWorktreeSheet) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("新建并行工作树")
+                    .font(.headline)
+                Text("会创建新的 git worktree 并登记为独立项目（独立 pi 进程），可以和主工作区并行跑会话。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("分支名（如 feat/login）", text: $worktreeBranch)
+                    .textFieldStyle(.roundedBorder)
+                HStack {
+                    Spacer()
+                    Button("取消") { showWorktreeSheet = false }
+                    Button("创建") {
+                        let branch = worktreeBranch
+                        showWorktreeSheet = false
+                        Task { await model.createWorktree(branch: branch) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(worktreeBranch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .padding(18)
+            .frame(minWidth: 420)
+        }
         .sheet(item: $renameTarget) { session in
             SessionRenameSheet(
                 session: session,
@@ -134,7 +197,10 @@ struct SidebarView: View {
             if newValue.hasPrefix("project:") {
                 let projectId = String(newValue.dropFirst("project:".count))
                 guard let project = model.workspace.projects.first(where: { $0.projectId == projectId }) else { return }
-                Task { await model.selectProject(project) }
+                Task {
+                    await model.selectProject(project)
+                    await model.refreshWorktrees()
+                }
             } else if newValue.hasPrefix("session:") {
                 let sessionId = String(newValue.dropFirst("session:".count))
                 guard let session = model.workspace.sessions.first(where: { $0.sessionId == sessionId }) else { return }
@@ -184,6 +250,17 @@ struct SidebarView: View {
                         Task { await model.newSession() }
                     }
                     .controlSize(.small)
+                    Button("并行工作树…") {
+                        worktreeBranch = ""
+                        showWorktreeSheet = true
+                    }
+                    .controlSize(.small)
+                    .disabled(model.serverMode == "readonly")
+                }
+                if model.inboxCount > 0 {
+                    Text("收件箱：\(model.inboxCount) 项待处理")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
                 }
             }
             .padding(.horizontal, 12)

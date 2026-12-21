@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactElement } from 'react';
 import { Markdown } from '../lib/markdown';
+import { formatUsage } from '../lib/usage';
 import { useModel } from '../hooks/useModel';
 import type { ChatEntry, PermissionState, ToolRun } from '../state/model';
 import { PermissionCard } from './PermissionCard';
@@ -93,6 +94,12 @@ function EntryView({ entry }: { entry: ChatEntry }): ReactElement {
       ) : null}
       {entry.toolStream ? <pre className="mono block dim">{entry.toolStream}</pre> : null}
       {entry.text ? <Markdown text={entry.text} streaming={entry.streaming} /> : entry.streaming ? <span className="caret" /> : null}
+      {entry.usage || entry.model ? (
+        <div className="msg-usage" data-testid="pi-msg-usage">
+          {entry.model ? <span className="msg-model">{entry.model}</span> : null}
+          {entry.usage ? <span>{formatUsage(entry.usage)}</span> : null}
+        </div>
+      ) : null}
     </article>
   );
 }
@@ -121,6 +128,9 @@ export function ChatView(): ReactElement {
 
   return (
     <div className="chat-scroll" ref={scrollerRef}>
+      {state.planMode ? (
+        <p className="msg system" data-testid="pi-chat-plan-hint">Plan 模式已开启：本轮只输出计划，不修改文件。</p>
+      ) : null}
       {state.entries.length === 0 ? (
         <div className="empty">
           <p>还没有对话内容。</p>

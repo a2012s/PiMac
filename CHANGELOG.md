@@ -6,6 +6,25 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **第一批 · 崩溃自恢复 / 模型与思考选择 / steer / 系统通知 / 变更操作**
+  - **崩溃收尾**：pi 子进程在一轮中途退出时，`supervisor._handle_exit` 清空 `turn` 与待确认工具、`rpc.fail_all`、关闭权限卡并广播 `turn.ended{status:"error", reason:"pi-crashed", error.code:"PI_CRASHED"}`，随后再发 `event:pi.exit`；macOS / Web 均结束流式态并给出「重试本轮」（重发最近一次 `prompt`）。
+  - **steer 追加**：运行中发送不再被前端拦截，`sendPrompt` 在流式期间走 `steer`（不打断当前轮），空闲时才开新 turn；Web 输入区流式时显示「追加」+「停止」。
+  - **模型 / 思考选择**：三端接入 `get_state`、`get_available_models`、`set_model`、`set_thinking_level`（macOS 菜单、Web 选择器）；`session.state` 新增 `planMode`。
+  - **变更操作**：新增 `POST /api/git/stage`、`/api/git/commit`（说明必填）、`/api/git/revert`、`/api/fs/reveal`；macOS `ChangesView` 支持暂存全部 / 提交 / 单文件还原（二次确认）/ 打开与在 Finder 中定位，Web 改动页补齐对应按钮与提交说明输入。
+  - **系统通知**：macOS 新增 `SystemNotifier`（`osascript display notification`，避免裸可执行文件下 `UNUserNotificationCenter` 崩溃），在本轮结束 / 需要确认 / 进程崩溃时提醒并更新 Dock 角标；Web 在页面不可见且已授权时发 `Notification`，顶栏提供开启入口。
+- **第二批 · 检查点 / 任务级 Plan 模式 / 上下文成本治理 / 会话搜索**
+  - **轮次检查点**：每轮 `prompt` 前用临时 `GIT_INDEX_FILE` 在 `refs/pimac/checkpoints/<turnId>` 打快照（不改工作区、不动 HEAD），成功后广播 `event:checkpoint.created`；新增 `GET /api/checkpoints`、`POST /api/checkpoints/restore`（`git checkout <commit> -- .` + 删除快照中不存在的已跟踪文件），macOS 变更页列出检查点并可回退。
+  - **任务级 Plan 模式**：WS 新增 `set_plan_mode`（写命令，只读模式拒绝），开启后仅给发给 pi 的 prompt 前置 `PLAN_MODE_PREFIX`，`message.user` 仍广播用户原文；三端显示 Plan 提示条与开关。
+  - **上下文 / 成本治理**：Web 解析 `usage.message` / `usage.session`，每条 assistant 消息显示模型与单条用量，输入区显示上下文占用（≥80% 预警）与累计成本，并提供「压缩上下文」入口；新增 `web/src/lib/usage.ts`。
+  - **会话搜索与操作**：`GET /api/sessions?keyword=` 三端接入（macOS 侧栏 `.searchable` 防抖、Web 抽屉搜索防抖）；Web 会话抽屉补齐重命名 / 克隆 / 导出 / 删除（二次确认）。
+- **第三批 · worktree 并行工作台 / 跨会话收件箱 / 手机端补齐**
+  - `POST /api/git/worktrees` 新建工作树并同时 `workspace.register` + `supervisor.register` 成独立项目（独立 pi 进程），macOS 侧栏展示并行工作树并支持新建 / 移除。
+  - `GET /api/inbox` 汇总待确认 / 崩溃 / 运行中项目，macOS 侧栏显示待处理数量。
+  - Web 手机端补齐会话操作、变更操作、通知与运行态控制；`protocol/fixtures/messages.json` 按 schema 重新生成（56 条）。
+- **测试与文档**：新增 `picore/tests/test_workflow_ops.py`（10 例：崩溃收尾、模型/思考/steer 往返、Plan 前缀不改广播原文、git stage/commit/revert、reveal 路径越界拒绝、检查点创建/列表/回退、worktree 登记项目、收件箱汇总）、`web/tests/usage.test.ts`（7 例）与 `macos/Tests/PiMacKitTests/WorkflowModelsTests.swift`（6 例：session.state / get_available_models / 检查点 / 收件箱解码与缺字段容忍）；`docs/PROTOCOL.md` 补 §3.1.2「Plan 模式、检查点与崩溃收尾」与新增路由；`protocol/bridge.schema.json` 新增 `$defs.setPlanMode`、`sessionState.planMode`、`event` 枚举 `checkpoint.created`。
+
 ### 变更
 
 - **本机 pi 升级到 1.10.0**（原 0.74.2）：`docs/PI_RPC.md` 同步记录 1.10.0 真机复测结果——`test_real_pi.py` 3 passed / 1 skipped（权限往返该配置未触发），PiCore 完整链路实测收到 `stream.delta`、`usage.message` / `usage.session`、`turn.ended{reason:"settled"}`；1.10.0 的 `message_update` 已改为 delta-only，PiCore 读取 `assistantMessageEvent.delta` 的路径不受影响。**未改 PiCore / macOS / web 代码**。

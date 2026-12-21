@@ -200,6 +200,76 @@ public struct ResultMessage: Decodable, Sendable {
     public let permissionId: String?
     public let requestId: String?
     public let projectId: String?
+    /// 控制面动作的载荷（例如 `get_available_models` 的 `{models:[...]}`）。
+    public let result: JSONValue?
+}
+
+/// `session.state`：pi 的运行态快照（模型 / 思考等级 / 会话名 / Plan 模式等）。
+public struct SessionStateMessage: Decodable, Sendable, Equatable {
+    public let projectId: String?
+    public let sessionId: String
+    public let modelId: String?
+    public let provider: String?
+    public let modelName: String?
+    public let thinkingLevel: String?
+    public let sessionName: String?
+    public let isStreaming: Bool?
+    public let isCompacting: Bool?
+    public let messageCount: Int?
+    public let planMode: Bool?
+
+    private enum CodingKeys: String, CodingKey {
+        case projectId, sessionId, modelId, provider, modelName, thinkingLevel
+        case sessionName, isStreaming, isCompacting, messageCount, planMode
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        projectId = try? container.decodeIfPresent(String.self, forKey: .projectId)
+        sessionId = (try? container.decode(String.self, forKey: .sessionId)) ?? ""
+        modelId = try? container.decodeIfPresent(String.self, forKey: .modelId)
+        provider = try? container.decodeIfPresent(String.self, forKey: .provider)
+        modelName = try? container.decodeIfPresent(String.self, forKey: .modelName)
+        thinkingLevel = try? container.decodeIfPresent(String.self, forKey: .thinkingLevel)
+        sessionName = try? container.decodeIfPresent(String.self, forKey: .sessionName)
+        isStreaming = try? container.decodeIfPresent(Bool.self, forKey: .isStreaming)
+        isCompacting = try? container.decodeIfPresent(Bool.self, forKey: .isCompacting)
+        messageCount = try? container.decodeIfPresent(Int.self, forKey: .messageCount)
+        planMode = try? container.decodeIfPresent(Bool.self, forKey: .planMode)
+    }
+}
+
+/// 可选模型（`get_available_models` 结果里的单项）。
+public struct ModelOption: Decodable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let provider: String
+    public let name: String
+
+    public var key: String { "\(provider)/\(id)" }
+    public var displayName: String { name.isEmpty ? id : name }
+    public var providerLabel: String { provider.isEmpty ? "默认" : provider }
+
+    public init(id: String, provider: String, name: String = "") {
+        self.id = id
+        self.provider = provider
+        self.name = name
+    }
+}
+
+/// 思考等级（与 pi `--thinking` 同源）。
+public enum ThinkingLevel: String, CaseIterable, Sendable {
+    case off, minimal, low, medium, high, xhigh
+
+    public var label: String {
+        switch self {
+        case .off: return "关闭"
+        case .minimal: return "极简"
+        case .low: return "低"
+        case .medium: return "中"
+        case .high: return "高"
+        case .xhigh: return "超高"
+        }
+    }
 }
 
 public struct EventMessage: Decodable, Sendable {

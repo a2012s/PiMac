@@ -59,10 +59,14 @@ Token 校验顺序（`picore/picore/api/auth.py` `_resolve`）：
 | POST | `/devices/{device_id}/revoke` | token | `http.py` |
 | GET/POST | `/projects` | token | `http.py` / `http.py` |
 | GET | `/sessions`、`/sessions/{id}`、`/sessions-trash` | token | `http.py` / `236` / `262` |
-| POST | `/sessions/{id}/delete` | token | `http.py` |
+| POST | `/sessions/{id}/rename`、`/export`、`/fork`、`/clone`、`/delete` | token | `http.py`（手机端补齐会话操作） |
 | GET | `/fs/list`、`/fs/file`、`/fs/excluded` | token | `http.py` / `271` / `285` |
+| POST | `/fs/reveal` | token | 在 Finder 中定位/打开文件（`http.py`） |
 | GET | `/git/changes`、`/git/diff`、`/git/worktrees` | token | `http.py` / `294` / `303` |
-| POST | `/git/worktrees/remove` | token | `http.py` |
+| POST | `/git/worktrees`、`/git/worktrees/remove` | token | 新建工作树会同时登记为新项目 + 独立 pi 进程（`http.py`） |
+| POST | `/git/stage`、`/git/commit`、`/git/revert` | token | 暂存 / 提交 / 还原单文件（`http.py`） |
+| GET | `/checkpoints`、POST `/checkpoints/restore` | token | 轮次检查点列表与回退（`http.py`） |
+| GET | `/inbox` | token | 跨会话待处理汇总（待确认 / 崩溃 / 运行中）（`http.py`） |
 | GET | `/permissions` | token | `http.py` |
 | POST | `/permissions/{permission_id}/answer` | token | `http.py` |
 | POST | `/permissions/{permission_id}/close` | token | `http.py` |
@@ -141,7 +145,7 @@ Token 校验顺序（`picore/picore/api/auth.py` `_resolve`）：
 | sys | `sys.health`、`error` |
 | pair | `pair.approve`、`pair.pending`、`pair.approved` |
 | result | `result` |
-| control | `get_state`、`get_available_models`、`set_model`、`cycle_model`、`set_thinking_level`、`cycle_thinking_level`、`set_session_name`、`export_html`、`get_session_stats` |
+| control | `get_state`、`get_available_models`、`set_model`、`cycle_model`、`set_thinking_level`、`cycle_thinking_level`、`set_plan_mode`、`set_session_name`、`export_html`、`get_session_stats` |
 | message | `message.user` |
 
 ### 3.1 客户端 → 服务端请求与响应映射
@@ -167,6 +171,7 @@ Token 校验顺序（`picore/picore/api/auth.py` `_resolve`）：
 | `cycle_model` | 是 | 是 | `session.state`（`ws.py`） |
 | `set_thinking_level` | 是 | 是 | `session.state`（`ws.py`） |
 | `cycle_thinking_level` | 是 | 是 | `session.state`（`ws.py`） |
+| `set_plan_mode` | 是 | 是 | `result`，`action="set_plan_mode"`，含 `planMode`（`ws.py`） |
 | `set_session_name` | 是 | 是 | `session.renamed`（`ws.py`） |
 | `export_html` | 是 | 是 | `session.exported`（`ws.py`） |
 | `get_session_stats` | 是 | 否 | `result`，`action="get_session_stats"`（`ws.py`） |
@@ -220,6 +225,18 @@ pi 的 assistant 消息自带 `usage`（`input` / `output` / `cacheRead` / `cach
 `contextTokens` 取**最近一条 assistant 请求**的 `input + cacheRead + cacheWrite`，表示"当前上下文占用"而非历史累加；
 `contextPercent = contextTokens / contextWindow`，窗口未知时为 `0`。两帧都是快照通知，客户端**不得**自行累加：
 重连、压缩、续接之后服务端会重算并覆盖。
+
+### 3.1.2 Plan 模式、检查点与崩溃收尾
+
+- **任务级 Plan 模式**：`set_plan_mode{projectId, enabled}` 只改 runtime 内存开关（`supervisor.py` `set_plan_mode`），
+  `session.state` 回带 `planMode`。开启后，`prompt` 真正发给 pi 的文本前置一段只读约束前缀（`PLAN_MODE_PREFIX`），
+  但广播给客户端的 `message.user.text` 仍是用户原始输入，不会把前缀展示出来。`steer` 不追加前缀。
+- **轮次检查点**：每轮 `prompt` 开始前，PiCore 用临时 `GIT_INDEX_FILE` 在 `refs/pimac/checkpoints/<turnId>` 下打一个快照
+  （不改工作区、不动 HEAD），成功后广播 `event{event:"checkpoint.created", turnId, payload:{checkpointId, commit, label, ...}}`。
+  `GET /api/checkpoints` 列出快照；`POST /api/checkpoints/restore` 用 `git checkout <commit> -- .` 加删除快照中不存在的已跟踪文件完成回退。
+- **崩溃收尾**：pi 子进程在一轮中途退出时，`supervisor._handle_exit` 会清空 `turn` / 待确认工具、`rpc.fail_all`、关闭权限卡，
+  并在持锁 flush 流之后广播 `turn.ended{status:"error", reason:"pi-crashed", error:{code:"PI_CRASHED"}}`，随后再发 `event{event:"pi.exit"}`。
+  客户端据此结束流式态并允许「重试本轮」（重发最近一次 `prompt`）。
 
 ### 4.2 客户端三条义务
 

@@ -16,8 +16,16 @@ import {
   fetchFilePreview,
   fetchFiles,
   fetchGitChanges,
+  fetchGitCommit,
   fetchGitDiff,
+  fetchGitRevert,
+  fetchGitStage,
   fetchProjects,
+  fetchReveal,
+  fetchSessionClone,
+  fetchSessionDelete,
+  fetchSessionExport,
+  fetchSessionRename,
   fetchSessions,
   fetchTranscript,
   pairClaim,
@@ -30,13 +38,17 @@ import {
 } from '../lib/http';
 import type {
   HelloAck,
+  ModelOption,
   ProjectInfo,
   ServerFrame,
+  SessionStateFrame,
   SessionSummary,
   StreamKind,
+  TokenUsage,
   TranscriptEntry,
   UiRequest,
   UiResolved,
+  UsageSessionFrame,
 } from '../protocol';
 
 export interface ToolRun {
@@ -65,6 +77,9 @@ export interface ChatEntry {
   origin?: string;
   /** 来源展示名（「本机」「手机」或配对设备名） */
   originLabel?: string;
+  /** 单条 assistant 消息的 token 用量（usage.message） */
+  usage?: TokenUsage;
+  model?: string;
 }
 
 export interface PermissionState {
@@ -119,6 +134,20 @@ export interface AppState {
   diffLoading: boolean;
   filesTab: 'files' | 'diff';
   pair: PairRuntimeState;
+  /** 运行态快照（模型 / 思考等级 / Plan 模式） */
+  sessionState: SessionStateFrame | null;
+  /** 可选模型清单（get_available_models） */
+  availableModels: ModelOption[];
+  /** 任务级 Plan 模式：本轮只出计划、不改文件 */
+  planMode: boolean;
+  /** 会话级累计用量与上下文占用（usage.session） */
+  sessionUsage: UsageSessionFrame | null;
+  /** 上一轮出错/崩溃后可一键重试 */
+  canRetryLastTurn: boolean;
+  /** 变更操作进行中的标签（防重复点击） */
+  changesAction: string | null;
+  /** 会话搜索关键词 */
+  searchKeyword: string;
 }
 
 const initialState: AppState = {
@@ -153,6 +182,13 @@ const initialState: AppState = {
   diffLoading: false,
   filesTab: 'files',
   pair: { phase: 'idle', message: '' },
+  sessionState: null,
+  availableModels: [],
+  planMode: false,
+  sessionUsage: null,
+  canRetryLastTurn: false,
+  changesAction: null,
+  searchKeyword: '',
 };
 
 const STREAM_KINDS: StreamKind[] = ['text', 'thinking', 'tool'];
@@ -252,6 +288,8 @@ export class AppModel {
   private ledger = new SeqLedger();
   private turnMessageId = new Map<string, string>();
   private pairTimer: number | null = null;
+  /** 最近一次发出的 prompt：出错/崩溃后「重试本轮」直接重发。 */
+  private lastPromptText: string | null = null;
 
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -373,7 +411,7 @@ export class AppModel {
       }
       case 'turn.started': {
         const started = frame as Extract<ServerFrame, { type: 'turn.started' }>;
-        this.patch({ streamingTurnId: started.turnId, sending: true });
+        this.patch({ streamingTurnId: started.turnId, sending: true, canRetryLastTurn: false });
         // turn.started 可能晚于首个 stream.delta 到达（服务端先回 result 再推事件）：
         // 此时本轮已有 assistant 条目，只标流式状态，不再新建占位条目（否则多出一条空气泡）。
         const existing = this.state.entries.some(
@@ -402,9 +440,47 @@ export class AppModel {
           ),
         });
         if (ended.status === 'error') {
+          this.patch({ canRetryLastTurn: Boolean(this.lastPromptText) });
           this.toast('error', ended.error?.message ? `本轮出错：${ended.error.message}` : '本轮出错');
+          this.notify('PiMac 本轮出错', ended.error?.message ?? '请回到窗口查看');
+        } else if (ended.status === 'done') {
+          this.patch({ canRetryLastTurn: false });
+          const preview = [...this.state.entries].reverse().find((entry) => entry.role === 'assistant')?.text ?? '';
+          this.notify('PiMac 回复完成', preview.trim().slice(0, 160) || '本轮已完成');
         }
         void this.refreshSessions();
+        return;
+      }
+      case 'usage.message': {
+        const report = frame as Extract<ServerFrame, { type: 'usage.message' }>;
+        if (!report.messageId || !report.usage) return;
+        const entries = this.state.entries.map((entry) => {
+          if (entry.messageId === report.messageId) {
+            return { ...entry, usage: report.usage, model: report.model || entry.model };
+          }
+          if (
+            entry.role === 'assistant' &&
+            report.turnId !== undefined &&
+            entry.turnId === report.turnId &&
+            (!entry.messageId || entry.messageId === `turn-${report.turnId}`)
+          ) {
+            return { ...entry, usage: report.usage, model: report.model || entry.model };
+          }
+          return entry;
+        });
+        this.patch({ entries });
+        return;
+      }
+      case 'usage.session': {
+        this.patch({ sessionUsage: frame as UsageSessionFrame });
+        return;
+      }
+      case 'session.state': {
+        const state = frame as SessionStateFrame;
+        this.patch({
+          sessionState: state,
+          planMode: state.planMode ?? this.state.planMode,
+        });
         return;
       }
       case 'ui.request': {
@@ -413,6 +489,7 @@ export class AppModel {
         if (!permissions[request.permissionId]) {
           permissions[request.permissionId] = { request };
           this.patch({ permissions });
+          this.notify('PiMac 需要你确认', request.payload?.title ?? '有一条待确认的请求');
         }
         return;
       }
@@ -434,6 +511,19 @@ export class AppModel {
         }
         if (result.action === 'switch_session' || result.action === 'new_session') {
           this.patch({ sending: false });
+        }
+        if (result.action === 'get_available_models') {
+          const raw = (result.result as { models?: unknown } | undefined)?.models;
+          if (Array.isArray(raw)) {
+            const models: ModelOption[] = [];
+            for (const item of raw) {
+              const obj = item as Record<string, unknown>;
+              const id = String(obj?.id ?? '');
+              if (!id) continue;
+              models.push({ id, provider: String(obj?.provider ?? ''), name: String(obj?.name ?? '') });
+            }
+            this.patch({ availableModels: models });
+          }
         }
         return;
       }
@@ -560,9 +650,42 @@ export class AppModel {
       return;
     }
     if (frame.event === 'pi.exit') {
-      this.toast('error', 'pi 进程已退出，本轮对话中断。');
-      this.patch({ sending: false });
+      const code = payload.code;
+      const message = code !== undefined && code !== null
+        ? `pi 进程意外退出（code=${String(code)}），本轮已中断。`
+        : 'pi 进程意外退出，本轮已中断。';
+      this.patch({
+        sending: false,
+        streamingTurnId: null,
+        canRetryLastTurn: Boolean(this.lastPromptText),
+        entries: this.state.entries.map((entry) => (entry.streaming ? { ...entry, streaming: false } : entry)),
+      });
+      this.toast('error', message);
+      this.notify('PiMac 进程崩溃', message);
       return;
+    }
+  }
+
+  /** 浏览器通知（仅页面不可见且用户已授权时发送）。 */
+  private notify(title: string, body: string): void {
+    if (typeof Notification === 'undefined') return;
+    if (Notification.permission !== 'granted') return;
+    if (typeof document !== 'undefined' && !document.hidden) return;
+    try {
+      new Notification(title, { body });
+    } catch {
+      // 某些移动浏览器要求 ServiceWorker 才能发通知，忽略即可
+    }
+  }
+
+  /** 申请浏览器通知权限（设置/首次连接时由界面触发）。 */
+  requestNotifications(): void {
+    if (typeof Notification === 'undefined') return;
+    if (Notification.permission !== 'default') return;
+    try {
+      void Notification.requestPermission();
+    } catch {
+      // 忽略不支持的环境
     }
   }
 
@@ -660,6 +783,7 @@ export class AppModel {
       this.toast('error', `读取项目失败：${describeError(error)}`);
     }
     await this.refreshSessions();
+    this.refreshState();
   }
 
   async refreshSessions(): Promise<void> {
@@ -667,7 +791,8 @@ export class AppModel {
     if (!connection) return;
     this.patch({ sessionsLoading: true });
     try {
-      const sessions = await fetchSessions(connection);
+      const keyword = this.state.searchKeyword.trim();
+      const sessions = await fetchSessions(connection, keyword || undefined);
       let activeSessionId = this.state.activeSessionId;
       // 列表接口可能暂时为空（例如服务端刚重启、或磁盘布局尚未被识别）。
       // 这时绝不能把当前会话置空：turn.ended 会触发本方法，流式刚结束就把
@@ -700,12 +825,21 @@ export class AppModel {
     if (!sessionId) return;
     this.ledger = new SeqLedger();
     this.turnMessageId.clear();
-    this.patch({ activeSessionId: sessionId, entries: [], permissions: {}, sessionsOpen: false });
+    this.patch({
+      activeSessionId: sessionId,
+      entries: [],
+      permissions: {},
+      sessionsOpen: false,
+      sessionUsage: null,
+      sessionState: null,
+      canRetryLastTurn: false,
+    });
     const projectId = this.state.activeProjectId;
     if (this.client && projectId) {
       this.client.send({ type: 'switch_session', projectId, sessionId });
     }
     await this.loadTranscript(sessionId);
+    this.refreshState();
   }
 
   async newSession(): Promise<void> {
@@ -716,8 +850,17 @@ export class AppModel {
     }
     this.ledger = new SeqLedger();
     this.turnMessageId.clear();
-    this.patch({ entries: [], activeSessionId: '', permissions: {}, sessionsOpen: false });
+    this.patch({
+      entries: [],
+      activeSessionId: '',
+      permissions: {},
+      sessionsOpen: false,
+      sessionUsage: null,
+      sessionState: null,
+      canRetryLastTurn: false,
+    });
     this.client.send({ type: 'new_session', projectId });
+    this.refreshState();
   }
 
   async selectProject(projectId: string): Promise<void> {
@@ -734,7 +877,88 @@ export class AppModel {
       filesPath: '',
       changes: [],
       diff: null,
+      sessionUsage: null,
+      sessionState: null,
+      availableModels: [],
+      planMode: false,
+      canRetryLastTurn: false,
+      searchKeyword: '',
     });
+    await this.refreshSessions();
+    this.refreshState();
+  }
+
+  // ---- 运行态：模型 / 思考等级 / Plan 模式 -----------------------------
+
+  refreshState(): void {
+    const projectId = this.state.activeProjectId;
+    if (!projectId || !this.client) return;
+    this.client.send({ type: 'get_state', projectId });
+    this.client.send({ type: 'get_available_models', projectId });
+  }
+
+  selectModel(provider: string, modelId: string): boolean {
+    const projectId = this.state.activeProjectId;
+    if (!projectId || !this.client) return false;
+    if (this.state.readonly) {
+      this.toast('error', '当前为只读模式，服务端拒绝执行类请求。');
+      return false;
+    }
+    const sent = this.client.send({ type: 'set_model', projectId, provider, modelId });
+    if (!sent) this.toast('error', '连接已断开，模型切换未发出。');
+    return sent;
+  }
+
+  setThinkingLevel(level: string): boolean {
+    const projectId = this.state.activeProjectId;
+    if (!projectId || !this.client) return false;
+    if (this.state.readonly) {
+      this.toast('error', '当前为只读模式，服务端拒绝执行类请求。');
+      return false;
+    }
+    const sent = this.client.send({ type: 'set_thinking_level', projectId, level });
+    if (!sent) this.toast('error', '连接已断开，思考等级未发出。');
+    return sent;
+  }
+
+  setPlanMode(enabled: boolean): boolean {
+    const projectId = this.state.activeProjectId;
+    if (!projectId || !this.client) return false;
+    if (this.state.readonly) {
+      this.toast('error', '当前为只读模式，服务端拒绝执行类请求。');
+      return false;
+    }
+    const sent = this.client.send({ type: 'set_plan_mode', projectId, enabled });
+    if (sent) this.patch({ planMode: enabled });
+    return sent;
+  }
+
+  retryLastTurn(): boolean {
+    if (!this.lastPromptText) {
+      this.toast('error', '没有可重试的上一轮输入。');
+      return false;
+    }
+    this.patch({ canRetryLastTurn: false });
+    return this.sendPrompt(this.lastPromptText);
+  }
+
+  compactSession(): void {
+    const projectId = this.state.activeProjectId;
+    if (!projectId || !this.client) return;
+    if (this.state.readonly) {
+      this.toast('error', '当前为只读模式，服务端拒绝执行类请求。');
+      return;
+    }
+    if (this.client.send({ type: 'compact', projectId })) {
+      this.toast('info', '已请求压缩上下文');
+    } else {
+      this.toast('error', '连接已断开，压缩请求未发出。');
+    }
+  }
+
+  async searchSessions(keyword: string): Promise<void> {
+    if (keyword === this.state.searchKeyword) return;
+    this.patch({ searchKeyword: keyword });
     await this.refreshSessions();
   }
 
@@ -765,7 +989,18 @@ export class AppModel {
       streaming: false,
       at: Date.now(),
     };
-    this.patch({ entries: [...this.state.entries, entry], sending: true });
+    // 运行中发送 = steer 追加指令（不打断当前轮）；空闲时才开新 turn。
+    if (this.state.streamingTurnId) {
+      this.patch({ entries: [...this.state.entries, entry], sending: true });
+      const sent = this.client.send({ type: 'steer', projectId, text: trimmed });
+      if (!sent) {
+        this.patch({ sending: false });
+        this.toast('error', '连接已断开，追加指令未发出。');
+      }
+      return sent;
+    }
+    this.lastPromptText = trimmed;
+    this.patch({ entries: [...this.state.entries, entry], sending: true, canRetryLastTurn: false });
     const sent = this.client.send({
       type: 'prompt',
       projectId,
@@ -883,6 +1118,123 @@ export class AppModel {
     } catch (error) {
       this.patch({ diffLoading: false });
       this.patch({ changesError: describeError(error) });
+    }
+  }
+
+  // ---- 变更操作（暂存 / 提交 / 还原 / 打开）----------------------------
+
+  private async runChangesAction(label: string, body: () => Promise<void>): Promise<boolean> {
+    if (this.state.changesAction) return false;
+    this.patch({ changesAction: label });
+    try {
+      await body();
+      return true;
+    } catch (error) {
+      this.toast('error', `${label}失败：${describeError(error)}`);
+      return false;
+    } finally {
+      this.patch({ changesAction: null });
+    }
+  }
+
+  async stageAll(): Promise<void> {
+    const connection = this.state.connection;
+    const projectId = this.state.activeProjectId;
+    if (!connection || !projectId) return;
+    const ok = await this.runChangesAction('暂存', async () => {
+      const changes = await fetchGitStage(connection, projectId);
+      this.patch({ changes });
+    });
+    if (ok) this.toast('info', '已暂存全部改动');
+  }
+
+  async commitChanges(message: string): Promise<boolean> {
+    const trimmed = message.trim();
+    if (!trimmed) {
+      this.toast('error', '提交说明不能为空。');
+      return false;
+    }
+    const connection = this.state.connection;
+    const projectId = this.state.activeProjectId;
+    if (!connection || !projectId) return false;
+    const ok = await this.runChangesAction('提交', async () => {
+      const result = await fetchGitCommit(connection, projectId, trimmed);
+      this.patch({ changes: result.changes?.files ?? [], diff: null, diffPath: '' });
+    });
+    if (ok) this.toast('info', '已提交改动');
+    return ok;
+  }
+
+  async revertChange(path: string): Promise<void> {
+    const connection = this.state.connection;
+    const projectId = this.state.activeProjectId;
+    if (!connection || !projectId) return;
+    const ok = await this.runChangesAction('还原', async () => {
+      await fetchGitRevert(connection, projectId, path);
+      this.patch({ diff: null, diffPath: '' });
+      const changes = await fetchGitChanges(connection, projectId);
+      this.patch({ changes });
+    });
+    if (ok) this.toast('info', `已还原 ${path}`);
+  }
+
+  async revealChange(path: string, open = false): Promise<void> {
+    const connection = this.state.connection;
+    const projectId = this.state.activeProjectId;
+    if (!connection || !projectId) return;
+    await this.runChangesAction('打开文件', async () => {
+      await fetchReveal(connection, projectId, path, open);
+    });
+  }
+
+  // ---- 会话操作（手机端补齐）-------------------------------------------
+
+  async renameSession(sessionId: string, name: string): Promise<void> {
+    const connection = this.state.connection;
+    const trimmed = name.trim();
+    if (!connection || !trimmed) return;
+    try {
+      await fetchSessionRename(connection, sessionId, trimmed);
+      await this.refreshSessions();
+      this.toast('info', `已重命名为「${trimmed}」`);
+    } catch (error) {
+      this.toast('error', `重命名失败：${describeError(error)}`);
+    }
+  }
+
+  async exportSession(sessionId: string): Promise<void> {
+    const connection = this.state.connection;
+    if (!connection) return;
+    try {
+      const result = await fetchSessionExport(connection, sessionId);
+      this.toast('info', result.path ? `已导出：${result.path}` : '已导出会话 HTML');
+    } catch (error) {
+      this.toast('error', `导出失败：${describeError(error)}`);
+    }
+  }
+
+  async cloneSession(sessionId: string): Promise<void> {
+    const connection = this.state.connection;
+    if (!connection) return;
+    try {
+      const result = await fetchSessionClone(connection, sessionId);
+      await this.refreshSessions();
+      if (result.sessionId) await this.selectSession(result.sessionId);
+      this.toast('info', '已克隆出新会话');
+    } catch (error) {
+      this.toast('error', `克隆失败：${describeError(error)}`);
+    }
+  }
+
+  async deleteSession(sessionId: string): Promise<void> {
+    const connection = this.state.connection;
+    if (!connection) return;
+    try {
+      await fetchSessionDelete(connection, sessionId);
+      await this.refreshSessions();
+      this.toast('info', '已移入回收站');
+    } catch (error) {
+      this.toast('error', `删除失败：${describeError(error)}`);
     }
   }
 

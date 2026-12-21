@@ -55,6 +55,13 @@ STATE_READY = "ready"
 STATE_BUSY = "busy"
 STATE_CRASHED = "crashed"
 
+#: 任务级 Plan 模式：开启后每轮 prompt 前置一段「只出计划、不动文件」的约束。
+#: 不依赖 pi 端能力，任何模型都能生效；用户确认后关闭该模式再发「按计划执行」。
+PLAN_MODE_PREFIX = (
+    "[计划模式] 先只输出可执行的实现计划（步骤、涉及文件、风险），不要修改任何文件、"
+    "不要执行任何写操作或安装命令；等我确认后再开始实施。用户需求如下：\n"
+)
+
 #: 用户消息来源。服务端只认这几种，其余一律归为 unknown（避免客户端塞任意字符串）。
 MESSAGE_ORIGINS = ("mac", "pwa", "cli", "api", "unknown")
 ORIGIN_LABELS = {
@@ -105,6 +112,7 @@ class ProjectRuntime:
         publish: Callable[[dict[str, Any]], None],
         secrets: SecretStore | None = None,
         clock: Callable[[], float] = time.time,
+        checkpoint_hook: Callable[[str, str, str], None] | None = None,
     ) -> None:
         self.project = project
         self.settings = settings
@@ -114,6 +122,7 @@ class ProjectRuntime:
         self._publish = publish
         self._secrets_store = secrets
         self._clock = clock
+        self._checkpoint_hook = checkpoint_hook
 
         self._lock = threading.RLock()
         self._process: PiProcess | None = None
@@ -124,6 +133,8 @@ class ProjectRuntime:
         self.last_error: str | None = None
         self.pending_tools: dict[str, dict[str, Any]] = {}
         self.spawn_count = 0
+        # 任务级 Plan 模式开关（只出计划、不改文件），由 set_plan_mode 切换。
+        self.plan_mode = False
         # pi 当前模型与上下文窗口：来自 get_state，用于把 usage 换算成「占上下文多少 %」
         self.model_id: str = ""
         self.context_window: int = 0
@@ -338,7 +349,17 @@ class ProjectRuntime:
             )
             self.turn = turn
             self.state = STATE_BUSY
-        payload = build_prompt(text, prepared["images"] or None)
+            plan_mode = self.plan_mode
+        if self._checkpoint_hook is not None:
+            # 每轮开始前打一份工作树快照（非 git 仓库时由钩子静默跳过）。
+            # 失败只吞掉：检查点坏掉不能阻断正常对话。
+            try:
+                first_line = text.strip().splitlines()[0][:80] if text.strip() else ""
+                self._checkpoint_hook(self.project_id, turn.turn_id, first_line)
+            except Exception:  # noqa: BLE001 - 检查点失败不影响主流程
+                pass
+        payload_text = f"{PLAN_MODE_PREFIX}{text}" if plan_mode else text
+        payload = build_prompt(payload_text, prepared["images"] or None)
         request_id = self.rpc.fire(payload)
         self._audit.record(
             actor="agent",
@@ -508,7 +529,18 @@ class ProjectRuntime:
             "isStreaming": bool(data.get("isStreaming")),
             "isCompacting": bool(data.get("isCompacting")),
             "messageCount": int(data.get("messageCount") or 0),
+            "planMode": bool(self.plan_mode),
         }
+
+    def set_plan_mode(self, enabled: bool) -> dict[str, Any]:
+        """任务级 Plan 模式开关：只影响后续 prompt 的前置约束，不改 pi 配置。"""
+        self._require_writable()
+        with self._lock:
+            self.plan_mode = bool(enabled)
+        # 只在 pi 已启动时广播状态：纯开关操作不该把 pi 拉起来
+        if self.started:
+            self._publish_state()
+        return {"planMode": self.plan_mode}
 
     def _ensure_session_id(self) -> str:
         """会话 ID 可能尚未由 pi 事件回填，补齐一次。
@@ -850,15 +882,38 @@ class ProjectRuntime:
     def _handle_exit(self, code: int | None) -> None:
         with self._lock:
             crashed = self.state in {STATE_BUSY, STATE_READY, STATE_STARTING}
+            turn = self.turn
             if crashed:
                 self.state = STATE_CRASHED
                 self.last_error = ErrorCode.PI_CRASHED.value
+                # 崩溃收尾必须清 turn 并广播 turn.ended：否则下一轮 prompt 永远撞
+                # AGENT_BUSY，各端也停在「正在处理」不再恢复。
+                self.turn = None
+                self.pending_tools.clear()
             rpc = self._rpc
-            turn = self.turn
         if rpc is not None:
             rpc.fail_all(ErrorCode.PI_CRASHED, f"pi 进程退出（code={code}）。")
         if crashed:
             self._permissions.close_turn(self.project_id, turn.turn_id if turn else None, reason="pi-crashed")
+            with self._lock:
+                for batch in self._stream.flush(project_id=self.project_id):
+                    self._publish(batch)
+                if turn is not None:
+                    self._publish(
+                        {
+                            "type": "turn.ended",
+                            "projectId": self.project_id,
+                            "turnId": turn.turn_id,
+                            "messageId": turn.message_id,
+                            "status": "error",
+                            "reason": "pi-crashed",
+                            "error": {
+                                "code": ErrorCode.PI_CRASHED.value,
+                                "message": f"pi 进程意外退出（code={code}），本轮已中断。",
+                            },
+                            "endedAt": self._clock(),
+                        }
+                    )
             self._publish(
                 {
                     "type": "event",
@@ -1168,6 +1223,9 @@ class Supervisor:
         self._clock = clock
         self._lock = threading.RLock()
         self._runtimes: dict[str, ProjectRuntime] = {}
+        #: 每轮 prompt 开始前的检查点钩子 ``(project_id, turn_id, label)``；
+        #: 由 Engine 装配（workspace 在 supervisor 之后创建）。
+        self.checkpoint_hook: Callable[[str, str, str], None] | None = None
 
     def publish(self, message: dict[str, Any]) -> None:
         payload = dict(message)
@@ -1193,6 +1251,7 @@ class Supervisor:
                     publish=self.publish,
                     secrets=self.secrets,
                     clock=self._clock,
+                    checkpoint_hook=self.checkpoint_hook,
                 )
                 self._runtimes[project.project_id] = runtime
             return runtime

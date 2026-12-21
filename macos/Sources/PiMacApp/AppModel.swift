@@ -37,6 +37,25 @@ public final class AppModel: ObservableObject {
     @Published public var sidebarSelection: String?
     @Published public var toast: String?
 
+    // MARK: - 模型 / 思考 / Plan / 通知（第一批）
+
+    /// 最近一次 `session.state` 快照（模型、思考等级、Plan 模式）。
+    @Published public private(set) var sessionState: SessionStateMessage?
+    /// `get_available_models` 拉到的可选模型。
+    @Published public private(set) var availableModels: [ModelOption] = []
+    /// 任务级 Plan 模式（开启后本轮只出计划、不改文件）。
+    @Published public private(set) var planMode: Bool = false
+    /// 上一轮失败/崩溃后是否可一键重试。
+    @Published public private(set) var canRetryLastTurn: Bool = false
+    /// 系统通知开关（完成 / 出错 / 需要确认时提醒）。
+    @Published public var notificationsEnabled: Bool = true {
+        didSet { UserDefaults.standard.set(notificationsEnabled, forKey: Self.notificationsKey) }
+    }
+    /// 跨会话收件箱待处理数量（待审批权限 + 崩溃的 runtime）。
+    @Published public private(set) var inboxCount: Int = 0
+
+    static let notificationsKey = "PiMac.notificationsEnabled"
+
     // MARK: - API Key（B8）
 
     /// 钥匙串仓库：密钥只存本机引用，值不写配置文件、不进日志。
@@ -101,6 +120,9 @@ public final class AppModel: ObservableObject {
     private var autoPromptTask: Task<Void, Never>?
     private let autoPromptText: String?
     private let exitAfterAutoPrompt: Bool
+    private let notifier = SystemNotifier()
+    /// 最近一次成功发出的 prompt 文本：pi 崩溃后「重试本轮」直接重发它。
+    private var lastPromptText: String?
 
     /// SessionStore / WorkspaceStore 是各自的 ObservableObject，视图只订阅 AppModel。
     /// 不把它们的变化转发上来，流式增量即使进了 store 界面也不会重绘 —— 表现就是
@@ -112,6 +134,9 @@ public final class AppModel: ObservableObject {
         let raw = environment["PIMAC_AUTOPROMPT"] ?? ""
         autoPromptText = raw.isEmpty ? nil : raw
         exitAfterAutoPrompt = (environment["PIMAC_EXIT_AFTER_AUTOPROMPT"] ?? "") == "1"
+        if UserDefaults.standard.object(forKey: Self.notificationsKey) != nil {
+            notificationsEnabled = UserDefaults.standard.bool(forKey: Self.notificationsKey)
+        }
         startStoreObservation()
     }
 
@@ -210,10 +235,19 @@ public final class AppModel: ObservableObject {
 
         case .turnStarted(let started):
             sessions.startTurn(started)
+            canRetryLastTurn = false
 
         case .turnEnded(let ended):
             sessions.finish(ended)
             permissions.closeTurn(turnId: ended.turnId)
+            if ended.status == "error" {
+                canRetryLastTurn = lastPromptText != nil
+                notifyTurnEnded(ended)
+            } else if ended.status == "done" {
+                canRetryLastTurn = false
+                notifyTurnEnded(ended)
+            }
+            updateDockBadge()
             if autoPromptText != nil {
                 PiLog.info(
                     "AUTOPROMPT_TURN_ENDED status=\(ended.status) deltas=\(sessions.acceptedDeltaCount) chars=\(sessions.messages.reduce(0) { $0 + $1.text.count }) permissions=\(permissions.cards.count)",
@@ -233,7 +267,12 @@ public final class AppModel: ObservableObject {
             let alreadyTracked = permissions.cards.contains { $0.request.permissionId == request.permissionId }
             permissions.open(request)
             sessions.attachPermission(request)
+            updateDockBadge()
             PiLog.info("权限卡入列：\(request.permissionId) kind=\(request.payload.kind)", "app")
+            if !NSApplication.shared.isActive, notificationsEnabled {
+                let title = Self.permissionTitle(request)
+                notifier.notify(title: "PiMac 需要你确认", body: title)
+            }
             if autoPromptText != nil, !alreadyTracked {
                 Task {
                     // 自动化验证用：按最保守默认值作答，模拟用户点确认
@@ -248,6 +287,7 @@ public final class AppModel: ObservableObject {
 
         case .permissionResolved(let resolved):
             permissions.resolve(resolved)
+            updateDockBadge()
             PiLog.info("权限卡终态：\(resolved.permissionId) status=\(resolved.status)", "app")
 
         case .messages(let result):
@@ -289,6 +329,14 @@ public final class AppModel: ObservableObject {
             lastError = "\(failure.code)：\(failure.message)"
 
         case .event(let event):
+            if event.event == "pi.exit" {
+                handlePiExit(event)
+                return
+            }
+            if event.event == "checkpoint.created" {
+                Task { await workspace.refreshCheckpoints() }
+                return
+            }
             sessions.applyToolEvent(event)
 
         case .usageMessage(let report):
@@ -297,8 +345,230 @@ public final class AppModel: ObservableObject {
         case .usageSession(let report):
             sessions.applySessionUsage(report)
 
-        case .result, .channelClosed, .unknown:
+        case .sessionState(let state):
+            sessionState = state
+            if let plan = state.planMode { planMode = plan }
+
+        case .result(let result):
+            if result.action == "get_available_models" {
+                applyModelsResult(result.result)
+            }
+
+        case .channelClosed, .unknown:
             break
+        }
+    }
+
+    // MARK: - 崩溃自恢复 / 通知
+
+    private func handlePiExit(_ event: EventMessage) {
+        let code = event.payload?["code"]?.intValue
+        let message = code.map { "pi 进程意外退出（code=\($0)），本轮已中断。" } ?? "pi 进程意外退出，本轮已中断。"
+        lastError = message
+        if sessions.isStreaming {
+            sessions.failTurn(BridgeFailure(code: "PI_CRASHED", message: message))
+        }
+        if lastPromptText != nil { canRetryLastTurn = true }
+        if notificationsEnabled, !NSApplication.shared.isActive {
+            notifier.notify(title: "PiMac 进程崩溃", body: message)
+        }
+    }
+
+    /// 重试上一轮输入：pi 崩溃或本轮出错后，一键重发最近一次 prompt。
+    public func retryLastTurn() async {
+        guard let text = lastPromptText, !text.isEmpty else {
+            toast = "没有可重试的上一轮输入。"
+            return
+        }
+        composerText = text
+        canRetryLastTurn = false
+        await sendPrompt()
+    }
+
+    private func notifyTurnEnded(_ ended: TurnEnded) {
+        guard notificationsEnabled, !NSApplication.shared.isActive else { return }
+        if ended.status == "error" {
+            notifier.notify(title: "PiMac 本轮出错", body: ended.error?.message ?? "请回到窗口查看")
+            return
+        }
+        let preview = sessions.messages.last(where: { $0.role == .assistant })?.text ?? ""
+        let body = preview.trimmingCharacters(in: .whitespacesAndNewlines)
+        notifier.notify(title: "PiMac 回复完成", body: body.isEmpty ? "本轮已完成" : body)
+    }
+
+    /// Dock 角标 = 待处理权限数（没有待办时清空）。
+    private func updateDockBadge() {
+        let pending = permissions.cards.filter(\.isPending).count
+        NSApplication.shared.dockTile.badgeLabel = pending > 0 ? "\(pending)" : nil
+    }
+
+    static func permissionTitle(_ request: UiRequest) -> String {
+        switch request.payload {
+        case .select(let payload): return payload.title
+        case .confirm(let payload): return payload.title
+        case .input(let payload): return payload.title
+        case .editor(let payload): return payload.title
+        }
+    }
+
+    // MARK: - 模型 / 思考等级 / Plan 模式
+
+    private func applyModelsResult(_ value: JSONValue?) {
+        guard let items = value?.objectValue?["models"]?.arrayValue else { return }
+        availableModels = items.compactMap { item in
+            guard let object = item.objectValue,
+                  let id = object["id"]?.stringValue, !id.isEmpty else { return nil }
+            return ModelOption(
+                id: id,
+                provider: object["provider"]?.stringValue ?? "",
+                name: object["name"]?.stringValue ?? ""
+            )
+        }
+    }
+
+    /// 拉取当前模型 / 思考等级与可选模型清单（项目切换、会话切换后调用）。
+    public func refreshSessionState() async {
+        guard let projectId = workspace.selectedProject?.projectId, let bridge else { return }
+        _ = try? await bridge.getState(projectId: projectId)
+        _ = try? await bridge.getAvailableModels(projectId: projectId)
+    }
+
+    public func selectModel(_ model: ModelOption) async {
+        guard let projectId = workspace.selectedProject?.projectId, let bridge else { return }
+        do {
+            try await bridge.setModel(projectId: projectId, provider: model.provider, modelId: model.id)
+        } catch {
+            toast = WorkspaceStore.describe(error)
+        }
+    }
+
+    public func cycleModel() async {
+        guard let projectId = workspace.selectedProject?.projectId, let bridge else { return }
+        do {
+            try await bridge.cycleModel(projectId: projectId)
+        } catch {
+            toast = WorkspaceStore.describe(error)
+        }
+    }
+
+    public func setThinkingLevel(_ level: String) async {
+        guard let projectId = workspace.selectedProject?.projectId, let bridge else { return }
+        do {
+            try await bridge.setThinkingLevel(projectId: projectId, level: level)
+        } catch {
+            toast = WorkspaceStore.describe(error)
+        }
+    }
+
+    public func cycleThinkingLevel() async {
+        guard let projectId = workspace.selectedProject?.projectId, let bridge else { return }
+        do {
+            try await bridge.cycleThinkingLevel(projectId: projectId)
+        } catch {
+            toast = WorkspaceStore.describe(error)
+        }
+    }
+
+    /// 切换任务级 Plan 模式（下一轮起生效，只出计划不改文件）。
+    public func setPlanMode(_ enabled: Bool) async {
+        guard let projectId = workspace.selectedProject?.projectId, let bridge else { return }
+        do {
+            try await bridge.setPlanMode(projectId: projectId, enabled: enabled)
+            planMode = enabled
+        } catch {
+            toast = WorkspaceStore.describe(error)
+        }
+    }
+
+    // MARK: - 变更操作 / 检查点 / worktree（第一批、第二批）
+
+    private func reportChangesError() -> Bool {
+        if let error = workspace.lastChangesError {
+            toast = error
+            workspace.clearChangesError()
+            return false
+        }
+        return true
+    }
+
+    public func stageAllChanges() async {
+        let ok = await workspace.stageAll()
+        guard ok, reportChangesError() else { return }
+        toast = "已暂存全部改动"
+    }
+
+    public func commitChanges(message: String) async {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            toast = "提交说明不能为空。"
+            return
+        }
+        let result = await workspace.commitChanges(message: trimmed)
+        guard result != nil, reportChangesError() else { return }
+        toast = "已提交 \(result?.commit ?? "")"
+        await workspace.refreshCheckpoints()
+    }
+
+    public func revertChange(path: String) async {
+        let ok = await workspace.revertChange(path: path)
+        guard ok, reportChangesError() else { return }
+        toast = "已还原 \(path)"
+    }
+
+    public func revealChange(path: String, open: Bool = false) async {
+        let ok = await workspace.revealChange(path: path, open: open)
+        if !ok { _ = reportChangesError() }
+    }
+
+    public func restoreCheckpoint(_ checkpoint: CheckpointRecord) async {
+        let ok = await workspace.restoreCheckpoint(checkpoint)
+        guard ok, reportChangesError() else { return }
+        toast = "已恢复到检查点 \(checkpoint.shortCommit.isEmpty ? checkpoint.checkpointId : checkpoint.shortCommit)"
+    }
+
+    public func refreshCheckpoints() async {
+        await workspace.refreshCheckpoints()
+    }
+
+    public func refreshWorktrees() async {
+        await workspace.refreshWorktrees()
+    }
+
+    /// 新建并行工作树并切到它（每个 worktree 登记为独立项目 = 独立 pi 进程）。
+    public func createWorktree(branch: String) async {
+        let trimmed = branch.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            toast = "分支名不能为空。"
+            return
+        }
+        guard let result = await workspace.addWorktree(branch: trimmed) else {
+            _ = reportChangesError()
+            return
+        }
+        toast = "已创建 worktree：\(result.branch ?? trimmed)"
+        if let project = result.project {
+            await selectProject(project)
+        }
+    }
+
+    public func removeWorktree(_ worktree: WorktreeInfo) async {
+        let ok = await workspace.removeWorktree(worktree)
+        guard ok, reportChangesError() else { return }
+        toast = "已移除 worktree"
+    }
+
+    public func searchSessions(keyword: String) async {
+        await workspace.searchSessions(keyword: keyword)
+    }
+
+    /// 跨会话收件箱：待审批权限 + 崩溃 runtime 数量（侧栏角标）。
+    public func refreshInbox() async {
+        guard let http else { return }
+        do {
+            let payload = try await http.inbox()
+            inboxCount = payload.count ?? 0
+        } catch {
+            // 收件箱是增强信息，失败不打断主流程
         }
     }
 
@@ -605,8 +875,14 @@ public final class AppModel: ObservableObject {
         if let projectId = workspace.selectedProject?.projectId {
             await bridge?.setResumeProject(projectId)
         }
-        if detailTab == .changes { await workspace.refreshChanges() }
+        if detailTab == .changes {
+            await workspace.refreshChanges()
+            await workspace.refreshCheckpoints()
+            await workspace.refreshWorktrees()
+        }
         if detailTab == .files { await workspace.listFiles(path: "") }
+        await refreshSessionState()
+        await refreshInbox()
         isInitialLoadDone = true
     }
 
@@ -615,7 +891,10 @@ public final class AppModel: ObservableObject {
         Task {
             switch tab {
             case .conversation: break
-            case .changes: await workspace.refreshChanges()
+            case .changes:
+                await workspace.refreshChanges()
+                await workspace.refreshCheckpoints()
+                await workspace.refreshWorktrees()
             case .files: await workspace.listFiles(path: "")
             }
         }
@@ -633,9 +912,14 @@ public final class AppModel: ObservableObject {
         await bridge?.setResumeProject(project.projectId)
         if changed {
             sessions.reset()
+            sessionState = nil
+            availableModels = []
+            planMode = false
+            canRetryLastTurn = false
         }
         await workspace.refreshSessions()
         await workspace.refreshChanges()
+        await refreshSessionState()
     }
 
     public func addProject(path: String) async {
@@ -648,9 +932,8 @@ public final class AppModel: ObservableObject {
 
     public func sendPrompt() async {
         // 防重复提交：双击发送按钮、或回车与按钮几乎同时触发时，之前会发两次 prompt
-        // （表现为"没点也会自动又提交一次"）。流式中也不允许再发，避免与正在跑的
-        // 轮次抢同一个 pi 进程。
-        guard !isSendingPrompt, !sessions.isStreaming else { return }
+        // （表现为"没点也会自动又提交一次"）。
+        guard !isSendingPrompt else { return }
         let text = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         guard let projectId = workspace.selectedProject?.projectId else {
@@ -661,9 +944,24 @@ public final class AppModel: ObservableObject {
             toast = "尚未连接 PiCore。"
             return
         }
+        // 运行中发送 = steer 追加指令（不打断当前轮）；空闲时才开新 turn。
+        if sessions.isStreaming {
+            isSendingPrompt = true
+            defer { isSendingPrompt = false }
+            composerText = ""
+            sessions.appendUserPrompt(text)
+            do {
+                try await bridge.steer(projectId: projectId, text: text)
+            } catch {
+                let failure = (error as? BridgeFailure) ?? BridgeFailure(code: "WS_SEND_FAILED", message: error.localizedDescription)
+                lastError = failure.errorDescription
+            }
+            return
+        }
         isSendingPrompt = true
         defer { isSendingPrompt = false }
         composerText = ""
+        lastPromptText = text
         sessions.appendUserPrompt(text)
         do {
             try await bridge.prompt(projectId: projectId, text: text, sessionId: sessions.sessionId)
@@ -671,6 +969,7 @@ public final class AppModel: ObservableObject {
             let failure = (error as? BridgeFailure) ?? BridgeFailure(code: "WS_SEND_FAILED", message: error.localizedDescription)
             sessions.failTurn(failure)
             lastError = failure.errorDescription
+            canRetryLastTurn = true
         }
     }
 
@@ -691,7 +990,9 @@ public final class AppModel: ObservableObject {
             try await bridge.newSession(projectId: projectId)
             sessions.reset()
             permissions.clearAll()
+            canRetryLastTurn = false
             await workspace.refreshSessions()
+            await refreshSessionState()
         } catch {
             toast = WorkspaceStore.describe(error)
         }
@@ -707,6 +1008,8 @@ public final class AppModel: ObservableObject {
         if let transcript = await workspace.loadTranscript(sessionId: session.sessionId) {
             sessions.loadTranscript(transcript.messages ?? [], sessionId: session.sessionId)
         }
+        canRetryLastTurn = false
+        await refreshSessionState()
     }
 
     /// 用 `get_messages` 从 PiCore 侧重建当前会话（权威来源）。

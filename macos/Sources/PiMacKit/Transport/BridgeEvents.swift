@@ -63,6 +63,8 @@ public enum BridgeEvent: Sendable {
     case usageMessage(MessageUsageReport)
     /// 会话级累计用量与上下文占用（`usage.session`）
     case usageSession(SessionUsageReport)
+    /// 运行态快照（`session.state`：模型 / 思考等级 / Plan 模式）
+    case sessionState(SessionStateMessage)
     case sessionChanged(projectId: String?, sessionId: String)
     case messages(MessagesResult)
     case serverError(BridgeErrorBody)

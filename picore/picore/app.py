@@ -113,6 +113,8 @@ class Engine:
             max_file_bytes=self.settings.max_file_bytes,
             max_diff_lines=self.settings.max_diff_lines,
         )
+        # 每轮 prompt 开始前打一份工作树检查点（workspace 晚于 supervisor 创建，这里补挂）
+        self.supervisor.checkpoint_hook = self._checkpoint_for_turn
         self.sessions = SessionStore(
             self.settings.effective_sessions_root,
             open_session_getter=self._open_session_ids,
@@ -198,6 +200,27 @@ class Engine:
             if runtime.session_id:
                 ids.append(runtime.session_id)
         return ids
+
+    def _checkpoint_for_turn(self, project_id: str, turn_id: str, label: str) -> None:
+        """每轮 prompt 前打工作树检查点；非 git 仓库静默跳过。"""
+        runtime = self.supervisor.find(project_id)
+        if runtime is None:
+            return
+        try:
+            project = self.workspace.get(project_id)
+        except PimacError:
+            project = self.workspace.register(runtime.project.path)
+        result = self.workspace.checkpoint_create(project.project_id, turn_id, label or "")
+        if result:
+            self.supervisor.publish(
+                {
+                    "type": "event",
+                    "event": "checkpoint.created",
+                    "projectId": project_id,
+                    "turnId": turn_id,
+                    "payload": result,
+                }
+            )
 
     def _on_permission_close(self, request: PermissionRequest, reason: str) -> None:
         # 关闭/超时同样只广播 ui.resolved 终态；不得再发 ui.request。

@@ -80,6 +80,27 @@ struct ConversationView: View {
             if let error = model.sessions.lastError ?? model.lastError {
                 ErrorNotice(message: error)
             }
+            if model.canRetryLastTurn {
+                HStack(spacing: 8) {
+                    Label("上一轮已中断，可重试最近一次输入", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Button("重试本轮") {
+                        Task { await model.retryLastTurn() }
+                    }
+                    .controlSize(.small)
+                    Spacer()
+                }
+            }
+            if model.planMode {
+                HStack(spacing: 6) {
+                    Image(systemName: "list.bullet.clipboard")
+                    Text("Plan 模式：本轮只输出计划、不改文件；确认计划后关闭 Plan 模式再发「按计划执行」")
+                    Spacer()
+                }
+                .font(.caption2)
+                .foregroundStyle(.orange)
+            }
 
             HStack(alignment: .bottom, spacing: 10) {
                 TextField("给 pi 发一条消息…（Enter 发送 · Shift+↩ 换行）", text: $model.composerText, axis: .vertical)
@@ -91,11 +112,11 @@ struct ConversationView: View {
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(.quaternary))
                     .disabled(model.serverMode == "readonly")
                     // 多行 TextField 默认把 Return 当换行，这里改成「Enter 直接发送」：
-                    // Shift+Return 保留换行；空内容或正在流式时吞掉回车，避免插入空行。
+                    // Shift+Return 保留换行；空内容或正在提交时吞掉回车，避免插入空行。
+                    // 流式中按 Enter 不吞掉，走 steer 追加指令。
                     .onKeyPress(.return, phases: .down) { press in
                         if press.modifiers.contains(.shift) { return .ignored }
-                        guard !model.sessions.isStreaming,
-                              !model.isSendingPrompt,
+                        guard !model.isSendingPrompt,
                               !model.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         else { return .handled }
                         Task { await model.sendPrompt() }
@@ -103,6 +124,18 @@ struct ConversationView: View {
                     }
 
                 if model.sessions.isStreaming {
+                    Button {
+                        Task { await model.sendPrompt() }
+                    } label: {
+                        Label("追加", systemImage: "arrow.turn.down.right")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(
+                        model.isSendingPrompt
+                            || model.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
+                    .help("运行中发送会作为 steer 追加指令，不打断当前轮")
+
                     Button {
                         Task { await model.abortTurn() }
                     } label: {
@@ -123,7 +156,11 @@ struct ConversationView: View {
                 }
             }
 
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
+                modelPicker
+                thinkingPicker
+                planModeToggle
+                Divider().frame(height: 14)
                 // 流式期间显示"已等待 / 静默"秒数：长思考和工具执行时界面不再看起来是死的。
                 TimelineView(.periodic(from: .now, by: 1)) { context in
                     Text(progressText(now: context.date.timeIntervalSince1970, store: model.sessions))
@@ -156,6 +193,84 @@ struct ConversationView: View {
         }
         .padding(14)
         .background(.regularMaterial)
+    }
+
+    // MARK: - 模型 / 思考 / Plan 选择器
+
+    private var currentModelLabel: String {
+        if let state = model.sessionState {
+            if let name = state.modelName, !name.isEmpty { return name }
+            if let id = state.modelId, !id.isEmpty { return id }
+        }
+        return "模型"
+    }
+
+    private var modelPicker: some View {
+        Menu {
+            if model.availableModels.isEmpty {
+                Text("暂无可用模型（pi 未启动或未配置）")
+            } else {
+                ForEach(model.availableModels) { option in
+                    Button {
+                        Task { await model.selectModel(option) }
+                    } label: {
+                        if option.id == model.sessionState?.modelId && option.provider == model.sessionState?.provider {
+                            Label("\(option.displayName) · \(option.providerLabel)", systemImage: "checkmark")
+                        } else {
+                            Text("\(option.displayName) · \(option.providerLabel)")
+                        }
+                    }
+                }
+            }
+        } label: {
+            Label(currentModelLabel, systemImage: "cpu")
+                .font(.caption)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .disabled(model.serverMode == "readonly")
+        .help("切换模型（走 pi set_model，立即生效）")
+    }
+
+    private var currentThinkingLabel: String {
+        let raw = model.sessionState?.thinkingLevel ?? "off"
+        return ThinkingLevel(rawValue: raw)?.label ?? raw
+    }
+
+    private var thinkingPicker: some View {
+        Menu {
+            ForEach(ThinkingLevel.allCases, id: \.rawValue) { level in
+                Button {
+                    Task { await model.setThinkingLevel(level.rawValue) }
+                } label: {
+                    if level.rawValue == (model.sessionState?.thinkingLevel ?? "off") {
+                        Label(level.label, systemImage: "checkmark")
+                    } else {
+                        Text(level.label)
+                    }
+                }
+            }
+        } label: {
+            Label("思考：\(currentThinkingLabel)", systemImage: "brain")
+                .font(.caption)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .disabled(model.serverMode == "readonly")
+        .help("设置思考等级（off / minimal / low / medium / high / xhigh）")
+    }
+
+    private var planModeToggle: some View {
+        Button {
+            Task { await model.setPlanMode(!model.planMode) }
+        } label: {
+            Label("Plan", systemImage: model.planMode ? "list.bullet.clipboard.fill" : "list.bullet.clipboard")
+                .font(.caption)
+                .foregroundStyle(model.planMode ? Color.orange : Color.secondary)
+        }
+        .buttonStyle(.borderless)
+        .disabled(model.serverMode == "readonly")
+        .help("任务级 Plan 模式：开启后本轮只出计划、不改文件")
     }
 }
 

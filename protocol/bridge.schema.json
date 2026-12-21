@@ -80,7 +80,8 @@
       "clone_session",
       "get_fork_messages",
       "share_session",
-      "get_session_tree"
+      "get_session_tree",
+      "set_plan_mode"
     ],
     "message": [
       "message.user"
@@ -209,6 +210,9 @@
     },
     {
       "$ref": "#/$defs/cycleThinkingLevel"
+    },
+    {
+      "$ref": "#/$defs/setPlanMode"
     },
     {
       "$ref": "#/$defs/setSessionName"
@@ -1627,6 +1631,7 @@
             "extension_ui_request",
             "pi.ready",
             "pi.exit",
+            "checkpoint.created",
             "ui.unsupported",
             "unknown"
           ]
@@ -2124,6 +2129,32 @@
         }
       }
     },
+    "setPlanMode": {
+      "title": "任务级 Plan 模式开关（客户端 → 服务端）",
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "required": [
+        "type",
+        "id",
+        "projectId",
+        "enabled"
+      ],
+      "properties": {
+        "type": {
+          "const": "set_plan_mode"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "true 表示后续 prompt 前置「只出计划、不改文件」约束。"
+        }
+      }
+    },
     "setSessionName": {
       "title": "命名会话（客户端 → 服务端）",
       "allOf": [
@@ -2255,6 +2286,10 @@
         "messageCount": {
           "type": "integer",
           "minimum": 0
+        },
+        "planMode": {
+          "type": "boolean",
+          "description": "任务级 Plan 模式开关：开启后本轮只出计划、不改文件。"
         }
       }
     },

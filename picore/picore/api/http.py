@@ -112,6 +112,39 @@ class WorktreeRemoveBody(BaseModel):
     path: str
 
 
+class WorktreeAddBody(BaseModel):
+    projectId: str
+    branch: str = Field(min_length=1, max_length=100)
+    path: str | None = None
+
+
+class GitStageBody(BaseModel):
+    projectId: str
+    paths: list[str] | None = None
+
+
+class GitCommitBody(BaseModel):
+    projectId: str
+    message: str = Field(min_length=1, max_length=5000)
+    paths: list[str] | None = None
+
+
+class GitRevertBody(BaseModel):
+    projectId: str
+    path: str = Field(min_length=1)
+
+
+class FsRevealBody(BaseModel):
+    projectId: str
+    path: str = Field(min_length=1)
+    open: bool = False
+
+
+class CheckpointRestoreBody(BaseModel):
+    projectId: str
+    checkpointId: str = Field(min_length=1, max_length=64)
+
+
 class SecretBody(BaseModel):
     """API Key 上送体：字段刻意不加长度/正则约束。
 
@@ -487,6 +520,17 @@ def create_http_router(engine) -> APIRouter:
     def fs_excluded(context: AuthContext = Depends(auth)) -> dict[str, Any]:
         return {"items": sorted(EXCLUDED_DIRS)}
 
+    @router.post("/fs/reveal")
+    def fs_reveal(body: FsRevealBody, context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        """在 Finder 中定位文件（或 ``open=True`` 用默认程序打开）。"""
+        require_writable(context)
+        return engine.workspace.reveal(
+            body.projectId,
+            body.path,
+            open_file=body.open,
+            actor=context.device_kind or "mac",
+        )
+
     # ---- git ------------------------------------------------------------
     @router.get("/git/changes")
     def git_changes(projectId: str, context: AuthContext = Depends(auth)) -> dict[str, Any]:
@@ -505,10 +549,75 @@ def create_http_router(engine) -> APIRouter:
     def git_worktrees(projectId: str, context: AuthContext = Depends(auth)) -> dict[str, Any]:
         return engine.workspace.worktree_list(projectId)
 
+    @router.post("/git/worktrees")
+    def git_worktree_add(body: WorktreeAddBody, context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        """新建 worktree 并登记为独立项目（= 独立 pi 进程，可并行跑会话）。"""
+        require_writable(context)
+        result = engine.workspace.worktree_add(
+            body.projectId,
+            body.branch,
+            body.path,
+            actor=context.device_kind or "mac",
+        )
+        project = engine.workspace.register(result["path"])
+        runtime = engine.supervisor.register(project.path)
+        result["project"] = {"projectId": project.project_id, "name": project.name, "path": str(project.path)}
+        result["runtime"] = runtime.status()
+        return result
+
     @router.post("/git/worktrees/remove")
     def git_worktree_remove(body: WorktreeRemoveBody, context: AuthContext = Depends(auth)) -> dict[str, Any]:
         require_writable(context)
         return engine.workspace.worktree_remove(body.projectId, body.path, actor=context.device_kind or "mac")
+
+    @router.post("/git/stage")
+    def git_stage(body: GitStageBody, context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        require_writable(context)
+        return engine.workspace.git_stage(body.projectId, body.paths, actor=context.device_kind or "mac")
+
+    @router.post("/git/commit")
+    def git_commit(body: GitCommitBody, context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        require_writable(context)
+        return engine.workspace.git_commit(
+            body.projectId,
+            body.message,
+            body.paths,
+            actor=context.device_kind or "mac",
+        )
+
+    @router.post("/git/revert")
+    def git_revert(body: GitRevertBody, context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        require_writable(context)
+        return engine.workspace.git_revert(body.projectId, body.path, actor=context.device_kind or "mac")
+
+    # ---- 轮次检查点 -----------------------------------------------------
+    @router.get("/checkpoints")
+    def checkpoints(projectId: str, context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        return engine.workspace.checkpoint_list(projectId)
+
+    @router.post("/checkpoints/restore")
+    def checkpoint_restore(body: CheckpointRestoreBody, context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        require_writable(context)
+        return engine.workspace.checkpoint_restore(
+            body.projectId,
+            body.checkpointId,
+            actor=context.device_kind or "mac",
+        )
+
+    # ---- 跨会话收件箱 ---------------------------------------------------
+    @router.get("/inbox")
+    def inbox(context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        """需要人处理的待办：待审批权限 + 崩溃的 runtime + 正在跑的 runtime。"""
+        pending_permissions = [item.to_dict() for item in engine.permissions.pending()]
+        runtimes = engine.supervisor.list()
+        crashed = [item for item in runtimes if item.get("state") == "crashed"]
+        busy = [item for item in runtimes if item.get("state") == "busy"]
+        return {
+            "permissions": pending_permissions,
+            "crashed": crashed,
+            "busy": busy,
+            "count": len(pending_permissions) + len(crashed),
+        }
 
     # ---- 权限卡片 -------------------------------------------------------
     @router.get("/permissions")

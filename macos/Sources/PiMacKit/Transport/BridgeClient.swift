@@ -472,6 +472,11 @@ public actor BridgeClient {
                 PiLog.warn("usage.session 解码失败：\(String(data: data, encoding: .utf8)?.prefix(200) ?? "<binary>")", "bridge")
             }
 
+        case "session.state":
+            if let state = try? decoder.decode(SessionStateMessage.self, from: data) {
+                continuation.yield(.sessionState(state))
+            }
+
         case "session.created", "session.switched":
             if let changed = try? decoder.decode(SessionChangedMessage.self, from: data) {
                 continuation.yield(.sessionChanged(projectId: changed.projectId, sessionId: changed.sessionId ?? ""))
@@ -616,6 +621,68 @@ public actor BridgeClient {
         ]
         if let instructions { object["instructions"] = .string(instructions) }
         return try await sendObject(object)
+    }
+
+    // MARK: - 控制面：模型 / 思考等级 / Plan 模式
+
+    @discardableResult
+    public func getState(projectId: String) async throws -> String {
+        try await sendObject([
+            "type": .string("get_state"),
+            "projectId": .string(projectId),
+        ])
+    }
+
+    @discardableResult
+    public func getAvailableModels(projectId: String) async throws -> String {
+        try await sendObject([
+            "type": .string("get_available_models"),
+            "projectId": .string(projectId),
+        ])
+    }
+
+    @discardableResult
+    public func setModel(projectId: String, provider: String, modelId: String) async throws -> String {
+        try await sendObject([
+            "type": .string("set_model"),
+            "projectId": .string(projectId),
+            "provider": .string(provider),
+            "modelId": .string(modelId),
+        ])
+    }
+
+    @discardableResult
+    public func cycleModel(projectId: String) async throws -> String {
+        try await sendObject([
+            "type": .string("cycle_model"),
+            "projectId": .string(projectId),
+        ])
+    }
+
+    @discardableResult
+    public func setThinkingLevel(projectId: String, level: String) async throws -> String {
+        try await sendObject([
+            "type": .string("set_thinking_level"),
+            "projectId": .string(projectId),
+            "level": .string(level),
+        ])
+    }
+
+    @discardableResult
+    public func cycleThinkingLevel(projectId: String) async throws -> String {
+        try await sendObject([
+            "type": .string("cycle_thinking_level"),
+            "projectId": .string(projectId),
+        ])
+    }
+
+    @discardableResult
+    public func setPlanMode(projectId: String, enabled: Bool) async throws -> String {
+        try await sendObject([
+            "type": .string("set_plan_mode"),
+            "projectId": .string(projectId),
+            "enabled": .bool(enabled),
+        ])
     }
 
     /// 回传权限决定。`answer` 必须是整包对象，服务端做严格校验（选项不得改写）。

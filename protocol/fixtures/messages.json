@@ -2,7 +2,7 @@
   "$comment": "由 scripts/gen-protocol-fixtures.mjs 依据 protocol/bridge.schema.json 生成，请勿手改；macos / picore / web 三端共用本文件。",
   "schema": "protocol/bridge.schema.json",
   "protocolVersion": "1.0",
-  "fixtureCount": 55,
+  "fixtureCount": 56,
   "fixtures": {
     "hello": {
       "type": "hello",
@@ -323,6 +323,12 @@
       "type": "cycle_thinking_level",
       "id": "fx-msg-0001",
       "projectId": "fx-project-0001"
+    },
+    "set_plan_mode": {
+      "type": "set_plan_mode",
+      "id": "fx-msg-0001",
+      "projectId": "fx-project-0001",
+      "enabled": true
     },
     "set_session_name": {
       "type": "set_session_name",

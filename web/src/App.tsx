@@ -26,6 +26,7 @@ export function App(): ReactElement {
   const projectName = state.projects.find((project) => project.projectId === state.activeProjectId)?.name
     ?? (state.activeProjectId || '未登记项目');
   const activeSession = state.sessions.find((session) => session.sessionId === state.activeSessionId);
+  const canAskNotify = typeof Notification !== 'undefined' && Notification.permission === 'default';
 
   return (
     <div className="app">
@@ -43,6 +44,18 @@ export function App(): ReactElement {
           data-status={state.status}
           title={STATUS_TEXT[state.status] ?? state.status}
         />
+        {canAskNotify ? (
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="开启通知"
+            title="开启系统通知（本轮完成 / 需要确认 / 进程崩溃）"
+            data-testid="pi-enable-notify"
+            onClick={() => appModel.requestNotifications()}
+          >
+            🔔
+          </button>
+        ) : null}
         <button type="button" className="icon-btn" aria-label="文件" data-testid="pi-files" onClick={() => appModel.openFiles()}>
           ▤
         </button>

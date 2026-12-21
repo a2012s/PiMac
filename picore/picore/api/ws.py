@@ -44,6 +44,7 @@ TYPE_ALIASES = {
     "cycleModel": "cycle_model",
     "setThinkingLevel": "set_thinking_level",
     "cycleThinkingLevel": "cycle_thinking_level",
+    "setPlanMode": "set_plan_mode",
     "setSessionName": "set_session_name",
     "exportHtml": "export_html",
     "getSessionStats": "get_session_stats",
@@ -66,6 +67,7 @@ WRITE_COMMANDS = {
     "cycle_model",
     "set_thinking_level",
     "cycle_thinking_level",
+    "set_plan_mode",
     "set_session_name",
     "export_html",
     "fork_session",
@@ -428,6 +430,12 @@ async def _dispatch(engine, connection: ClientConnection, message: dict[str, Any
                 raise PimacError(ErrorCode.PROJECT_NOT_FOUND, "项目未登记。", details={"projectId": project_id})
             result = await asyncio.to_thread(runtime.cycle_thinking_level)
             reply({"type": "result", "action": "cycle_thinking_level", "result": result})
+            return
+        if msg_type == "set_plan_mode":
+            if runtime is None:
+                raise PimacError(ErrorCode.PROJECT_NOT_FOUND, "项目未登记。", details={"projectId": project_id})
+            result = await asyncio.to_thread(runtime.set_plan_mode, bool(message.get("enabled")))
+            reply({"type": "result", "action": "set_plan_mode", "result": result})
             return
         if msg_type == "set_session_name":
             if runtime is None:

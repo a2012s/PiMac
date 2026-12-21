@@ -1,10 +1,14 @@
 import PiMacKit
 import SwiftUI
 
-/// 变更浏览（只读）：左列 git 变更清单，右列 diff 文本。
+/// 变更工作台：左列 git 变更 + 轮次检查点，右列 diff 与变更操作（打开 / 还原 / 暂存 / 提交）。
 struct ChangesView: View {
     @EnvironmentObject private var model: AppModel
     @State private var selectedPath: String?
+    @State private var showCommitSheet = false
+    @State private var commitMessage = ""
+    @State private var revertTarget: String?
+    @State private var restoreTarget: CheckpointRecord?
 
     var body: some View {
         HSplitView {
@@ -23,20 +27,50 @@ struct ChangesView: View {
                     Button {
                         Task {
                             await model.workspace.refreshChanges()
+                            await model.refreshCheckpoints()
                             selectedPath = nil
                         }
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
                     .buttonStyle(.borderless)
-                    .help("刷新 git 变更")
+                    .help("刷新 git 变更与检查点")
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
+
+                HStack(spacing: 8) {
+                    Button {
+                        Task { await model.stageAllChanges() }
+                    } label: {
+                        Label("暂存全部", systemImage: "tray.and.arrow.down")
+                    }
+                    .controlSize(.small)
+                    .disabled(model.workspace.changes.isEmpty || model.workspace.isChangesActionBusy || model.serverMode == "readonly")
+
+                    Button {
+                        commitMessage = ""
+                        showCommitSheet = true
+                    } label: {
+                        Label("提交…", systemImage: "checkmark.circle")
+                    }
+                    .controlSize(.small)
+                    .disabled(model.workspace.changes.isEmpty || model.workspace.isChangesActionBusy || model.serverMode == "readonly")
+
+                    if model.workspace.isChangesActionBusy {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
                 Divider()
                 content
+                Divider()
+                checkpointSection
             }
-            .frame(minWidth: 260, idealWidth: 320, maxWidth: 420)
+            .frame(minWidth: 280, idealWidth: 330, maxWidth: 430)
 
             diffPane
                 .frame(minWidth: 380)
@@ -45,6 +79,72 @@ struct ChangesView: View {
             if model.workspace.changes.isEmpty {
                 await model.workspace.refreshChanges()
             }
+            await model.refreshCheckpoints()
+        }
+        .sheet(isPresented: $showCommitSheet) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("提交改动")
+                    .font(.headline)
+                Text("将把当前全部改动（含未跟踪文件）暂存并提交到当前分支。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("提交说明（必填）", text: $commitMessage, axis: .vertical)
+                    .textFieldStyle(.roundedBorder)
+                    .lineLimit(2...4)
+                HStack {
+                    Spacer()
+                    Button("取消") { showCommitSheet = false }
+                    Button("提交") {
+                        let message = commitMessage
+                        showCommitSheet = false
+                        Task { await model.commitChanges(message: message) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .padding(18)
+            .frame(minWidth: 420)
+        }
+        .alert(
+            "还原文件？",
+            isPresented: Binding(
+                get: { revertTarget != nil },
+                set: { if !$0 { revertTarget = nil } }
+            ),
+            presenting: revertTarget
+        ) { path in
+            Button("还原", role: .destructive) {
+                revertTarget = nil
+                Task {
+                    await model.revertChange(path: path)
+                    selectedPath = nil
+                    await model.workspace.loadDiff(path: nil)
+                }
+            }
+            Button("取消", role: .cancel) { revertTarget = nil }
+        } message: { path in
+            Text("「\(path)」会被恢复到 HEAD；若它是未跟踪文件则会被删除。此操作不可撤销。")
+        }
+        .alert(
+            "恢复检查点？",
+            isPresented: Binding(
+                get: { restoreTarget != nil },
+                set: { if !$0 { restoreTarget = nil } }
+            ),
+            presenting: restoreTarget
+        ) { checkpoint in
+            Button("恢复", role: .destructive) {
+                restoreTarget = nil
+                Task {
+                    await model.restoreCheckpoint(checkpoint)
+                    selectedPath = nil
+                    await model.workspace.loadDiff(path: nil)
+                }
+            }
+            Button("取消", role: .cancel) { restoreTarget = nil }
+        } message: { checkpoint in
+            Text("工作树会回到「\(checkpoint.label ?? checkpoint.checkpointId)」时的状态（未跟踪文件保留）。当前未提交改动会丢失。")
         }
     }
 
@@ -77,12 +177,79 @@ struct ChangesView: View {
                     ForEach(model.workspace.changes) { change in
                         ChangeRow(change: change)
                             .tag(change.path)
+                            .contextMenu {
+                                Button("打开文件") {
+                                    Task { await model.revealChange(path: change.path, open: true) }
+                                }
+                                Button("在 Finder 中显示") {
+                                    Task { await model.revealChange(path: change.path) }
+                                }
+                                Divider()
+                                Button("还原该文件…", role: .destructive) {
+                                    revertTarget = change.path
+                                }
+                            }
                     }
                 }
                 .listStyle(.inset)
                 .onChange(of: selectedPath) { _, newValue in
                     Task { await model.workspace.loadDiff(path: newValue) }
                 }
+            }
+        }
+    }
+
+    private var checkpointSection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "clock.arrow.circlepath")
+                Text("轮次检查点")
+                    .font(.caption.weight(.semibold))
+                Spacer()
+                Button {
+                    Task { await model.refreshCheckpoints() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.caption)
+                }
+                .buttonStyle(.borderless)
+                .help("刷新检查点")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+
+            if model.workspace.checkpoints.isEmpty {
+                Text("每轮对话开始前会自动打一份工作树快照，可一键回退。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 8)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(model.workspace.checkpoints.prefix(12)) { checkpoint in
+                            HStack(spacing: 6) {
+                                Text(checkpoint.shortCommit)
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                Text(checkpoint.label ?? checkpoint.checkpointId)
+                                    .font(.caption2)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Spacer()
+                                Button("恢复") {
+                                    restoreTarget = checkpoint
+                                }
+                                .controlSize(.mini)
+                                .disabled(model.workspace.isChangesActionBusy || model.serverMode == "readonly")
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 2)
+                        }
+                    }
+                    .padding(.bottom, 6)
+                }
+                .frame(maxHeight: 130)
             }
         }
     }
@@ -102,6 +269,30 @@ struct ChangesView: View {
                             .foregroundStyle(.orange)
                     }
                     Spacer()
+                    if let path = payload.path, !path.isEmpty {
+                        Button {
+                            Task { await model.revealChange(path: path, open: true) }
+                        } label: {
+                            Label("打开", systemImage: "arrow.up.forward.app")
+                        }
+                        .controlSize(.small)
+                        .help("用默认程序打开该文件")
+                        Button {
+                            Task { await model.revealChange(path: path) }
+                        } label: {
+                            Label("定位", systemImage: "folder")
+                        }
+                        .controlSize(.small)
+                        .help("在 Finder 中显示")
+                        Button(role: .destructive) {
+                            revertTarget = path
+                        } label: {
+                            Label("还原", systemImage: "arrow.uturn.backward")
+                        }
+                        .controlSize(.small)
+                        .disabled(model.workspace.isChangesActionBusy || model.serverMode == "readonly")
+                        .help("恢复到 HEAD（未跟踪文件会被删除）")
+                    }
                     Text("\(payload.lineCount ?? 0) 行")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -112,7 +303,7 @@ struct ChangesView: View {
                 DiffTextView(diff: payload.diff ?? "")
             }
         } else {
-            Text(selectedPath == nil ? "选择左侧文件查看 diff（只读）" : "正在读取 diff…")
+            Text(selectedPath == nil ? "选择左侧文件查看 diff，或使用上方按钮暂存 / 提交" : "正在读取 diff…")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -160,7 +351,7 @@ private struct ChangeRow: View {
     }
 }
 
-/// diff 文本渲染：按行着色，禁止任何写操作入口（只读浏览）。
+/// diff 文本渲染：按行着色。
 struct DiffTextView: View {
     let diff: String
 

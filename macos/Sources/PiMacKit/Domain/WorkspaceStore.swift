@@ -25,16 +25,29 @@ public final class WorkspaceStore: ObservableObject {
     @Published public private(set) var projects: [ProjectRecord] = []
     @Published public private(set) var sessions: [SessionSummary] = []
     @Published public private(set) var sessionsRoot: String?
+    /// 会话搜索关键词（服务端按标题/路径过滤）。
+    @Published public private(set) var sessionKeyword: String = ""
     @Published public private(set) var changes: [GitChange] = []
     @Published public private(set) var entries: [FileEntry] = []
     @Published public private(set) var currentPath: String = ""
     @Published public private(set) var openFile: OpenFile?
     @Published public private(set) var selectedDiff: GitDiffPayload?
+    /// 轮次检查点（每轮 prompt 前自动打的工作树快照）。
+    @Published public private(set) var checkpoints: [CheckpointRecord] = []
+    /// 并行工作树（git worktree）。
+    @Published public private(set) var worktrees: [WorktreeInfo] = []
 
     @Published public private(set) var projectsState: LoadState = .idle
     @Published public private(set) var sessionsState: LoadState = .idle
     @Published public private(set) var changesState: LoadState = .idle
     @Published public private(set) var filesState: LoadState = .idle
+    @Published public private(set) var checkpointsState: LoadState = .idle
+
+    /// 变更操作（暂存 / 提交 / 还原 / 检查点 / worktree）进行中的标签与最近错误。
+    @Published public private(set) var changesActionInFlight: String?
+    @Published public private(set) var lastChangesError: String?
+
+    public var isChangesActionBusy: Bool { changesActionInFlight != nil }
 
     @Published public var selectedProjectId: String? {
         didSet {
@@ -43,6 +56,8 @@ public final class WorkspaceStore: ObservableObject {
             selectedDiff = nil
             entries = []
             changes = []
+            checkpoints = []
+            worktrees = []
             currentPath = ""
         }
     }
@@ -128,7 +143,8 @@ public final class WorkspaceStore: ObservableObject {
         sessionsState = .loading
         do {
             let client = try requireClient()
-            let result = try await client.sessions()
+            let keyword = sessionKeyword.isEmpty ? nil : sessionKeyword
+            let result = try await client.sessions(keyword: keyword)
             sessions = result.items
             sessionsRoot = result.root
             if selectedSessionId == nil { selectedSessionId = result.items.first?.sessionId }
@@ -136,6 +152,14 @@ public final class WorkspaceStore: ObservableObject {
         } catch {
             sessionsState = .failed(Self.describe(error))
         }
+    }
+
+    /// 按关键词搜索会话（空串恢复全量）。由侧栏搜索框防抖后调用。
+    public func searchSessions(keyword: String) async {
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed != sessionKeyword else { return }
+        sessionKeyword = trimmed
+        await refreshSessions()
     }
 
     public func loadTranscript(sessionId: String, limit: Int = 500) async -> TranscriptPayload? {
@@ -170,6 +194,145 @@ public final class WorkspaceStore: ObservableObject {
         } catch {
             changesState = .failed(Self.describe(error))
         }
+    }
+
+    // MARK: - 变更操作（暂存 / 提交 / 还原 / 定位文件）
+
+    private func runChangesAction<T>(_ label: String, _ body: (PiCoreHTTPClient) async throws -> T) async -> T? {
+        guard changesActionInFlight == nil else {
+            lastChangesError = "上一个变更操作还在进行中，请稍候。"
+            return nil
+        }
+        changesActionInFlight = label
+        lastChangesError = nil
+        defer { changesActionInFlight = nil }
+        do {
+            let client = try requireClient()
+            return try await body(client)
+        } catch {
+            lastChangesError = Self.describe(error)
+            return nil
+        }
+    }
+
+    public func clearChangesError() {
+        lastChangesError = nil
+    }
+
+    /// 暂存全部改动（含未跟踪文件）。
+    @discardableResult
+    public func stageAll() async -> Bool {
+        guard let project = selectedProject else { return false }
+        let files: [GitChange]? = await runChangesAction("暂存") { client in
+            try await client.stage(projectId: project.projectId)
+        }
+        guard let files else { return false }
+        changes = files
+        return true
+    }
+
+    /// 提交改动（`paths` 为 nil 表示全部已暂存/未暂存改动一起提交）。
+    public func commitChanges(message: String, paths: [String]? = nil) async -> GitCommitResult? {
+        guard let project = selectedProject else { return nil }
+        let result: GitCommitResult? = await runChangesAction("提交") { client in
+            try await client.commit(projectId: project.projectId, message: message, paths: paths)
+        }
+        guard let result else { return nil }
+        changes = result.changes?.files ?? []
+        selectedDiff = nil
+        await refreshCheckpoints()
+        return result
+    }
+
+    /// 还原单个文件（未跟踪文件会被删除）。
+    @discardableResult
+    public func revertChange(path: String) async -> Bool {
+        guard let project = selectedProject else { return false }
+        let result: GitMutationResult? = await runChangesAction("还原") { client in
+            try await client.revert(projectId: project.projectId, path: path)
+        }
+        guard result != nil else { return false }
+        selectedDiff = nil
+        await refreshChanges()
+        return true
+    }
+
+    /// 在 Finder 中定位文件（`open=true` 用默认程序打开）。
+    @discardableResult
+    public func revealChange(path: String, open: Bool = false) async -> Bool {
+        guard let project = selectedProject else { return false }
+        let ok: Bool? = await runChangesAction("定位文件") { client in
+            try await client.reveal(projectId: project.projectId, path: path, open: open)
+            return true
+        }
+        return ok == true
+    }
+
+    // MARK: - 轮次检查点
+
+    public func refreshCheckpoints() async {
+        guard let project = selectedProject else { return }
+        checkpointsState = .loading
+        do {
+            let client = try requireClient()
+            checkpoints = try await client.checkpoints(projectId: project.projectId)
+            checkpointsState = .loaded
+        } catch {
+            checkpointsState = .failed(Self.describe(error))
+        }
+    }
+
+    /// 把工作树恢复到指定检查点（未跟踪文件保留）。
+    @discardableResult
+    public func restoreCheckpoint(_ checkpoint: CheckpointRecord) async -> Bool {
+        guard let project = selectedProject else { return false }
+        let ok: Bool? = await runChangesAction("恢复检查点") { client in
+            _ = try await client.restoreCheckpoint(projectId: project.projectId, checkpointId: checkpoint.checkpointId)
+            return true
+        }
+        guard ok == true else { return false }
+        selectedDiff = nil
+        await refreshChanges()
+        return true
+    }
+
+    // MARK: - worktree 并行工作区
+
+    public func refreshWorktrees() async {
+        guard let project = selectedProject else { return }
+        do {
+            let client = try requireClient()
+            worktrees = try await client.worktrees(projectId: project.projectId)
+        } catch {
+            // 非 git 仓库时静默（界面按空列表处理）
+            worktrees = []
+        }
+    }
+
+    /// 新建 worktree 并登记为独立项目（每个项目一个 pi 进程，可并行跑会话）。
+    public func addWorktree(branch: String) async -> WorktreeAddResult? {
+        guard let project = selectedProject else { return nil }
+        let result: WorktreeAddResult? = await runChangesAction("创建 worktree") { client in
+            try await client.addWorktree(projectId: project.projectId, branch: branch)
+        }
+        guard let result else { return nil }
+        await refreshProjects()
+        await refreshWorktrees()
+        return result
+    }
+
+    /// 移除 worktree（有未提交改动时服务端拒绝，不加 --force）。
+    @discardableResult
+    public func removeWorktree(_ worktree: WorktreeInfo) async -> Bool {
+        guard let project = selectedProject else { return false }
+        let ok: Bool? = await runChangesAction("移除 worktree") { client in
+            try await client.removeWorktree(projectId: project.projectId, path: worktree.path)
+            return true
+        }
+        guard ok == true else { return false }
+        await refreshProjects()
+        await refreshWorktrees()
+        return true
     }
 
     // MARK: - Files（只读浏览）

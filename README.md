@@ -49,7 +49,7 @@
 
 - React + Vite，零依赖 Markdown 渲染（零 KaTeX、零 WebView），`web/src/bridge/client.ts` 复用同一份 WS 协议。
 - 界面：连接页（`ConnectScreen`）、对话流（`ChatView` / `Composer`）、会话抽屉、文件、权限卡片、只读模式横幅；模型选择在 `hooks/useModel.ts`，网络错误统一在 `state/model.ts` 归一化。
-- 单测在 `web/tests/`（Vitest + Testing Library，jsdom 环境，126 个用例）：断线台账按 seq 重建、Markdown 与链接安全、协议样例、权限卡片与输入框交互。
+- 单测在 `web/tests/`（Vitest + Testing Library，jsdom 环境，10 个文件 140 个用例）：断线台账按 seq 重建、Markdown 与链接安全、协议样例、权限卡片、输入框（含 steer 追加 / 模型思考 / Plan / 重试 / 上下文预警）与用量格式化。
 - 可装成 PWA：`public/manifest.webmanifest` + `public/sw.js`，构建产物既可自己 `npm run dev`，也可由 picore 静态托管（`bash deploy/sync_pwa.sh` 同步到 `picore/picore/static/` 后重启后端，手机用 `http://<Mac局域网IP>:8787/` 打开）。注意 PWA 的 service worker 只在安全上下文（HTTPS 或 localhost）注册，手机经局域网 http 访问时页面可用、离线壳不生效，需要完整 PWA 能力得走 HTTPS 入口。
 
 ---
@@ -99,13 +99,13 @@
 四条真实验收命令，均在仓库根目录下执行：
 
 ```bash
-# 1) Python 核心（349 个用例：345 通过 + 4 跳过；跳过的 4 个是需要真 pi 的 test_real_pi）
+# 1) Python 核心（379 个用例：375 通过 + 4 跳过；跳过的 4 个是需要真 pi 的 test_real_pi）
 cd picore && .venv/bin/python -m pytest -p no:cacheprovider
 
-# 2) macOS 客户端（81 个用例）
+# 2) macOS 客户端（93 个用例）
 cd macos && swift test
 
-# 3) Web 单测（9 个测试文件、126 个用例）
+# 3) Web 单测（10 个测试文件、140 个用例）
 cd web && npm test
 
 # 4) Web 端到端冒烟（需 Chrome；PATH 前置 Homebrew 以规避系统 node 的 hardened runtime）
@@ -117,7 +117,7 @@ cd web && PATH=/opt/homebrew/bin:$PATH node scripts/e2e-smoke.mjs
 - 三端一起跑：`bash scripts/check-all.sh`，依次是架构约束（`check-arch.mjs --strict`）→ 协议样例未漂移（`gen-protocol-fixtures.mjs --check`）→ 文档引用（`check-doc-refs.mjs --self-test`，含 32 份文档、82 处符号引用）→ 基线只减不增（`check-baseline-growth.mjs`）→ 重复代码报告（`check-dup.mjs --report-only`）→ semgrep 安全规则（只拦 ERROR 级；未安装 semgrep 时该步 rc=1）→ pytest → `swift build` + `swift test` → `tsc --noEmit` → `vitest run` → 覆盖率基线（`web/scripts/coverage-baseline.mjs`）。
 - 打包 `PiMac.app`：`bash deploy/make_app_bundle.sh`（组装 + `plutil -lint` + ad-hoc 签名，末尾打印绝对路径），细节见 §5.3。
 - Web 冒烟可单跑场景：`node scripts/e2e-smoke.mjs --only pair` / `--only reconnect` / `--only readonly` / `--only rw`；工作目录默认 `${TMPDIR}/pimac-web-e2e`，产物默认 `${WORK}/artifacts`。
-- 最近一次实测（2026-12-02）：pytest `345 passed, 4 skipped`；`swift test` `Executed 81 tests, 0 failures`；`vitest run` `126 passed (9 files)`；`bash scripts/check-all.sh` 全绿（含版本号门禁 `check-version.mjs`）。
+- 最近一次实测（2026-12-21）：pytest `375 passed, 4 skipped`；`swift test` `Executed 93 tests, 0 failures`；`vitest run` `140 passed (10 files)`；`node scripts/check-arch.mjs --diff`、`check-baseline-growth.mjs`、`check-doc-refs.mjs`、`check-version.mjs`、`gen-protocol-fixtures.mjs --check` 全绿。
 
 ---
 
@@ -238,15 +238,15 @@ PiMac/
 │   ├── Sources/PiMacApp/       SwiftUI 壳：AppModel / PiMacApp / Views（Conversation / Files / Changes /
 │   │                           PermissionCard / Settings / CommandPalette / Root）/ Support/LoginItemController（B7）
 │   ├── Sources/PiMacSmoke/     冒烟入口 main.swift
-│   └── Tests/PiMacKitTests/    DomainTests / KeychainStoreTests / ProtocolFixtureTests
+│   └── Tests/PiMacKitTests/    DomainTests / KeychainStoreTests / ProtocolFixtureTests / UsageModelsTests / WorkflowModelsTests
 ├── web/                        React + Vite PWA
 │   ├── src/                    App.tsx / main.tsx / bridge/client.ts / components/ / lib/（connection / http /
-│   │                           ledger / markdown / safeHref）/ hooks/useModel.ts / state/model.ts / protocol.ts / styles.css
+│   │                           ledger / markdown / safeHref / usage）/ hooks/useModel.ts / state/model.ts / protocol.ts / styles.css
 │   ├── tests/                  Composer / PermissionCard / connection / ledger / markdown / markdown.links /
-│   │                           protocol-fixture / safeHref / transcript（+ setup.ts），共 126 个用例
+│   │                           protocol-fixture / safeHref / transcript / usage（+ setup.ts），共 140 个用例
 │   ├── public/                 manifest.webmanifest / sw.js / icons/
 │   └── scripts/                e2e-smoke.mjs（Puppeteer）/ coverage-baseline.mjs
-├── protocol/bridge.schema.json 协议字段级定义（47 个 $defs，34 个错误码）
+├── protocol/bridge.schema.json 协议字段级定义（67 个 $defs，34 个错误码）
 ├── scripts/                    check-all.sh / check-arch.mjs / check-baseline-growth.mjs / check-dup.mjs /
 │                               check-doc-refs.mjs / gen-protocol-fixtures.mjs / git-hooks
 ├── deploy/                     make_app_bundle.sh（组装 PiMac.app，B7）/ dev.pimac.core.plist（launchd 兜底）/ build.sh（三端构建）

@@ -780,14 +780,102 @@ pre.block.dim {
 
 /* ---------- 输入区 ---------- */
 
+.composer-wrap {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--line);
+  background: var(--bg-soft);
+}
+
+.composer-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 6px 10px 0;
+}
+
+.mini-select {
+  font-size: 12px;
+  max-width: 42vw;
+  padding: 4px 6px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text);
+}
+
+.toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  padding: 3px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--dim);
+  cursor: pointer;
+}
+
+.toggle.active {
+  color: #fde68a;
+  border-color: rgba(251, 191, 36, 0.55);
+  background: rgba(251, 191, 36, 0.12);
+}
+
+.toggle input {
+  margin: 0;
+}
+
+.usage-chip {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--dim);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 2px 7px;
+  white-space: nowrap;
+}
+
+.usage-chip.warn {
+  color: #fde68a;
+  border-color: rgba(251, 191, 36, 0.55);
+  background: rgba(251, 191, 36, 0.12);
+}
+
+.banner.retry {
+  background: rgba(251, 191, 36, 0.14);
+  color: #fde68a;
+  border-bottom: 1px solid rgba(251, 191, 36, 0.35);
+}
+
+.banner.plan {
+  background: rgba(251, 191, 36, 0.1);
+  color: #fde68a;
+  border-bottom: 1px solid rgba(251, 191, 36, 0.25);
+}
+
+.msg-usage {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--dim);
+}
+
+.msg-model {
+  font-family: var(--mono);
+  color: var(--accent);
+}
+
 .composer {
   flex: 0 0 auto;
   display: flex;
   align-items: flex-end;
   gap: 8px;
   padding: 8px 10px calc(8px + var(--safe-b));
-  border-top: 1px solid var(--line);
-  background: var(--bg-soft);
 }
 
 .composer textarea {
@@ -852,6 +940,48 @@ pre.block.dim {
   display: flex;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.session-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 4px;
+}
+
+.session-row .session {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.session-more {
+  flex: 0 0 auto;
+  min-width: 36px;
+}
+
+.session-actions {
+  flex: 1 0 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 2px 2px;
+}
+
+.session-rename {
+  display: flex;
+  gap: 6px;
+  width: 100%;
+}
+
+.session-rename input {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text);
 }
 
 .session-list {
@@ -1029,6 +1159,58 @@ pre.block.dim {
   word-break: break-all;
 }
 
+.changes-actions {
+  align-items: center;
+}
+
+.commit-row {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.commit-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text);
+}
+
+.change-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.change-row .file-row {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.change-actions {
+  display: flex;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.diff-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.diff-actions {
+  display: inline-flex;
+  gap: 4px;
+}
+
 .diff-body {
   margin: 0;
   padding: 8px 10px;
@@ -1122,6 +1304,11 @@ pre.block.dim {
   }
 
   .composer {
+    padding-left: max(12px, calc((100% - 720px) / 2));
+    padding-right: max(12px, calc((100% - 720px) / 2));
+  }
+
+  .composer-bar {
     padding-left: max(12px, calc((100% - 720px) / 2));
     padding-right: max(12px, calc((100% - 720px) / 2));
   }

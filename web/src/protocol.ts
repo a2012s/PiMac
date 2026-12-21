@@ -153,8 +153,73 @@ export interface TurnEnded extends Envelope {
   projectId: string;
   turnId: string;
   status: 'done' | 'aborted' | 'error';
+  /** done / settled / aborted / pi-crashed 等内部原因 */
+  reason?: string;
   endedAt?: number;
   error?: { code?: string; message?: string } | null;
+}
+
+export interface TokenUsage {
+  input?: number;
+  output?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  totalTokens?: number;
+  cost?: { total?: number; input?: number; output?: number; cacheRead?: number; cacheWrite?: number } | number;
+}
+
+export interface UsageMessageFrame extends Envelope {
+  type: 'usage.message';
+  projectId: string;
+  turnId?: string;
+  messageId?: string;
+  model?: string;
+  provider?: string;
+  stopReason?: string;
+  usage?: TokenUsage;
+  contextWindow?: number;
+}
+
+export interface SessionUsageTotals {
+  input?: number;
+  output?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  totalTokens?: number;
+  cost?: number;
+  requests?: number;
+}
+
+export interface UsageSessionFrame extends Envelope {
+  type: 'usage.session';
+  projectId: string;
+  sessionId?: string;
+  model?: string;
+  contextWindow?: number;
+  contextTokens?: number;
+  contextPercent?: number;
+  usage?: SessionUsageTotals;
+}
+
+export interface SessionStateFrame extends Envelope {
+  type: 'session.state';
+  projectId: string;
+  sessionId: string;
+  modelId?: string;
+  provider?: string;
+  modelName?: string;
+  thinkingLevel?: string;
+  sessionName?: string;
+  isStreaming?: boolean;
+  isCompacting?: boolean;
+  messageCount?: number;
+  planMode?: boolean;
+}
+
+export interface ModelOption {
+  id: string;
+  provider: string;
+  name: string;
 }
 
 export interface PiEvent extends Envelope {
@@ -231,6 +296,9 @@ export type ServerFrame =
   | MessageUserFrame
   | TurnStarted
   | TurnEnded
+  | UsageMessageFrame
+  | UsageSessionFrame
+  | SessionStateFrame
   | PiEvent
   | ResultFrame
   | ErrorFrame

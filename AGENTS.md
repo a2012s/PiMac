@@ -35,9 +35,9 @@ semgrep --config semgrep/pi-guard.yml --severity ERROR --error --quiet   # 安�
 按语言各跑一次，改哪端跑哪端（三端都动就都跑）：
 
 ```bash
-cd picore && .venv/bin/python -m pytest -q          # ~340 个用例，全绿（含 real_pi 的 4 个默认 skip）
-cd macos && swift build && swift test               # 81 个用例
-cd web && npx tsc --noEmit && npx vitest run        # 126 个单测 / 9 个文件
+cd picore && .venv/bin/python -m pytest -q          # 379 个用例（375 passed + 4 skipped），全绿
+cd macos && swift build && swift test               # 93 个用例
+cd web && npx tsc --noEmit && npx vitest run        # 140 个单测 / 10 个文件
 ```
 
 ## L0 自检闭环（commit 后自动跑全量）
@@ -60,8 +60,8 @@ cd web && npx tsc --noEmit && npx vitest run        # 126 个单测 / 9 个文�
 
 ## 已知缺口（不要假装有覆盖）
 
-- **Web 组件覆盖薄**：`web/tests/` 9 个文件 126 个用例，主体是 `lib/` 与 `state/` 的纯逻辑，组件只覆盖 `Composer`、`PermissionCard` 与 Markdown 渲染；整体组件覆盖率低，且只出覆盖率报告、不设 thresholds 门槛。
-- **Swift 侧只有 `swift test`（81 个用例）+ 架构检查**：没有 semgrep 规则（semgrep 对 Swift 支持差）。视图层行为（含侧栏右键菜单、各类 sheet）靠人工点击验证，没有 UI 自动化。
+- **Web 组件覆盖薄**：`web/tests/` 10 个文件 140 个用例，主体是 `lib/` 与 `state/` 的纯逻辑，组件只覆盖 `Composer`、`PermissionCard` 与 Markdown 渲染；整体组件覆盖率低，且只出覆盖率报告、不设 thresholds 门槛。
+- **Swift 侧只有 `swift test`（93 个用例）+ 架构检查**：没有 semgrep 规则（semgrep 对 Swift 支持差）。视图层行为（含侧栏右键菜单、各类 sheet）靠人工点击验证，没有 UI 自动化。
 - **协议一致性只是单侧报警**：`schema ↔ fixtures` 有硬门禁（`scripts/gen-protocol-fixtures.mjs --check`，CI 与 `check-all.sh` 都跑）；但 `schema ↔ 三端实现` 仍靠 Python 侧 `test_schema.py` / `test_schema_fixtures.py`，没有"三端对同一 fixture 输出逐字段一致"的交叉断言。
 - **pi 真机覆盖有限**：`picore/tests/test_real_pi.py` 默认 skip（需 `PIMAC_REAL_PI_BIN`）。0.3.1 用 pi 0.74 联调过主链路（就绪、`prompt`/`steer`、增量、turn 收尾），其余命令与事件仍只有 `fake_pi` 一条证据链，逐项状态见 `docs/PI_RPC.md` 的 ✅ / ⚠️ 标注。
 - **pi 版本门禁未落地**：`PI_VERSION_UNSUPPORTED` 只有错误码与 schema 枚举，**没有抛出点**；版本不匹配只展示不拦截。

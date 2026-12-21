@@ -480,3 +480,99 @@ public struct TrashCollectResult: Decodable, Sendable, Equatable {
         return "已删除 \(removedCountValue) 条，释放 \(freedBytesLabel)；\(kept)。"
     }
 }
+
+// MARK: - 变更操作 / 检查点 / worktree / 收件箱
+
+/// 暂存 / 还原的返回（`POST /api/git/stage`、`/api/git/revert`）。
+public struct GitMutationResult: Decodable, Sendable {
+    public let projectId: String?
+    public let path: String?
+    /// restored / deleted-untracked
+    public let action: String?
+    public let count: Int?
+    public let files: [GitChange]?
+
+    public var changes: [GitChange] { files ?? [] }
+}
+
+/// 提交结果（`POST /api/git/commit`）。
+public struct GitCommitResult: Decodable, Sendable {
+    public let projectId: String?
+    public let commit: String?
+    public let message: String?
+    public let output: String?
+    public let changes: GitChangesPayload?
+}
+
+/// 轮次检查点（每轮开始前的工作树快照）。
+public struct CheckpointRecord: Decodable, Sendable, Equatable, Identifiable {
+    public let checkpointId: String
+    public let commit: String?
+    public let createdAt: Double?
+    public let label: String?
+
+    public var id: String { checkpointId }
+
+    public var shortCommit: String { String((commit ?? "").prefix(7)) }
+}
+
+public struct CheckpointsPayload: Decodable, Sendable {
+    public let projectId: String?
+    public let checkpoints: [CheckpointRecord]?
+}
+
+public struct CheckpointRestoreResult: Decodable, Sendable {
+    public let projectId: String?
+    public let checkpointId: String?
+    public let commit: String?
+    public let removed: Int?
+    public let changes: GitChangesPayload?
+}
+
+/// git worktree 条目（`GET /api/git/worktrees`）。
+public struct WorktreeInfo: Decodable, Sendable, Equatable, Identifiable {
+    public let path: String
+    public let head: String?
+    public let branch: String?
+    public let bare: Bool?
+    public let detached: Bool?
+
+    public var id: String { path }
+    public var shortBranch: String { (branch ?? "").replacingOccurrences(of: "refs/heads/", with: "") }
+    public var shortHead: String { String((head ?? "").prefix(7)) }
+}
+
+public struct WorktreeListPayload: Decodable, Sendable {
+    public let projectId: String?
+    public let worktrees: [WorktreeInfo]?
+}
+
+/// 新建 worktree 的结果（同时登记为独立项目）。
+public struct WorktreeAddResult: Decodable, Sendable {
+    public let projectId: String?
+    public let path: String?
+    public let branch: String?
+    public let worktrees: [WorktreeInfo]?
+    public let project: ProjectRecord?
+}
+
+/// 跨会话收件箱（`GET /api/inbox`）：待审批权限 + 崩溃/忙碌的 runtime。
+public struct InboxPayload: Decodable, Sendable {
+    public let count: Int?
+    public let permissions: [UiRequest]?
+    public let crashed: [InboxRuntime]?
+    public let busy: [InboxRuntime]?
+}
+
+public struct InboxRuntime: Decodable, Sendable, Equatable, Identifiable {
+    public let projectId: String
+    public let name: String?
+    public let path: String?
+    public let state: String?
+    public let pid: Int?
+    public let sessionId: String?
+    public let turnId: String?
+    public let lastError: String?
+
+    public var id: String { projectId }
+}

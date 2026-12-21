@@ -49,7 +49,7 @@ The server is also a static file host: when `picore/picore/static/` exists, `/`,
 
 - React + Vite, dependency-free Markdown rendering (no KaTeX, no WebView); `web/src/bridge/client.ts` reuses the same WS protocol.
 - Screens: connect (`ConnectScreen`), transcript (`ChatView` / `Composer`), session drawer, files, permission cards, read-only banner; model selection lives in `hooks/useModel.ts`, network errors are normalized in `state/model.ts`.
-- Unit tests in `web/tests/` (Vitest + Testing Library, jsdom, 126 cases): reconnect ledger rebuilding by seq, Markdown and link safety, protocol fixtures, permission card and composer interactions.
+- Unit tests in `web/tests/` (Vitest + Testing Library, jsdom, 140 cases across 10 files): reconnect ledger rebuilding by seq, Markdown and link safety, protocol fixtures, permission card, composer (steer / model & thinking / plan / retry / context warning) and usage formatting.
 - Installable as a PWA: `public/manifest.webmanifest` + `public/sw.js`; the build can be served by `npm run dev` or hosted by picore's static server (see above).
 
 ---
@@ -99,13 +99,13 @@ These are **known, deliberate boundaries** — please don't file them as bugs:
 Four real verification commands, all run from the repository root:
 
 ```bash
-# 1) Python core (349 cases: 345 passed + 4 skipped; the 4 skipped need a real pi binary — test_real_pi)
+# 1) Python core (379 cases: 375 passed + 4 skipped; the 4 skipped need a real pi binary — test_real_pi)
 cd picore && .venv/bin/python -m pytest -p no:cacheprovider
 
-# 2) macOS client (81 cases)
+# 2) macOS client (93 cases)
 cd macos && swift test
 
-# 3) Web unit tests (9 files, 126 cases)
+# 3) Web unit tests (10 files, 140 cases)
 cd web && npm test
 
 # 4) Web end-to-end smoke (needs Chrome; prepend Homebrew on PATH to dodge the system node's hardened runtime)
@@ -117,7 +117,7 @@ Additional notes:
 - Run all three stacks: `bash scripts/check-all.sh`, which chains architecture rules (`check-arch.mjs --strict`) → protocol fixtures unchanged (`gen-protocol-fixtures.mjs --check`) → document references (`check-doc-refs.mjs --self-test`, covering 32 docs and 82 symbol references) → baseline never grows (`check-baseline-growth.mjs`) → duplicate-code report (`check-dup.mjs --report-only`) → semgrep security rules (ERROR level only; that step returns rc=1 when semgrep is not installed) → pytest → `swift build` + `swift test` → `tsc --noEmit` → `vitest run` → coverage baseline (`web/scripts/coverage-baseline.mjs`).
 - Package `PiMac.app`: `bash deploy/make_app_bundle.sh` (assembly + `plutil -lint` + ad-hoc signing, printing the absolute path at the end); details in §5.3.
 - Individual smoke scenarios: `node scripts/e2e-smoke.mjs --only pair` / `--only reconnect` / `--only readonly` / `--only rw`; the working directory defaults to `${TMPDIR}/pimac-web-e2e`, artifacts to `${WORK}/artifacts`.
-- Last measured run (2026-12-02): pytest `345 passed, 4 skipped`; `swift test` `Executed 81 tests, 0 failures`; `vitest run` `126 passed (9 files)`; `bash scripts/check-all.sh` fully green (now includes the version gate `check-version.mjs`).
+- Last measured run (2026-12-21): pytest `375 passed, 4 skipped`; `swift test` `Executed 93 tests, 0 failures`; `vitest run` `140 passed (10 files)`; `node scripts/check-arch.mjs --diff`, `check-baseline-growth.mjs`, `check-doc-refs.mjs`, `check-version.mjs`, `gen-protocol-fixtures.mjs --check` all green.
 
 ---
 
@@ -234,15 +234,15 @@ PiMac/
 │   ├── Sources/PiMacApp/       SwiftUI shell: AppModel / PiMacApp / Views (Conversation / Files / Changes /
 │   │                           PermissionCard / Settings / CommandPalette / Root) / Support/LoginItemController (B7)
 │   ├── Sources/PiMacSmoke/     Smoke entry point main.swift
-│   └── Tests/PiMacKitTests/    DomainTests / KeychainStoreTests / ProtocolFixtureTests
+│   └── Tests/PiMacKitTests/    DomainTests / KeychainStoreTests / ProtocolFixtureTests / UsageModelsTests / WorkflowModelsTests
 ├── web/                        React + Vite PWA
 │   ├── src/                    App.tsx / main.tsx / bridge/client.ts / components/ / lib/ (connection / http /
-│   │                           ledger / markdown / safeHref) / hooks/useModel.ts / state/model.ts / protocol.ts / styles.css
+│   │                           ledger / markdown / safeHref / usage) / hooks/useModel.ts / state/model.ts / protocol.ts / styles.css
 │   ├── tests/                  Composer / PermissionCard / connection / ledger / markdown / markdown.links /
-│   │                           protocol-fixture / safeHref / transcript (+ setup.ts), 126 cases in total
+│   │                           protocol-fixture / safeHref / transcript / usage (+ setup.ts), 140 cases in total
 │   ├── public/                 manifest.webmanifest / sw.js / icons/
 │   └── scripts/                e2e-smoke.mjs (Puppeteer) / coverage-baseline.mjs
-├── protocol/bridge.schema.json Field-level protocol definition (47 $defs, 34 error codes)
+├── protocol/bridge.schema.json Field-level protocol definition (67 $defs, 34 error codes)
 ├── scripts/                    check-all.sh / check-arch.mjs / check-baseline-growth.mjs / check-dup.mjs /
 │                               check-doc-refs.mjs / gen-protocol-fixtures.mjs / git-hooks
 ├── deploy/                     make_app_bundle.sh (assembles PiMac.app, B7) / dev.pimac.core.plist (launchd fallback) / build.sh (three-stack build)

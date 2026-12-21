@@ -201,6 +201,76 @@ export async function fetchGitDiff(connection: Connection, projectId: string, pa
   return requestJson<GitDiff>(connection, '/api/git/diff', { params: { projectId, path } });
 }
 
+export async function fetchGitStage(connection: Connection, projectId: string, paths?: string[]): Promise<GitChange[]> {
+  const payload = await requestJson<{ files?: GitChange[] }>(connection, '/api/git/stage', {
+    method: 'POST',
+    body: { projectId, paths: paths ?? null },
+  });
+  return payload.files ?? [];
+}
+
+export interface GitCommitResult {
+  commit?: string;
+  message?: string;
+  changes?: { files?: GitChange[] };
+}
+
+export async function fetchGitCommit(
+  connection: Connection,
+  projectId: string,
+  message: string,
+  paths?: string[],
+): Promise<GitCommitResult> {
+  return requestJson<GitCommitResult>(connection, '/api/git/commit', {
+    method: 'POST',
+    body: { projectId, message, paths: paths ?? null },
+  });
+}
+
+export async function fetchGitRevert(connection: Connection, projectId: string, path: string): Promise<{ action?: string }> {
+  return requestJson<{ action?: string }>(connection, '/api/git/revert', {
+    method: 'POST',
+    body: { projectId, path },
+  });
+}
+
+export async function fetchReveal(connection: Connection, projectId: string, path: string, open = false): Promise<void> {
+  await requestJson<Record<string, unknown>>(connection, '/api/fs/reveal', {
+    method: 'POST',
+    body: { projectId, path, open },
+  });
+}
+
+// ---- 会话操作（手机端补齐）----
+
+export async function fetchSessionRename(connection: Connection, sessionId: string, name: string): Promise<void> {
+  await requestJson<Record<string, unknown>>(connection, `/api/sessions/${encodeURIComponent(sessionId)}/rename`, {
+    method: 'POST',
+    body: { name },
+  });
+}
+
+export async function fetchSessionExport(connection: Connection, sessionId: string): Promise<{ path?: string }> {
+  return requestJson<{ path?: string }>(connection, `/api/sessions/${encodeURIComponent(sessionId)}/export`, {
+    method: 'POST',
+    body: {},
+  });
+}
+
+export async function fetchSessionClone(connection: Connection, sessionId: string): Promise<{ sessionId?: string }> {
+  return requestJson<{ sessionId?: string }>(connection, `/api/sessions/${encodeURIComponent(sessionId)}/clone`, {
+    method: 'POST',
+    body: {},
+  });
+}
+
+export async function fetchSessionDelete(connection: Connection, sessionId: string): Promise<void> {
+  await requestJson<Record<string, unknown>>(connection, `/api/sessions/${encodeURIComponent(sessionId)}/delete`, {
+    method: 'POST',
+    body: {},
+  });
+}
+
 // ---- 配对（评审修正 B1 的三段式：new 仅本机 / claim 免认证 / status 轮询）----
 
 export interface PairNewPayload {
