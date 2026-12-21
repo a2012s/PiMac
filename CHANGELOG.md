@@ -29,6 +29,40 @@
 
 - **本机 pi 升级到 1.10.0**（原 0.74.2）：`docs/PI_RPC.md` 同步记录 1.10.0 真机复测结果——`test_real_pi.py` 3 passed / 1 skipped（权限往返该配置未触发），PiCore 完整链路实测收到 `stream.delta`、`usage.message` / `usage.session`、`turn.ended{reason:"settled"}`；1.10.0 的 `message_update` 已改为 delta-only，PiCore 读取 `assistantMessageEvent.delta` 的路径不受影响。**未改 PiCore / macOS / web 代码**。
 
+## [0.4.3] - 2026-12-21
+
+按 `docs/ACCEPTANCE_REPORT.md` 第 0 节（对 `60fbdde` 的复验）继续收口。复验指出 0.4.2 的 `force` 保护把检查点回退改成了「点了就 409、没有确认入口」，该回归在本版修掉；同时补齐手机端检查点 / 工作树入口与三条 P2/P3 一致性问题。
+
+### 修复
+
+- **检查点回退被 `force` 锁死（复验 P1-1）**：409 `GIT_WORKTREE_DIRTY` 现在落成「待确认覆盖」，而不是弹一条错误就结束——macOS `WorkspaceStore.restoreConflict` + `confirmRestoreConflict()`（重试带 `force: true`）、`ChangesView` 二次确认弹窗；Web `model.restoreConflict` + `confirmRestoreOverwrite()`，`FilesScreen` 列出受影响文件（前 5 条 + 溢出计数）。`details` 缺字段时用 `describeRestoreConflict` 归一化（`checkpointId` 取入参兜底、`count` 取 `paths.length`）。
+- **未跟踪文件不再算「脏」**：`checkpoint_restore` 的脏判定只认已跟踪文件的改动（过滤 `git status --porcelain` 的 `??` 行）。此前仓库里只要存在未跟踪目录（本项目自己就有 `.workbuddy-ai/`），回退就会永久 409。
+- **崩溃通知去重标志未复位（复验 P2-1）**：`turnErrorNotified` 改为在 `turn.started` 与 `turn.ended{status:"done"}` 复位，不再只在 `pi.exit` 末尾复位；否则连续两轮报错时，第二轮通知会被上一轮的标志吞掉。
+- **收件箱不自动刷新（复验 P2-2）**：`turn.ended{status:"error"}`、`pi.exit`、检查点回退与重启之后都触发 `refreshInbox()`，崩溃待办与角标不再等下次 bootstrap 才更新。
+- **Plan 开关被无关错误回滚（复验 P3-1）**：`pendingPlanMode` 与 `requestId` 绑定，`error` 帧只在 `replyTo` 命中该请求时回滚（`planModeRollbackTarget`），并加 3 秒兜底——runtime 未启动时服务端不广播 `session.state`，待定标记不会一直挂着。
+- **ServiceWorker 通知缺 catch（复验 P3-2）**：`showNotification()` 补 `.catch()` 回退到构造函数，权限被撤销时不再留下未处理的 Promise rejection。
+- **主动 stop 被误判成崩溃（复验 P3-3）**：`supervisor.stop()` 先把状态收敛成 `stopped`、清 turn，再杀进程（退出回调判崩溃看的是 state）；退出回调同时携带进程代际，`restart()` 时上一代迟到的回调直接丢弃。重启按钮不再附赠一次「pi 进程意外退出」。
+- **重启审计记错触发方**：`supervisor.restart(reason=, actor=)` 接受真实 `actor`，`POST /api/runtimes/restart`、`/api/checkpoints/restore`、`/api/git/worktrees*` 均传 `context.device_kind`，手机端操作不再被记成 mac。
+
+### 新增
+
+- **Web 检查点回退入口**：`web/src/lib/http.ts` 新增 `fetchCheckpoints` / `restoreCheckpoint`，`model.ts` 新增 `checkpoints` 状态与 `restoreToCheckpoint` / `confirmRestoreOverwrite` / `dismissRestoreConflict`，`FilesScreen` 新增「检查点」页签（回退二次确认 + 冲突弹层）。
+- **Web 并行工作树入口**：`fetchWorktrees` / `fetchWorktreeAdd` / `fetchWorktreeRemove` + `loadWorktrees` / `addWorktree` / `removeWorktree`，「工作树」页签支持新建（分支必填、路径可选）与移除（二次确认）。至此 GAP-3 两端齐平。
+- **协议**：错误帧新增可选 `replyTo`（`picore/api/ws.py` 的 `_send_error` 在 `PimacError` 与 `INTERNAL_ERROR` 两处均回填 `requestId`），`docs/PROTOCOL.md` §3.3 同步说明，用于客户端按请求回滚乐观更新。
+
+### 测试
+
+- 新增 `web/tests/checkpoints-worktrees.test.ts`（15 例：http 契约含 `force` 与路径归一、`describeRestoreConflict` 三档兜底、409 → 待确认 → `force` 重试、取消不再发请求、页签惰性加载与切页签清冲突）。
+- 新增 `web/tests/model.crash-notify.test.ts`（7 例：崩溃通知去重、`planModeRollbackTarget` 按 `replyTo` 回滚）。
+- 新增 `macos/Tests/PiMacKitTests/WorkspaceCheckpointConflictTests.swift`（4 例：409 落冲突、确认后带 `force` 重试并清冲突、清冲突不重发、切换项目清冲突）。
+- `picore/tests/test_workflow_ops.py` 新增 9 例：`commit paths` 收窄与判空、worktree 路径越界与合法路径、检查点脏工作区拒绝、未跟踪文件不算脏、主动 stop 不广播假崩溃、旧代际退出回调被丢弃、inbox `counts` 口径、重启审计 actor。
+- 当前基线：picore `387 passed / 4 skipped`，macOS `Executed 97 tests, 0 failures`，Web `167 passed (13 files)`，`npm run build` 成功。
+
+### 已知未闭环
+
+- **GAP-2**：Plan 模式仍是 prompt 文本约束，非 pi 原生模式；`steer` 不带前缀。
+- **GAP-5**：Plan 模式 / 模型 / 思考等级不持久化，新会话回到默认值。
+
 ## [0.4.2] - 2026-12-21
 
 按 `docs/ACCEPTANCE_REPORT.md`（针对 `3d79123` 的验收报告）逐条核实后修复。报告结论成立：核心链路可用，但存在跨项目串话、发送失败无反馈等用户可见缺陷，且收件箱 / worktree 的手机端入口与崩溃清除入口缺失。
@@ -40,7 +74,7 @@
 - **BUG-3 Web 发送失败无法重试**：`model.ts` 在 prompt / steer 失败时撤销本地回显并点亮 `canRetryLastTurn`；新增 `hasRetryablePrompt()` 统一判断，`retryLastTurn()` 无可用输入时明确拒绝。
 - **BUG-4 崩溃双通知**：`turn.ended` error 分支置 `turnErrorNotified`，`pi.exit` 分支据此跳过重复通知，末尾复位；两端一致。
 - **BUG-5 `git_commit(paths=...)` 连带提交**：`workspace.git_commit` 在 `paths` 非空时改用 `git commit -m <text> -- <rels>`，判空也改为 `git diff --cached --quiet -- <rels>`，不再把暂存区里其它文件带进提交。
-- **BUG-6 检查点回退无冲突保护**：`checkpoint_restore` 新增 `force: bool = False`，工作区不干净时抛 `GIT_WORKTREE_DIRTY`（409，details 带 `checkpointId` / `count` / `paths`）；`POST /api/checkpoints/restore` 透传 `force`。macOS 变更页据 409 提示「有未提交改动，确认覆盖后再回退」。
+- **BUG-6 检查点回退无冲突保护**：`checkpoint_restore` 新增 `force: bool = False`，工作区不干净时抛 `GIT_WORKTREE_DIRTY`（409，details 带 `checkpointId` / `count` / `paths`）；`POST /api/checkpoints/restore` 透传 `force`。~~macOS 变更页据 409 提示「有未提交改动，确认覆盖后再回退」。~~ **该行的 409 文案当时并未真正实现，变更页只弹一条错误、无法覆盖重试；0.4.3 已补上两端确认入口（见 `[0.4.3]`）。**
 - **BUG-7 `worktree_add(path=...)` 路径越界**：自定义路径必须位于项目父目录之下（按 `os.path.realpath` 比较），否则 `BAD_REQUEST`。
 - **BUG-8 Web 会话搜索并发覆盖**：`refreshSessions` 用单调递增 `sessionsRequestSeq` 只接受最新一次响应（含 catch 分支），慢网络下旧关键词不再覆盖新结果。
 - **BUG-9 Web `setPlanMode` 不回滚**：乐观更新时记 `pendingPlanMode`，收到 `error` 时按它回滚 `planMode`，`session.state` 到达即清空待定标记。

@@ -146,6 +146,23 @@ struct ChangesView: View {
         } message: { checkpoint in
             Text("工作树会回到「\(checkpoint.label ?? checkpoint.checkpointId)」时的状态（未跟踪文件保留）。当前未提交改动会丢失。")
         }
+        .alert(
+            "工作区有未提交改动",
+            isPresented: Binding(
+                get: { model.workspace.restoreConflict != nil },
+                set: { if !$0 { model.dismissRestoreConflict() } }
+            ),
+            presenting: model.workspace.restoreConflict
+        ) { _ in
+            Button("覆盖并恢复", role: .destructive) {
+                Task { await model.confirmRestoreOverwrite() }
+            }
+            Button("取消", role: .cancel) { model.dismissRestoreConflict() }
+        } message: { conflict in
+            Text(
+                "恢复到「\(conflict.label)」会丢弃下列未提交改动（\(conflict.count) 个文件），此操作不可撤销：\n\n\(conflict.pathsPreview)"
+            )
+        }
     }
 
     @ViewBuilder

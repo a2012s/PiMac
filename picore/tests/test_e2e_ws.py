@@ -604,3 +604,34 @@ def test_duplicate_permission_event_is_delivered_once(
     for item in resolved:
         assert item["status"] == "answered"
         assert item["permissionId"] in counts
+
+
+# --------------------------------------------------------------------------
+# 9. error 帧要带上触发它的请求 id（replyTo）
+# --------------------------------------------------------------------------
+def test_error_frame_carries_reply_to(
+    e2e_client: TestClient,
+    e2e_engine: Engine,
+    e2e_headers: dict[str, str],
+) -> None:
+    """客户端靠 replyTo 判断「这条错误是哪个请求失败的」。
+
+    没有 replyTo 时，任何一个无关错误（例如另一个项目的 set_plan_mode 失败）都会
+    把界面上正在等待确认的乐观开关一起回滚掉。
+    """
+    with e2e_client.websocket_connect(_ws_url(e2e_engine)) as ws:
+        assert _hello(ws)["type"] == "hello.ack"
+        _send(
+            ws,
+            {
+                "type": "set_plan_mode",
+                "id": "plan-mode-1",
+                "projectId": "proj-does-not-exist",
+                "planMode": True,
+            },
+        )
+        message = json.loads(ws.receive_text())
+
+    assert message["type"] == "error", message
+    assert message["error"]["code"] == "PROJECT_NOT_FOUND"
+    assert message.get("replyTo") == "plan-mode-1"

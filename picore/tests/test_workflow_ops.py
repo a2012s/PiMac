@@ -488,3 +488,106 @@ def test_restart_unknown_project_is_rejected(
     )
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "PROJECT_NOT_FOUND"
+
+
+def test_restart_audit_records_real_actor(
+    engine: Engine,
+    env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """重启的审计要记真实触发方：手机端点重启不该被记成 mac。"""
+    monkeypatch.setenv("FAKE_PI_NO_UI", "1")
+    _project, runtime = _register(engine, env["project"])
+    runtime.stop(reason="test")
+    runtime.restart(reason="restart-by-phone", actor="phone")
+    audit_log = (engine.settings.base_dir / "logs" / "audit.log").read_text(encoding="utf-8")
+    lines = [line for line in audit_log.splitlines() if "pi.restart" in line]
+    assert lines, audit_log
+    assert '"actor": "phone"' in lines[-1] or '"actor":"phone"' in lines[-1]
+
+
+def test_checkpoint_restore_ignores_untracked_files(
+    engine: Engine,
+    client: TestClient,
+    auth_headers: dict[str, str],
+    env: dict[str, Path],
+) -> None:
+    """未跟踪文件不会被回退覆盖，就不该算「脏」——否则仓库里有个未跟踪目录
+    （本项目自己就有 ``.workbuddy-ai/``）会让回退永久卡在 409。"""
+    project_path = env["project"]
+    _init_repo(project_path)
+    project, _runtime = _register(engine, project_path)
+    project_id = project.project_id
+
+    (project_path / "README.md").write_text("v1\n", encoding="utf-8")
+    engine.workspace.checkpoint_create(project_id, "cp-untracked", "带未跟踪目录")
+    (project_path / "README.md").write_text("v2\n", encoding="utf-8")
+    run_git(project_path, "add", "README.md")
+    run_git(project_path, "commit", "-q", "-m", "v2")
+    (project_path / "scratch").mkdir()
+    (project_path / "scratch" / "notes.md").write_text("临时文件\n", encoding="utf-8")
+
+    response = client.post(
+        "/api/checkpoints/restore",
+        json={"projectId": project_id, "checkpointId": "cp-untracked"},
+        headers=auth_headers,
+    )
+    assert response.status_code == 200, response.text
+    assert (project_path / "README.md").read_text(encoding="utf-8") == "v1\n"
+    # 未跟踪文件必须原样保留
+    assert (project_path / "scratch" / "notes.md").exists()
+
+
+def test_stop_does_not_broadcast_fake_crash(
+    engine: Engine,
+    events: list[dict],
+    env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """主动 stop 不是崩溃：不该广播 ``turn.ended{status:error}`` 或 ``pi.exit``。
+
+    ``restart()`` 内部就是 ``stop()`` + ``ensure_started()``；如果 stop 期间退出
+    回调还看到 ready/busy，会把这次主动停止当成崩溃收尾，两端随后弹出
+    「pi 进程意外退出」——重启按钮反而变成了「报一次崩溃」。
+    """
+    monkeypatch.setenv("FAKE_PI_NO_UI", "1")
+    _project, runtime = _register(engine, env["project"])
+    runtime.ensure_started()
+    assert runtime.state == "ready"
+    events.clear()
+
+    runtime.stop(reason="restart")
+
+    assert runtime.state == "stopped"
+    assert [event for event in events if event.get("type") == "turn.ended"] == []
+    assert [event for event in events if event.get("event") == "pi.exit"] == []
+
+
+def test_late_exit_from_previous_process_is_ignored(
+    engine: Engine,
+    events: list[dict],
+    env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """上一代 pi 进程的退出回调迟到时不能把新 runtime 判成崩溃。
+
+    ``PiProcess.stop()`` 只保证自己看到进程退出，读线程的回调可能晚一拍；此时代际
+    已经换了新的，回调若不丢弃就会把刚启动的 runtime 打成 ``crashed``。
+    """
+    monkeypatch.setenv("FAKE_PI_NO_UI", "1")
+    _project, runtime = _register(engine, env["project"])
+    runtime.ensure_started()
+    runtime.stop(reason="swap")
+    runtime.start()
+    events.clear()
+    stale_generation = runtime._generation - 1  # noqa: SLF001 - 直接模拟迟到的旧回调
+
+    runtime._handle_exit(143, generation=stale_generation)  # noqa: SLF001
+
+    assert runtime.state == "ready"
+    assert [event for event in events if event.get("type") == "turn.ended"] == []
+    assert [event for event in events if event.get("event") == "pi.exit"] == []
+
+    # 同一代（当前进程）的真退出仍要按崩溃处理，别把保护写成「永不崩溃」
+    runtime._handle_exit(1, generation=runtime._generation)  # noqa: SLF001
+    assert runtime.state == "crashed"

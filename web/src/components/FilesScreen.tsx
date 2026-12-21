@@ -2,6 +2,15 @@ import { useState, type ReactElement } from 'react';
 import { appModel } from '../state/model';
 import { useModel } from '../hooks/useModel';
 
+/** 秒级时间戳渲染成 ``MM-DD HH:mm``，只做展示，不参与任何判定。 */
+function formatStamp(seconds?: number): string {
+  if (!seconds) return '';
+  const date = new Date(seconds * 1000);
+  if (Number.isNaN(date.getTime())) return '';
+  const pad = (value: number): string => String(value).padStart(2, '0');
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
 function parentPath(path: string): string {
   const trimmed = path.replace(/\/+$/, '');
   const index = trimmed.lastIndexOf('/');
@@ -19,6 +28,11 @@ export function FilesScreen(): ReactElement | null {
   const state = useModel();
   const [commitMessage, setCommitMessage] = useState('');
   const [confirmRevert, setConfirmRevert] = useState<string | null>(null);
+  /** 待确认回退的检查点（先确认，再发请求；真正的「覆盖」确认由服务端 409 触发） */
+  const [confirmCheckpoint, setConfirmCheckpoint] = useState<string | null>(null);
+  const [worktreeBranch, setWorktreeBranch] = useState('');
+  const [worktreePath, setWorktreePath] = useState('');
+  const [confirmWorktree, setConfirmWorktree] = useState<string | null>(null);
   if (!state.filesOpen) return null;
 
   const preview = state.filePreview;
@@ -80,6 +94,22 @@ export function FilesScreen(): ReactElement | null {
         >
           改动 {state.changes.length > 0 ? `(${state.changes.length})` : ''}
         </button>
+        <button
+          type="button"
+          className={state.filesTab === 'checkpoints' ? 'tab active' : 'tab'}
+          data-testid="pi-tab-checkpoints"
+          onClick={() => appModel.setFilesTab('checkpoints')}
+        >
+          检查点 {state.checkpoints.length > 0 ? `(${state.checkpoints.length})` : ''}
+        </button>
+        <button
+          type="button"
+          className={state.filesTab === 'worktrees' ? 'tab active' : 'tab'}
+          data-testid="pi-tab-worktrees"
+          onClick={() => appModel.setFilesTab('worktrees')}
+        >
+          工作树 {state.worktrees.length > 0 ? `(${state.worktrees.length})` : ''}
+        </button>
       </div>
 
       {state.filesTab === 'files' ? (
@@ -116,7 +146,7 @@ export function FilesScreen(): ReactElement | null {
           </ul>
           {!state.filesLoading && state.files.length === 0 && !state.filesError ? <p className="field-hint">目录为空。</p> : null}
         </div>
-      ) : (
+      ) : state.filesTab === 'diff' ? (
         <div className="overlay-body">
           <div className="drawer-actions changes-actions">
             <button type="button" className="btn ghost small" onClick={() => void appModel.loadChanges()}>
@@ -239,6 +269,185 @@ export function FilesScreen(): ReactElement | null {
               </pre>
             </div>
           ) : null}
+        </div>
+      ) : state.filesTab === 'checkpoints' ? (
+        <div className="overlay-body">
+          <div className="drawer-actions changes-actions">
+            <button type="button" className="btn ghost small" onClick={() => void appModel.loadCheckpoints()}>
+              刷新检查点
+            </button>
+            {state.checkpointsLoading ? <span className="field-hint">读取中…</span> : null}
+            {busy ? <span className="field-hint">{state.changesAction}中…</span> : null}
+          </div>
+
+          {state.checkpointsError ? <p className="form-error">{state.checkpointsError}</p> : null}
+          {!state.checkpointsLoading && !state.checkpointsError && state.checkpoints.length === 0 ? (
+            <p className="field-hint">还没有检查点：每轮任务开始前会自动打一份快照。</p>
+          ) : null}
+
+          <ul className="file-list">
+            {state.checkpoints.map((checkpoint) => (
+              <li key={checkpoint.checkpointId} className="change-row">
+                <div className="file-row">
+                  <span className="stat stat-M">{checkpoint.commit.slice(0, 7)}</span>
+                  <span className="file-name mono ellipsis">{checkpoint.label || '（无说明）'}</span>
+                  <span className="file-size">{formatStamp(checkpoint.createdAt)}</span>
+                </div>
+                <div className="change-actions">
+                  {confirmCheckpoint === checkpoint.checkpointId ? (
+                    <button
+                      type="button"
+                      className="btn stop small"
+                      data-testid="pi-checkpoint-restore-confirm"
+                      disabled={busy}
+                      onClick={() => {
+                        setConfirmCheckpoint(null);
+                        void appModel.restoreToCheckpoint(checkpoint.checkpointId);
+                      }}
+                    >
+                      确认恢复
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn ghost small"
+                      data-testid="pi-checkpoint-restore"
+                      disabled={busy || state.readonly}
+                      onClick={() => setConfirmCheckpoint(checkpoint.checkpointId)}
+                    >
+                      恢复
+                    </button>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+
+          {state.restoreConflict ? (
+            <div className="restore-conflict" data-testid="pi-restore-conflict">
+              <p className="field-hint">
+                工作区还有 {state.restoreConflict.count} 个已跟踪文件未提交，恢复会覆盖这些改动。
+              </p>
+              <ul className="file-list">
+                {state.restoreConflict.paths.slice(0, 5).map((path) => (
+                  <li key={path} className="file-name mono ellipsis">
+                    {path}
+                  </li>
+                ))}
+              </ul>
+              {state.restoreConflict.paths.length > 5 ? (
+                <p className="field-hint">…另有 {state.restoreConflict.paths.length - 5} 个文件</p>
+              ) : null}
+              <div className="drawer-actions">
+                <button
+                  type="button"
+                  className="btn stop small"
+                  data-testid="pi-restore-overwrite"
+                  disabled={busy}
+                  onClick={() => void appModel.confirmRestoreOverwrite()}
+                >
+                  覆盖并恢复
+                </button>
+                <button
+                  type="button"
+                  className="btn ghost small"
+                  data-testid="pi-restore-cancel"
+                  disabled={busy}
+                  onClick={() => appModel.dismissRestoreConflict()}
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : (
+        <div className="overlay-body">
+          <div className="drawer-actions changes-actions">
+            <button type="button" className="btn ghost small" onClick={() => void appModel.loadWorktrees()}>
+              刷新工作树
+            </button>
+            {state.worktreesLoading ? <span className="field-hint">读取中…</span> : null}
+            {busy ? <span className="field-hint">{state.changesAction}中…</span> : null}
+          </div>
+
+          {!state.readonly ? (
+            <div className="commit-row">
+              <input
+                type="text"
+                data-testid="pi-worktree-branch"
+                placeholder="分支名（必填）"
+                value={worktreeBranch}
+                onChange={(event) => setWorktreeBranch(event.target.value)}
+              />
+              <input
+                type="text"
+                data-testid="pi-worktree-path"
+                placeholder="自定义路径（可选，须在项目父目录下）"
+                value={worktreePath}
+                onChange={(event) => setWorktreePath(event.target.value)}
+              />
+              <button
+                type="button"
+                className="btn primary small"
+                data-testid="pi-worktree-add"
+                disabled={busy || !worktreeBranch.trim()}
+                onClick={() => {
+                  void appModel.addWorktree(worktreeBranch, worktreePath).then((ok) => {
+                    if (!ok) return;
+                    setWorktreeBranch('');
+                    setWorktreePath('');
+                  });
+                }}
+              >
+                新建
+              </button>
+            </div>
+          ) : null}
+
+          {state.worktreesError ? <p className="form-error">{state.worktreesError}</p> : null}
+          {!state.worktreesLoading && !state.worktreesError && state.worktrees.length === 0 ? (
+            <p className="field-hint">还没有并行工作树。</p>
+          ) : null}
+
+          <ul className="file-list">
+            {state.worktrees.map((worktree) => (
+              <li key={worktree.path} className="change-row">
+                <div className="file-row">
+                  <span className="stat stat-M">{worktree.detached ? 'detached' : worktree.branch ?? ''}</span>
+                  <span className="file-name mono ellipsis">{worktree.path}</span>
+                  <span className="file-size mono">{worktree.head ? worktree.head.slice(0, 7) : ''}</span>
+                </div>
+                <div className="change-actions">
+                  {confirmWorktree === worktree.path ? (
+                    <button
+                      type="button"
+                      className="btn stop small"
+                      data-testid="pi-worktree-remove-confirm"
+                      disabled={busy}
+                      onClick={() => {
+                        setConfirmWorktree(null);
+                        void appModel.removeWorktree(worktree.path);
+                      }}
+                    >
+                      确认移除
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn ghost small"
+                      data-testid="pi-worktree-remove"
+                      disabled={busy || state.readonly}
+                      onClick={() => setConfirmWorktree(worktree.path)}
+                    >
+                      移除
+                    </button>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+          <p className="field-hint">每棵工作树会各自登记为独立项目，可并行跑会话；有未提交改动时会拒绝移除。</p>
         </div>
       )}
 

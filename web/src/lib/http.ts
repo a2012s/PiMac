@@ -241,6 +241,95 @@ export async function fetchReveal(connection: Connection, projectId: string, pat
   });
 }
 
+// ---- 轮次检查点（手机端补齐）----
+
+export interface CheckpointInfo {
+  checkpointId: string;
+  commit: string;
+  /** 秒级时间戳（服务端 checkpoint_list 的原样透传） */
+  createdAt: number;
+  label?: string;
+}
+
+export async function fetchCheckpoints(connection: Connection, projectId: string): Promise<CheckpointInfo[]> {
+  const payload = await requestJson<{ checkpoints?: CheckpointInfo[] }>(connection, '/api/checkpoints', {
+    params: { projectId },
+  });
+  return payload.checkpoints ?? [];
+}
+
+export interface CheckpointRestoreResult {
+  projectId?: string;
+  checkpointId?: string;
+  commit?: string;
+  removed?: number;
+  changes?: { files?: GitChange[] };
+}
+
+/**
+ * 恢复检查点。
+ *
+ * `force=false` 时，工作区若存在已跟踪文件的未提交改动，服务端会回 409
+ * `GIT_WORKTREE_DIRTY`（details 带 `count` / `paths`）——这是需要用户二次确认的
+ * 正常分支，不是错误，调用方要按冲突引导而不是直接弹失败。`force=true` 表示
+ * 用户已确认「覆盖这些改动」。
+ */
+export async function restoreCheckpoint(
+  connection: Connection,
+  projectId: string,
+  checkpointId: string,
+  force = false,
+): Promise<CheckpointRestoreResult> {
+  return requestJson<CheckpointRestoreResult>(connection, '/api/checkpoints/restore', {
+    method: 'POST',
+    body: { projectId, checkpointId, force },
+  });
+}
+
+// ---- 并行工作树（手机端补齐）----
+
+export interface WorktreeInfo {
+  path: string;
+  head?: string;
+  branch?: string;
+  bare?: boolean;
+  detached?: boolean;
+}
+
+export async function fetchWorktrees(connection: Connection, projectId: string): Promise<WorktreeInfo[]> {
+  const payload = await requestJson<{ worktrees?: WorktreeInfo[] }>(connection, '/api/git/worktrees', {
+    params: { projectId },
+  });
+  return payload.worktrees ?? [];
+}
+
+export interface WorktreeAddResult {
+  projectId?: string;
+  path?: string;
+  branch?: string;
+  worktrees?: WorktreeInfo[];
+  project?: { projectId: string; name?: string; path?: string };
+}
+
+export async function fetchWorktreeAdd(
+  connection: Connection,
+  projectId: string,
+  branch: string,
+  path?: string,
+): Promise<WorktreeAddResult> {
+  return requestJson<WorktreeAddResult>(connection, '/api/git/worktrees', {
+    method: 'POST',
+    body: { projectId, branch, path: path?.trim() ? path.trim() : null },
+  });
+}
+
+export async function fetchWorktreeRemove(connection: Connection, projectId: string, path: string): Promise<void> {
+  await requestJson<Record<string, unknown>>(connection, '/api/git/worktrees/remove', {
+    method: 'POST',
+    body: { projectId, path },
+  });
+}
+
 // ---- 跨会话收件箱（手机端补齐）----
 
 export interface InboxRuntime {

@@ -278,13 +278,17 @@ def _parse(raw: str) -> dict[str, Any] | None:
     return payload
 
 
-async def _send_error(connection: ClientConnection, exc: PimacError) -> None:
-    await connection.queue.put(
-        json.dumps(
-            {"type": "error", "id": uuid.uuid4().hex, "error": exc.to_object(), "ts": time.time()},
-            ensure_ascii=False,
-        )
-    )
+async def _send_error(connection: ClientConnection, exc: PimacError, *, reply_to: str | None = None) -> None:
+    """回一条 error 帧。
+
+    ``reply_to`` 填触发它的请求 id：客户端做乐观更新时需要知道「这条错误是哪个
+    请求失败的」，否则任何一个无关错误都会把界面上待确认的开关一起回滚。握手期
+    的早退没有请求 id，留空即可。
+    """
+    payload: dict[str, Any] = {"type": "error", "id": uuid.uuid4().hex, "error": exc.to_object(), "ts": time.time()}
+    if reply_to:
+        payload["replyTo"] = reply_to
+    await connection.queue.put(json.dumps(payload, ensure_ascii=False))
 
 
 async def _reject(websocket: WebSocket, exc: PimacError, *, close_code: int = 4400) -> None:
@@ -551,6 +555,10 @@ async def _dispatch(engine, connection: ClientConnection, message: dict[str, Any
             return
         raise PimacError(ErrorCode.BAD_REQUEST, f"未知消息类型：{msg_type}", details={"type": msg_type})
     except PimacError as exc:
-        await _send_error(connection, exc)
+        await _send_error(connection, exc, reply_to=request_id)
     except Exception as exc:  # noqa: BLE001
-        await _send_error(connection, PimacError(ErrorCode.INTERNAL_ERROR, f"处理消息失败：{exc}"))
+        await _send_error(
+            connection,
+            PimacError(ErrorCode.INTERNAL_ERROR, f"处理消息失败：{exc}"),
+            reply_to=request_id,
+        )

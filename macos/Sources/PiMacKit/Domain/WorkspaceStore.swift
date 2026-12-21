@@ -46,6 +46,8 @@ public final class WorkspaceStore: ObservableObject {
     /// 变更操作（暂存 / 提交 / 还原 / 检查点 / worktree）进行中的标签与最近错误。
     @Published public private(set) var changesActionInFlight: String?
     @Published public private(set) var lastChangesError: String?
+    /// 检查点回退待确认的覆盖冲突（有未提交改动），非空时 UI 弹二次确认。
+    @Published public private(set) var restoreConflict: CheckpointRestoreConflict?
 
     public var isChangesActionBusy: Bool { changesActionInFlight != nil }
 
@@ -59,6 +61,7 @@ public final class WorkspaceStore: ObservableObject {
             checkpoints = []
             worktrees = []
             currentPath = ""
+            restoreConflict = nil
         }
     }
 
@@ -282,18 +285,76 @@ public final class WorkspaceStore: ObservableObject {
         }
     }
 
-    /// 把工作树恢复到指定检查点（未跟踪文件保留）。
-    @discardableResult
-    public func restoreCheckpoint(_ checkpoint: CheckpointRecord) async -> Bool {
-        guard let project = selectedProject else { return false }
-        let ok: Bool? = await runChangesAction("恢复检查点") { client in
-            _ = try await client.restoreCheckpoint(projectId: project.projectId, checkpointId: checkpoint.checkpointId)
-            return true
+    /// 检查点回退被未提交改动挡住时的待确认信息（服务端 409 ``GIT_WORKTREE_DIRTY``）。
+    ///
+    /// 服务端对脏工作树是**拒绝**而不是自动覆盖：回退会把已跟踪文件的改动丢掉，
+    /// 只有用户明确点了「覆盖并恢复」才带 ``force`` 重试，避免一次点击静默毁掉工作。
+    public struct CheckpointRestoreConflict: Sendable, Equatable, Identifiable {
+        public let checkpoint: CheckpointRecord
+        public let paths: [String]
+
+        public var id: String { checkpoint.checkpointId }
+        public var label: String { checkpoint.label ?? checkpoint.checkpointId }
+        public var count: Int { paths.count }
+
+        /// 弹窗里最多列 3 条路径，其余折叠成数量。
+        public var pathsPreview: String {
+            let shown = paths.prefix(3).joined(separator: "\n")
+            return paths.count > 3 ? "\(shown)\n…共 \(paths.count) 个文件" : shown
         }
-        guard ok == true else { return false }
+    }
+
+    /// 把工作树恢复到指定检查点（未跟踪文件保留）。
+    ///
+    /// ``force == false`` 时若工作区有未提交改动，服务端返回 409：这里不当作失败，
+    /// 而是落到 ``restoreConflict`` 让 UI 弹二次确认，用户确认后再带 ``force`` 重试。
+    @discardableResult
+    public func restoreCheckpoint(_ checkpoint: CheckpointRecord, force: Bool = false) async -> Bool {
+        guard let project = selectedProject else { return false }
+        guard changesActionInFlight == nil else {
+            lastChangesError = "上一个变更操作还在进行中，请稍候。"
+            return false
+        }
+        guard let client = try? requireClient() else {
+            lastChangesError = BridgeFailure.notConnected.message
+            return false
+        }
+        changesActionInFlight = "恢复检查点"
+        lastChangesError = nil
+        defer { changesActionInFlight = nil }
+        do {
+            _ = try await client.restoreCheckpoint(
+                projectId: project.projectId,
+                checkpointId: checkpoint.checkpointId,
+                force: force
+            )
+        } catch {
+            if case let failure as BridgeFailure = error,
+               failure.code == "GIT_WORKTREE_DIRTY",
+               !force {
+                let paths = (failure.details?["paths"]?.arrayValue ?? []).compactMap { $0.stringValue }
+                restoreConflict = CheckpointRestoreConflict(checkpoint: checkpoint, paths: paths)
+                return false
+            }
+            lastChangesError = Self.describe(error)
+            return false
+        }
+        restoreConflict = nil
         selectedDiff = nil
         await refreshChanges()
+        await refreshCheckpoints()
         return true
+    }
+
+    /// 用户在「有未提交改动」弹窗里确认覆盖后重试。
+    @discardableResult
+    public func confirmRestoreConflict() async -> Bool {
+        guard let conflict = restoreConflict else { return false }
+        return await restoreCheckpoint(conflict.checkpoint, force: true)
+    }
+
+    public func clearRestoreConflict() {
+        restoreConflict = nil
     }
 
     // MARK: - worktree 并行工作区

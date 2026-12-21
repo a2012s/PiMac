@@ -628,7 +628,11 @@ class WorkspaceService:
         """
         project = self._require_git(project_id)
         commit = self._resolve_checkpoint(project, checkpoint_id)
-        dirty = [line for line in self._git(project, ["status", "--porcelain"]).stdout.splitlines() if line.strip()]
+        # 只有**已跟踪文件**的改动才会被回退覆盖。未跟踪文件（``??``）本身不会被
+        # 覆盖（保留在原地），把它算成「脏」会让「仓库里有一个未跟踪目录」这种
+        # 极常见的情况永久卡住回退——用户只能先删文件或强制覆盖，体验不可用。
+        lines = [line for line in self._git(project, ["status", "--porcelain"]).stdout.splitlines() if line.strip()]
+        dirty = [line for line in lines if not line.startswith("??")]
         if dirty and not force:
             raise PimacError(
                 ErrorCode.GIT_WORKTREE_DIRTY,

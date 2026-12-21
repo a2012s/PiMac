@@ -7,6 +7,127 @@
 - 行号说明：文中 `:123` 形式的行号锚点均对应 commit `3d79123`，仅用于本次验收定位；符号名引用与行号无关。
 - 总体结论：**核心链路可用，但存在 3 个需要在下一个补丁修掉的实际 bug（其中 1 个跨项目串话影响两端），以及若干功能未闭环项。** 不建议在修掉 P1 之前把「崩溃自恢复 / 重试本轮」当作已验收通过。
 
+> **复验提示**：本报告主体针对 `3d79123`。后续提交 `60fbdde`（0.4.2）按报告做了修复，最新代码的复验结论见第 0 节；第 1～6 节保留为当时的验收快照。
+
+---
+
+## 0. 复验：0.4.2 修复提交（commit `60fbdde`，最新 HEAD）
+
+- 复验方式：逐项核对 12 项修复的实际代码；运行三端全量测试与仓库门禁；对 `git commit -- <pathspec>` 行为做独立实验；对关键边界做静态推理。
+- 当前基线：picore `382 passed / 4 skipped`、macOS `93 passed`、Web `145 passed`；`check-arch --diff`、`check-baseline-growth`、`check-doc-refs`、`check-version`、`gen-protocol-fixtures --check` 全绿。
+- **结论**：12 项中 9 项已闭环，2 项实现有边缘缺陷，**1 项（BUG-6）只改了服务端、前端没接上，构成新的 P1 回归**。另有 2 项 P2、3 项 P3 需跟进；原报告的 GAP-2 / GAP-3（Web worktree）/ GAP-5 仍未闭环。
+
+### 0.1 修复逐项复核
+
+| 编号 | 结论 | 依据 |
+|---|---|---|
+| BUG-1 跨项目串话 | 通过 | 两端新增 `lastPromptProjectId`，`hasRetryablePrompt()` 校验归属，切项目即清空。 |
+| BUG-2 macOS steer 失败 | 通过 | `SessionStore.discardLocalUserMessage()` 只撤 `local-user-` 前缀消息，失败退回输入框并 toast。 |
+| BUG-3 Web 发送失败 | 通过 | prompt / steer 失败均撤本地回显；空闲分支点亮 `canRetryLastTurn()`，Composer 在返回 false 时保留草稿。 |
+| BUG-4 崩溃双通知 | **部分** | 去重标志 `turnErrorNotified` 只在 `pi.exit` 复位，见 0.2 的 P2-1。 |
+| BUG-5 `git_commit(paths)` | 通过 | 改用 `git commit -m <text> -- <rels>`；独立实验确认只提交指定路径，暂存区其它文件保持 staged。 |
+| BUG-6 检查点回退保护 | **回归** | 服务端 `force` 已实现，但 macOS 客户端与 UI 都没传，见 0.2 的 P1-1。 |
+| BUG-7 worktree 路径 | 通过 | 自定义路径按 `realpath` 限定在项目父目录之下。 |
+| BUG-8 会话搜索竞态 | 通过 | `sessionsRequestSeq` 只接受最新响应，catch 分支同样过滤。 |
+| BUG-9 Plan 开关回滚 | **部分** | 任意 `error` 帧都会回滚，见 0.2 的 P3-1。 |
+| BUG-10 macOS 未连接静默 | 通过 | `requireBridge()` 统一 toast，`setPlanMode()` 失败回滚。 |
+| BUG-11 检查点 label | 通过 | 空白折叠后取 120 字符。 |
+| BUG-12 收件箱口径 | 通过 | 新增 `counts`，`count` 明确为 permissions + crashed。 |
+
+### 0.2 新发现的问题
+
+#### P1-1：检查点回退在常见脏工作区上必然失败（BUG-6 的修复只做了服务端）
+
+- **证据**：`picore/picore/api/http.py` 的 `CheckpointRestoreBody` 增加了 `force`，`picore/picore/workspace.py` 的 `checkpoint_restore()` 在无 `force` 且 `git status --porcelain` 非空时抛 `GIT_WORKTREE_DIRTY`（409）。但 `macos/Sources/PiMacKit/Transport/PiCoreHTTPClient.swift` 的 `restoreCheckpoint()` 请求体仍只有 `projectId` / `checkpointId`，`macos/Sources/PiMacKit/Domain/WorkspaceStore.swift` 的 `restoreCheckpoint()` 与 `macos/Sources/PiMacApp/Views/ChangesView.swift` 的确认弹窗也没有 409 后重试的路径。Web 端没有检查点回退入口。
+- **影响**：`git status --porcelain` 把未跟踪文件也算脏（当前仓库就有 `?? .workbuddy-ai/`）。用户点「恢复」→ 服务端 409 → 只有一条错误 toast，没有任何办法确认覆盖。**该功能在 0.4.2 上实际不可用**，而 CHANGELOG 声称 macOS 变更页已据 409 提示并重试，与实现不符。
+- **建议**：HTTP client 与 store 的 `restoreCheckpoint()` 增加 `force` 参数；409 时弹「有未提交改动，确认覆盖」并带 `force=true` 重试。另建议服务端只把已跟踪文件的改动算脏，避免未跟踪文件让回退永远不可用。补一条从 UI 动作到 409 重试的测试。
+
+#### P2-1：崩溃/出错去重标志不会在正常轮次后复位
+
+- **证据**：`web/src/state/model.ts` 与 `macos/Sources/PiMacApp/AppModel.swift` 中 `turnErrorNotified` 只在 `turn.ended` 的 error 分支置 true、在 `pi.exit` 分支复位。一次**非崩溃**的 `turn.ended{status:"error"}`（pi 还活着）会把标志永久留在 true。
+- **影响**：之后若 pi 在空闲态意外退出，两端都会因为 `!turnErrorNotified` 不成立而**吞掉**「PiMac 进程崩溃」通知。通知去重本身是对的，但复位点不对。
+- **建议**：在 `turn.started` 和 `turn.ended` 的 done 分支复位；或改成记录 turnId，仅在 `pi.exit` 对应的 turnId 一致时跳过。
+
+#### P2-2：收件箱与崩溃告警不会实时刷新
+
+- **证据**：Web 的 `refreshInbox()` 只在 bootstrap 与重启成功后调用；macOS 的 `refreshInbox()` 只在 `refreshAll()` 与重启成功后调用。两端 `handlePiExit` / `pi.exit` 处理都没有触发刷新。
+- **影响**：会话运行中崩溃时，新加的「收件箱 N 项待处理」和 Web 顶栏「重启」按钮都不会出现，用户必须手动刷新或重启 App 才能看到。GAP-4 新增的入口因此在实际崩溃场景下不可达。
+- **建议**：`pi.exit` / `turn.ended(error)` 后延迟刷新一次 inbox，或给 `/api/inbox` 加 10～15 秒轮询（仅页面可见时）。
+
+#### P3-1：Web Plan 开关会被无关错误帧回滚
+
+- **证据**：`web/src/state/model.ts` 的 `error` 分支只要 `pendingPlanMode !== null` 就回滚。服务端 `set_plan_mode` 在 runtime 未启动时不会发布 `session.state`，待定标记会一直挂着。
+- **影响**：打开 Plan 后被服务端接受但没收到状态帧，随后任何无关 error（例如 prompt 失败）会把开关翻回关闭，界面与服务端不一致。
+- **建议**：`pendingPlanMode` 与具体 requestId 绑定，或超时兜底；`error` 帧携带关联 id 时只回滚对应请求。
+
+#### P3-2 / P3-3：边缘一致性
+
+- `web/src/state/model.ts` 的 `notify()` 走 `registration.showNotification()` 时没有 `.catch()`，权限被撤销时会产生未处理的 Promise rejection；桌面回退路径有 try/catch，应统一。
+- `picore/picore/rpc/supervisor.py` 的 `restart()` 审计写死 `actor="mac"`，Web 触发也记成 mac；且对 `ready` runtime 调用时 `stop()` 可能让进程监控误报一次 `pi.exit`（当前 UI 只对 crashed 开放，暂不可达）。
+
+### 0.3 复验后的待完善清单
+
+1. **P1**：把 `force` 贯通到 macOS 检查点回退 UI，并补 409 重试（0.2 P1-1）。
+2. **P2**：修正通知去重标志复位点；让 inbox 在崩溃后自动刷新。
+3. **P3**：Plan 开关回滚按请求关联；SW 通知补 catch；重启审计 actor 取真实设备类型。
+4. **原 GAP 未闭环**：GAP-2（Plan 非 pi 原生、steer 绕过前缀）、GAP-3 剩余（Web worktree 入口）、GAP-5（选择项不持久化）；新增 Web 检查点回退入口缺失。
+5. **测试缺口**：`turnErrorNotified`、`pendingPlanMode`、`force` 的 UI 链路都没有自动化测试；`web/tests/inbox.test.ts` 只覆盖 HTTP 整形。
+
+### 0.4 复验结论
+
+0.4.2 修复了原报告中的跨项目串话、发送失败无反馈等主要问题，但**检查点回退被 `force` 保护改成了实际不可用**，这是需要立即补的回归。修掉 P1-1、P2-1、P2-2 后，三批能力才算真正可交付验收。
+
+### 0.5 本轮处置（0.4.3）与逐条回应
+
+针对 0.3 的 5 条清单，处置如下。
+
+| 清单项 | 状态 | 落点 |
+|---|---|---|
+| 1. P1 把 `force` 贯通到 macOS UI + 409 重试 | 已闭环（两端） | macOS `WorkspaceStore.restoreConflict` / `confirmRestoreConflict()` + `ChangesView` 二次确认弹窗；Web `model.restoreConflict` / `confirmRestoreOverwrite()` + `FilesScreen`「检查点」页签 |
+| 2. P2 通知去重标志复位点 | 已闭环 | `turnErrorNotified` 在 `turn.started` 与 `turn.ended{status:"done"}` 复位 |
+| 3. P2 inbox 崩溃后自动刷新 | 已闭环 | `turn.ended{error}`、`pi.exit`、检查点回退、重启后均 `refreshInbox()` |
+| 4. P3 Plan 开关按请求回滚 | 已闭环 | 错误帧新增 `replyTo`；`planModeRollbackTarget` 只在 `replyTo` 命中时回滚，另加 3 秒兜底 |
+| 5. P3 SW 通知 catch / 重启审计 actor | 已闭环 | `showNotification()` 补 `.catch()` 回退构造；`restart(actor=)` 接受真实设备类型，4 处路由传 `context.device_kind` |
+| 6. GAP-3 剩余（Web worktree 入口） | 已闭环 | `FilesScreen`「工作树」页签（新建 / 移除） |
+| 7. 新增缺口：Web 检查点回退入口 | 已闭环 | 同上「检查点」页签 |
+| 8. 测试缺口（`turnErrorNotified` / `pendingPlanMode` / `force` 链路） | 已闭环 | 见下表新增用例 |
+
+#### 0.5.1 本轮新发现并已修：主动 `stop` 被记成崩溃（P3-3 实际可达）
+
+原报告把 0.2 P3-3 的后半段标注为「当前 UI 只对 crashed 开放，暂不可达」。实测不成立：`POST /api/runtimes/restart` 对 `ready` runtime 走的就是 `stop()` → `ensure_started()`，而 `stop()` 当时先杀进程、后置 `stopped`，退出回调在这段窗口里读到 `ready`，会按崩溃收尾——广播一条 `turn.ended{status:"error", reason:"pi-crashed"}` 与 `pi.exit`，两端随后弹出「pi 进程意外退出」。**一次正常重启会附赠一次崩溃提示**，且 `PiProcess.stop()` 只保证自己看到进程退出，读线程回调可能更晚，`restart()` 已换新进程时同样会误判。
+
+修复分两层：
+
+1. `stop()` 先把 `state` 收敛成 `stopped` 并清 `turn` / `pending_tools`，再杀进程。
+2. 退出回调携带进程代际（`start()` 自增），`_handle_exit` 丢弃非当前代际的回调；真退出（同代）仍按崩溃处理。
+
+本轮新增用例：
+
+| 文件 | 数量 | 覆盖 |
+|---|---|---|
+| `web/tests/checkpoints-worktrees.test.ts` | 15 | `force` 透传、路径归一、409 → 待确认 → 重试、取消不重发、页签惰性加载 |
+| `web/tests/model.crash-notify.test.ts` | 7 | 崩溃通知去重、`planModeRollbackTarget` 按 `replyTo` 回滚 |
+| `macos/Tests/PiMacKitTests/WorkspaceCheckpointConflictTests.swift` | 4 | 409 落冲突、确认带 `force` 重试、清冲突不重发、切项目清冲突 |
+| `picore/tests/test_workflow_ops.py` | +9 | 含「主动 stop 不广播假崩溃」「旧代际回调被丢弃且同代仍判崩溃」 |
+
+#### 0.5.2 本轮实测基线
+
+| 项目 | 命令 | 结果 |
+|---|---|---|
+| Python 核心 | `env -u BAILIAN_API_KEY python -m pytest -o addopts="" -q` | 387 passed / 4 skipped |
+| macOS | `swift test` | Executed 97 tests, 0 failures |
+| Web | `npx vitest run` | 167 passed（13 文件） |
+| Web 构建 | `npm run build` | 成功 |
+| 门禁 | `check-arch --diff`、`check-baseline-growth`、`check-doc-refs`、`check-version`、`gen-protocol-fixtures --check`、`check-all.sh` | 全部通过 |
+
+#### 0.5.3 仍未闭环
+
+1. **GAP-2**：Plan 模式仍是 prompt 文本约束，不是 pi 原生；`steer` 不带前缀。属设计缺口，需 pi 侧支持，本轮不动。
+2. **GAP-5**：Plan 模式 / 模型 / 思考等级不持久化。
+3. **公开前待办**：`.workbuddy-ai/` 仍未跟踪未纳入提交。
+
+结论：0.1 的 P1-1、P2-1、P2-2 与 0.2 的三条 P3 均已闭环，检查点回退在两端都可用了（含未提交改动时的确认覆盖），Web 侧检查点 / 工作树入口补齐，三批能力可以进入验收。
+
 ---
 
 ## 1. 验收环境与结果

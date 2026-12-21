@@ -625,7 +625,10 @@ def create_http_router(engine) -> APIRouter:
                 "项目未登记或 runtime 不存在。",
                 details={"projectId": body.projectId},
             )
-        return runtime.restart(reason=f"restart-by-{context.device_kind or 'mac'}")
+        return runtime.restart(
+            reason=f"restart-by-{context.device_kind or 'mac'}",
+            actor=context.device_kind or "mac",
+        )
 
     @router.get("/inbox")
     def inbox(context: AuthContext = Depends(auth)) -> dict[str, Any]:

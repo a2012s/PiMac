@@ -396,12 +396,17 @@ public struct PiCoreHTTPClient: Sendable {
         return payload.checkpoints ?? []
     }
 
-    public func restoreCheckpoint(projectId: String, checkpointId: String) async throws -> CheckpointRestoreResult {
+    public func restoreCheckpoint(
+        projectId: String,
+        checkpointId: String,
+        force: Bool = false
+    ) async throws -> CheckpointRestoreResult {
         struct Body: Encodable {
             let projectId: String
             let checkpointId: String
+            let force: Bool
         }
-        let body = try JSONEncoder().encode(Body(projectId: projectId, checkpointId: checkpointId))
+        let body = try JSONEncoder().encode(Body(projectId: projectId, checkpointId: checkpointId, force: force))
         return try await send(
             CheckpointRestoreResult.self,
             request: request(path: "api/checkpoints/restore", method: "POST", body: body)

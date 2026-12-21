@@ -133,6 +133,10 @@ class ProjectRuntime:
         self.last_error: str | None = None
         self.pending_tools: dict[str, dict[str, Any]] = {}
         self.spawn_count = 0
+        # 进程代际：每次 start() 自增，退出回调携带自己那一代的编号。主动 stop 后
+        # 立刻 start（restart）时，旧进程的退出回调可能迟到，靠代际把它认出来丢弃，
+        # 否则会把刚起来的 runtime 误判成崩溃、凭空广播一条 turn.ended。
+        self._generation = 0
         # 任务级 Plan 模式开关（只出计划、不改文件），由 set_plan_mode 切换。
         self.plan_mode = False
         # pi 当前模型与上下文窗口：来自 get_state，用于把 usage 换算成「占上下文多少 %」
@@ -221,6 +225,8 @@ class ProjectRuntime:
             self.state = STATE_STARTING
             argv = self.settings.resolve_pi_argv()
             injected = self.injected_secrets()
+            self._generation += 1
+            generation = self._generation
             process = PiProcess(
                 argv,
                 cwd=self.project.path,
@@ -232,7 +238,7 @@ class ProjectRuntime:
                 stderr_lines=self.settings.stderr_lines_kept,
                 on_message=self._handle_message,
                 on_invalid=self._handle_invalid,
-                on_exit=self._handle_exit,
+                on_exit=lambda code, gen=generation: self._handle_exit(code, generation=gen),
                 secrets=list(injected.values()),
                 clock=self._clock,
             )
@@ -297,14 +303,16 @@ class ProjectRuntime:
         with self._lock:
             process = self._process
             rpc = self._rpc
+            # 先把状态收敛成 stopped 再杀进程：退出回调判崩溃看的是 state，如果等
+            # process.stop() 之后才改，回调会读到 ready/busy 并把这次主动停止当成
+            # 崩溃收尾，广播一条假的 turn.ended。
+            self.state = STATE_STOPPED
+            self.turn = None
+            self.pending_tools.clear()
         if rpc is not None:
             rpc.fail_all(ErrorCode.PI_CRASHED, "pi 已停止。")
         if process is not None:
             process.stop()
-        with self._lock:
-            self.state = STATE_STOPPED
-            self.turn = None
-            self.pending_tools.clear()
         self._audit.record(
             actor="picore",
             action="pi.stop",
@@ -314,7 +322,7 @@ class ProjectRuntime:
             detail={"reason": reason},
         )
 
-    def restart(self, *, reason: str = "requested") -> dict[str, Any]:
+    def restart(self, *, reason: str = "requested", actor: str = "mac") -> dict[str, Any]:
         """显式重启 pi 进程：把 ``crashed`` 收敛成可用态。
 
         崩溃后 runtime 会一直停在 ``crashed``，此前只能靠下一轮 ``prompt()`` 触发
@@ -336,7 +344,7 @@ class ProjectRuntime:
         self.ensure_started()
         status = self.status()
         self._audit.record(
-            actor="mac",
+            actor=actor,
             action="pi.restart",
             argv=["pi", "--mode", "rpc"],
             project=self.project_id,
@@ -912,7 +920,12 @@ class ProjectRuntime:
             detail={"raw": raw[:200]},
         )
 
-    def _handle_exit(self, code: int | None) -> None:
+    def _handle_exit(self, code: int | None, *, generation: int | None = None) -> None:
+        # 上一代进程的退出回调迟到（restart 时 stop() → start() 已经换了新进程）：
+        # 丢掉它，否则会把新 runtime 当成崩溃、广播一条假的 turn.ended 并让
+        # 两端弹出「进程意外退出」。
+        if generation is not None and generation != self._generation:
+            return
         with self._lock:
             crashed = self.state in {STATE_BUSY, STATE_READY, STATE_STARTING}
             turn = self.turn

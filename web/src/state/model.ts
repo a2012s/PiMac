@@ -13,6 +13,7 @@ import { clearConnection, saveConnection, type Connection } from '../lib/connect
 import { SeqLedger } from '../lib/ledger';
 import {
   ApiError,
+  fetchCheckpoints,
   fetchFilePreview,
   fetchFiles,
   fetchGitChanges,
@@ -29,15 +30,21 @@ import {
   fetchSessionRename,
   fetchSessions,
   fetchTranscript,
+  fetchWorktreeAdd,
+  fetchWorktreeRemove,
+  fetchWorktrees,
   pairClaim,
   pairNew,
   pairStatus,
   restartRuntime,
+  restoreCheckpoint,
+  type CheckpointInfo,
   type FsEntry,
   type GitChange,
   type GitDiff,
   type InboxPayload,
   type PairNewPayload,
+  type WorktreeInfo,
 } from '../lib/http';
 import type {
   HelloAck,
@@ -105,6 +112,9 @@ export interface PairRuntimeState {
   newCode?: PairNewPayload;
 }
 
+/** 文件抽屉的页签：改动 / 检查点 / 并行工作树。 */
+export type FilesTab = 'files' | 'diff' | 'checkpoints' | 'worktrees';
+
 export interface AppState {
   connection: Connection | null;
   status: ConnStatus;
@@ -135,7 +145,23 @@ export interface AppState {
   diff: GitDiff | null;
   diffPath: string;
   diffLoading: boolean;
-  filesTab: 'files' | 'diff';
+  /** 文件页签：改动 / 检查点 / 并行工作树都挂在同一个抽屉里 */
+  filesTab: FilesTab;
+  /** 轮次检查点（每轮 prompt 前的 git 快照） */
+  checkpoints: CheckpointInfo[];
+  checkpointsLoading: boolean;
+  checkpointsError: string | null;
+  /**
+   * 检查点回退被未提交改动挡住时待确认的冲突。
+   *
+   * 服务端回 409 `GIT_WORKTREE_DIRTY` 表示「需要你确认覆盖」，不是失败：把它落成
+   * 一份待确认状态，界面据此出「覆盖并恢复 / 取消」，确认后带 `force` 重发。
+   */
+  restoreConflict: RestoreConflict | null;
+  /** 并行工作树（各自登记为独立项目） */
+  worktrees: WorktreeInfo[];
+  worktreesLoading: boolean;
+  worktreesError: string | null;
   pair: PairRuntimeState;
   /** 运行态快照（模型 / 思考等级 / Plan 模式） */
   sessionState: SessionStateFrame | null;
@@ -186,6 +212,13 @@ const initialState: AppState = {
   diffPath: '',
   diffLoading: false,
   filesTab: 'files',
+  checkpoints: [],
+  checkpointsLoading: false,
+  checkpointsError: null,
+  restoreConflict: null,
+  worktrees: [],
+  worktreesLoading: false,
+  worktreesError: null,
   pair: { phase: 'idle', message: '' },
   sessionState: null,
   availableModels: [],
@@ -207,6 +240,33 @@ function describeError(error: unknown): string {
   if (error instanceof ApiError) return `${error.message}（${error.code}）`;
   if (error instanceof Error) return error.message;
   return String(error);
+}
+
+/** 检查点回退冲突的详情（服务端 409 `GIT_WORKTREE_DIRTY` 的 details）。 */
+export interface RestoreConflict {
+  checkpointId: string;
+  commit?: string;
+  count: number;
+  paths: string[];
+}
+
+/**
+ * 把 409 的 details 归一成待确认冲突。
+ *
+ * details 缺字段时以入参 checkpointId 与 paths 长度兜底，保证界面永远能显示出
+ * 「哪份检查点 / 会有几个文件被覆盖」，不会因服务端少给一个键就弹出空白确认框。
+ */
+export function describeRestoreConflict(checkpointId: string, details: unknown): RestoreConflict {
+  const raw = (details ?? {}) as Record<string, unknown>;
+  const paths = Array.isArray(raw.paths) ? raw.paths.map((item) => String(item)) : [];
+  const count = typeof raw.count === 'number' && Number.isFinite(raw.count) ? raw.count : paths.length;
+  const serverId = typeof raw.checkpointId === 'string' && raw.checkpointId ? raw.checkpointId : checkpointId;
+  return {
+    checkpointId: serverId,
+    commit: typeof raw.commit === 'string' ? raw.commit : undefined,
+    count,
+    paths,
+  };
 }
 
 let entrySeq = 0;
@@ -287,6 +347,20 @@ export function transcriptToEntries(messages: TranscriptEntry[]): ChatEntry[] {
   return entries;
 }
 
+/**
+ * Plan 开关乐观更新的回滚判定。
+ *
+ * 返回要回滚到的值；不该回滚时返回 null。抽成纯函数是为了单测能直接覆盖
+ * 「别的请求出错不误回滚」这条，而不必起 WebSocket。
+ */
+export function planModeRollbackTarget(
+  pending: { value: boolean; requestId: string } | null,
+  replyTo: string | undefined,
+): boolean | null {
+  if (!pending || !replyTo || replyTo !== pending.requestId) return null;
+  return !pending.value;
+}
+
 export class AppModel {
   private state: AppState = initialState;
   private readonly listeners = new Set<() => void>();
@@ -300,8 +374,14 @@ export class AppModel {
   private lastPromptProjectId: string | null = null;
   /** 会话列表请求序号：慢网络下旧请求后返回会覆盖新关键词的结果，只接受最新一次。 */
   private sessionsRequestSeq = 0;
-  /** 乐观更新过的 planMode：服务端回 error 时要按它回滚开关。 */
-  private pendingPlanMode: boolean | null = null;
+  /**
+   * 乐观更新过的 planMode：服务端回 error 时要按它回滚开关。
+   *
+   * 必须和**这一条**请求绑定（requestId）而不是「最近一次乐观更新」：runtime 没启动时
+   * 服务端只回 result 不广播 session.state，旧实现里 pendingPlanMode 会一直挂着，
+   * 之后任意一条无关 error（比如别的 set_* 或 prompt 失败）都会把开关莫名回滚。
+   */
+  private pendingPlanMode: { value: boolean; requestId: string; timer: ReturnType<typeof setTimeout> } | null = null;
   /** 本轮出错的 turn.ended 已经通知过：紧随其后的 pi.exit 不再重复通知一次。 */
   private turnErrorNotified = false;
 
@@ -394,6 +474,16 @@ export class AppModel {
   }
 
   // ---- 帧处理 ---------------------------------------------------------
+  /**
+   * 把一帧服务端消息投进状态机。
+   *
+   * 生产路径由 ``BridgeClient.onFrame`` 调用；这里开一个显式入口给单测与协议重放用，
+   * 否则「崩溃只通知一次」「Plan 开关按请求回滚」这类跨帧行为只能靠起真 WebSocket 验。
+   */
+  ingestFrame(frame: ServerFrame): void {
+    this.handleFrame(frame);
+  }
+
   private handleFrame(frame: ServerFrame): void {
     switch (frame.type) {
       case 'hello.ack': {
@@ -465,8 +555,11 @@ export class AppModel {
           this.notify('PiMac 本轮出错', ended.error?.message ?? '请回到窗口查看');
           // 崩溃时服务端先发 turn.ended 再发 pi.exit，标记一下避免连弹两条通知。
           this.turnErrorNotified = true;
+          // 崩溃会把该项目 runtime 推进收件箱，立刻刷新，别等下次 bootstrap。
+          void this.refreshInbox();
         } else if (ended.status === 'done') {
           this.patch({ canRetryLastTurn: false });
+          this.turnErrorNotified = false;
           const preview = [...this.state.entries].reverse().find((entry) => entry.role === 'assistant')?.text ?? '';
           this.notify('PiMac 回复完成', preview.trim().slice(0, 160) || '本轮已完成');
         }
@@ -500,7 +593,10 @@ export class AppModel {
       case 'session.state': {
         const state = frame as SessionStateFrame;
         // 服务端已回真值，之前的乐观更新不再需要回滚。
-        this.pendingPlanMode = null;
+        if (this.pendingPlanMode) {
+          clearTimeout(this.pendingPlanMode.timer);
+          this.pendingPlanMode = null;
+        }
         this.patch({
           sessionState: state,
           planMode: state.planMode ?? this.state.planMode,
@@ -556,8 +652,11 @@ export class AppModel {
         this.toast('error', `${error.error?.message ?? '服务端返回错误'}（${error.error?.code ?? 'UNKNOWN'}）`);
         // Plan 开关是乐观更新的：服务端拒绝（只读 / 非法 projectId 等）时回滚，
         // 不能让界面显示「已打开」而服务端根本没接受。
-        if (this.pendingPlanMode !== null) {
-          this.patch({ planMode: !this.pendingPlanMode });
+        // 只有**这条请求自己的**错误才回滚（见 planModeRollbackTarget）。
+        const rollback = planModeRollbackTarget(this.pendingPlanMode, (frame as { replyTo?: string }).replyTo);
+        if (rollback !== null) {
+          this.patch({ planMode: rollback });
+          if (this.pendingPlanMode) clearTimeout(this.pendingPlanMode.timer);
           this.pendingPlanMode = null;
         }
         this.patch({ sending: false });
@@ -694,6 +793,8 @@ export class AppModel {
       // 崩溃时 turn.ended 已经通知过一次；这里只补「空闲态 pi 自己退出」的通知。
       if (!this.turnErrorNotified) this.notify('PiMac 进程崩溃', message);
       this.turnErrorNotified = false;
+      // 崩溃后 runtime 状态变 crashed，收件箱角标要立刻跟上。
+      void this.refreshInbox();
       return;
     }
   }
@@ -712,7 +813,13 @@ export class AppModel {
         .getRegistration()
         .then((registration) => {
           if (registration) {
-            void registration.showNotification(title, { body, tag: 'pimac-turn' });
+            // showNotification 也可能 reject（权限被收回、平台不支持等），
+            // 不 catch 会留下未处理的 Promise rejection；失败则回退构造函数。
+            void registration
+              .showNotification(title, { body, tag: 'pimac-turn' })
+              .catch(() => {
+                this.notifyViaConstructor(title, body);
+              });
             return;
           }
           this.notifyViaConstructor(title, body);
@@ -1019,11 +1126,18 @@ export class AppModel {
       this.toast('error', '当前为只读模式，服务端拒绝执行类请求。');
       return false;
     }
-    const sent = this.client.send({ type: 'set_plan_mode', projectId, enabled });
+    const requestId = `setPlanMode-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const sent = this.client.send({ type: 'set_plan_mode', projectId, enabled, id: requestId });
     if (sent) {
-      // 乐观更新：开关立刻响应。服务端拒绝时只回 error 帧，所以要记下期望值，
-      // 收到 error 再按它回滚，避免开关一直显示成「已打开」而服务端其实没开。
-      this.pendingPlanMode = enabled;
+      // 乐观更新：开关立刻响应。服务端拒绝时只回 error 帧，所以要记下期望值与
+      // 这条请求的 id，收到 replyTo 匹配的 error 再回滚，避免开关一直显示成
+      // 「已打开」而服务端其实没开，也避免别的请求的错误把它误回滚。
+      if (this.pendingPlanMode) clearTimeout(this.pendingPlanMode.timer);
+      // 3 秒兜底：runtime 未启动时服务端不广播 session.state，不能一直挂着。
+      const timer = setTimeout(() => {
+        if (this.pendingPlanMode?.requestId === requestId) this.pendingPlanMode = null;
+      }, 3000);
+      this.pendingPlanMode = { value: enabled, requestId, timer };
       this.patch({ planMode: enabled });
     }
     return sent;
@@ -1152,12 +1266,14 @@ export class AppModel {
   }
 
   closeFiles(): void {
-    this.patch({ filesOpen: false, filePreview: null, diff: null });
+    this.patch({ filesOpen: false, filePreview: null, diff: null, restoreConflict: null });
   }
 
-  setFilesTab(tab: 'files' | 'diff'): void {
-    this.patch({ filesTab: tab });
+  setFilesTab(tab: FilesTab): void {
+    this.patch({ filesTab: tab, restoreConflict: null });
     if (tab === 'diff' && this.state.changes.length === 0) void this.loadChanges();
+    if (tab === 'checkpoints') void this.loadCheckpoints();
+    if (tab === 'worktrees') void this.loadWorktrees();
   }
 
   async loadFiles(path: string): Promise<void> {
@@ -1289,6 +1405,122 @@ export class AppModel {
     await this.runChangesAction('打开文件', async () => {
       await fetchReveal(connection, projectId, path, open);
     });
+  }
+
+  // ---- 轮次检查点（手机端补齐）-----------------------------------------
+
+  async loadCheckpoints(): Promise<void> {
+    const connection = this.state.connection;
+    const projectId = this.state.activeProjectId;
+    if (!connection || !projectId) return;
+    this.patch({ checkpointsLoading: true, checkpointsError: null });
+    try {
+      const checkpoints = await fetchCheckpoints(connection, projectId);
+      this.patch({ checkpoints, checkpointsLoading: false });
+    } catch (error) {
+      this.patch({ checkpointsLoading: false });
+      if (error instanceof ApiError && error.code === 'GIT_NOT_REPO') {
+        this.patch({ checkpoints: [], checkpointsError: '该项目不是 git 仓库，检查点不可用。' });
+      } else {
+        this.patch({ checkpointsError: describeError(error) });
+      }
+    }
+  }
+
+  /**
+   * 恢复到某个检查点。
+   *
+   * 工作区有已跟踪文件的未提交改动时服务端会回 409，这属于「需要用户确认覆盖」，
+   * 落成 `restoreConflict` 交给界面出确认，而不是直接当成失败弹 toast。
+   */
+  async restoreToCheckpoint(checkpointId: string, force = false): Promise<boolean> {
+    const connection = this.state.connection;
+    const projectId = this.state.activeProjectId;
+    if (!connection || !projectId) return false;
+    const ok = await this.runChangesAction('恢复检查点', async () => {
+      try {
+        await restoreCheckpoint(connection, projectId, checkpointId, force);
+      } catch (error) {
+        if (!force && error instanceof ApiError && error.code === 'GIT_WORKTREE_DIRTY') {
+          this.patch({ restoreConflict: describeRestoreConflict(checkpointId, error.details) });
+          return;
+        }
+        throw error;
+      }
+      this.patch({ restoreConflict: null, diff: null, diffPath: '' });
+      const changes = await fetchGitChanges(connection, projectId);
+      this.patch({ changes });
+      await this.loadCheckpoints();
+    });
+    if (ok && !this.state.restoreConflict) this.toast('info', '已恢复到该检查点');
+    return ok;
+  }
+
+  /** 用户确认「覆盖未提交改动并恢复」。 */
+  async confirmRestoreOverwrite(): Promise<boolean> {
+    const pending = this.state.restoreConflict;
+    if (!pending) return false;
+    const ok = await this.restoreToCheckpoint(pending.checkpointId, true);
+    if (ok) this.patch({ restoreConflict: null });
+    return ok;
+  }
+
+  dismissRestoreConflict(): void {
+    this.patch({ restoreConflict: null });
+  }
+
+  // ---- 并行工作树（手机端补齐）-----------------------------------------
+
+  async loadWorktrees(): Promise<void> {
+    const connection = this.state.connection;
+    const projectId = this.state.activeProjectId;
+    if (!connection || !projectId) return;
+    this.patch({ worktreesLoading: true, worktreesError: null });
+    try {
+      const worktrees = await fetchWorktrees(connection, projectId);
+      this.patch({ worktrees, worktreesLoading: false });
+    } catch (error) {
+      this.patch({ worktreesLoading: false });
+      if (error instanceof ApiError && error.code === 'GIT_NOT_REPO') {
+        this.patch({ worktrees: [], worktreesError: '该项目不是 git 仓库，工作树不可用。' });
+      } else {
+        this.patch({ worktreesError: describeError(error) });
+      }
+    }
+  }
+
+  async addWorktree(branch: string, path?: string): Promise<boolean> {
+    const connection = this.state.connection;
+    const projectId = this.state.activeProjectId;
+    const name = branch.trim();
+    if (!connection || !projectId) return false;
+    if (!name) {
+      this.toast('error', '分支名不能为空。');
+      return false;
+    }
+    const ok = await this.runChangesAction('新建工作树', async () => {
+      const result = await fetchWorktreeAdd(connection, projectId, name, path);
+      const worktrees = result.worktrees ?? (await fetchWorktrees(connection, projectId));
+      this.patch({ worktrees });
+      if (result.project?.projectId) {
+        const projects = await fetchProjects(connection);
+        this.patch({ projects });
+      }
+    });
+    if (ok) this.toast('info', `已新建工作树 ${name}`);
+    return ok;
+  }
+
+  async removeWorktree(path: string): Promise<void> {
+    const connection = this.state.connection;
+    const projectId = this.state.activeProjectId;
+    if (!connection || !projectId || !path) return;
+    const ok = await this.runChangesAction('移除工作树', async () => {
+      await fetchWorktreeRemove(connection, projectId, path);
+      const worktrees = await fetchWorktrees(connection, projectId);
+      this.patch({ worktrees });
+    });
+    if (ok) this.toast('info', `已移除工作树 ${path}`);
   }
 
   // ---- 会话操作（手机端补齐）-------------------------------------------

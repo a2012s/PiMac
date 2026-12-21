@@ -389,6 +389,8 @@ public final class AppModel: ObservableObject {
             notifier.notify(title: "PiMac 进程崩溃", body: message)
         }
         turnErrorNotified = false
+        // 崩溃后 runtime 状态变 crashed，收件箱角标要立刻跟上。
+        Task { await refreshInbox() }
     }
 
     /// 重试上一轮输入：pi 崩溃或本轮出错后，一键重发最近一次 prompt。
@@ -550,10 +552,21 @@ public final class AppModel: ObservableObject {
         if !ok { _ = reportChangesError() }
     }
 
-    public func restoreCheckpoint(_ checkpoint: CheckpointRecord) async {
-        let ok = await workspace.restoreCheckpoint(checkpoint)
+    public func restoreCheckpoint(_ checkpoint: CheckpointRecord, force: Bool = false) async {
+        let ok = await workspace.restoreCheckpoint(checkpoint, force: force)
         guard ok, reportChangesError() else { return }
         toast = "已恢复到检查点 \(checkpoint.shortCommit.isEmpty ? checkpoint.checkpointId : checkpoint.shortCommit)"
+    }
+
+    /// 检查点回退被未提交改动挡住后，用户确认「覆盖并恢复」。
+    public func confirmRestoreOverwrite() async {
+        let ok = await workspace.confirmRestoreConflict()
+        guard ok, reportChangesError() else { return }
+        toast = "已覆盖未提交改动并恢复检查点"
+    }
+
+    public func dismissRestoreConflict() {
+        workspace.clearRestoreConflict()
     }
 
     public func refreshCheckpoints() async {
