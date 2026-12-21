@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 变更
+
+- **本机 pi 升级到 1.10.0**（原 0.74.2）：`docs/PI_RPC.md` 同步记录 1.10.0 真机复测结果——`test_real_pi.py` 3 passed / 1 skipped（权限往返该配置未触发），PiCore 完整链路实测收到 `stream.delta`、`usage.message` / `usage.session`、`turn.ended{reason:"settled"}`；1.10.0 的 `message_update` 已改为 delta-only，PiCore 读取 `assistantMessageEvent.delta` 的路径不受影响。**未改 PiCore / macOS / web 代码**。
+
 ## [0.4.1] - 2026-12-10
 
 ### 新增

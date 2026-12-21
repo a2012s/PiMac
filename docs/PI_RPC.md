@@ -10,13 +10,13 @@
 
 | 项目 | 事实 |
 |---|---|
-| 真实 `pi` 二进制 | **已联调过一次**：0.3.1 用本机 pi 0.74 跑通 `pi --mode rpc`，据此修正了就绪握手、`prompt`/`steer` 字段名、turn 收尾（`turn_end` → `agent_end`）与增量外形（`assistantMessageEvent.delta`）四处，见 `CHANGELOG.md` 的 0.3.1 条目。当前本机 `which pi` 为空（未安装或不在 PATH），日常开发仍以 `fake_pi` 为主；重跑真机回归见 `picore/tests/test_real_pi.py`（`PIMAC_REAL_PI_BIN` 存在时才跑，默认 skip）与 §6 |
-| 因此 | §1 / §2 用两档标注证据强度：**✅** = 真实 pi 0.74 实测结论；**⚠️** = 只有 `picore/fake_pi/fake_pi.py`（RPC 模拟器）一条证据链，真机未逐条核过。别把 ⚠️ 读成"已验证" |
+| 真实 `pi` 二进制 | **已两次联调**：0.3.1 用 pi 0.74 跑通 `pi --mode rpc`，据此修正了就绪握手、`prompt`/`steer` 字段名、turn 收尾（`turn_end` → `agent_end`）与增量外形（`assistantMessageEvent.delta`）四处，见 `CHANGELOG.md` 的 0.3.1 条目。2026-12-21 升级到 pi 1.10.0 后重跑真机回归（`picore/tests/test_real_pi.py` 3 passed / 1 skipped，权限往返该配置未触发故 skip）与 PiCore 完整链路：就绪握手（冷启动 0.2–0.35s）、`prompt` 流式增量、turn 收尾（`turn.ended{reason:"settled"}`）、`usage.message` / `usage.session` 均正常。本机 `pi` 现为 1.10.0（`/opt/homebrew/bin/pi`）；重跑真机回归见 `picore/tests/test_real_pi.py`（`PIMAC_REAL_PI_BIN` 存在时才跑，默认 skip）与 §6 |
+| 因此 | §1 / §2 用两档标注证据强度：**✅** = 真实 pi 实测结论（0.74 / 1.10.0）；**⚠️** = 只有 `picore/fake_pi/fake_pi.py`（RPC 模拟器）一条证据链，真机未逐条核过。别把 ⚠️ 读成"已验证" |
 | 探测机制 | `Engine.pi_version()`（`picore/picore/app.py`）执行 `pi --version`，5s 超时，取首行；失败返回 `None`，`/health` 的 `piAvailable` 为 `false` |
 | 启动命令 | 固定 `pi --mode rpc`（`picore/picore/config.py`），`PI_BIN` 可覆盖；指向 `.py` 脚本时用当前解释器执行（`config.py`） |
 | 就绪判定 | 首条合法 JSON 行或 `agent_ready`；20s 未就绪 → `PI_SPAWN_FAILED`（`picore/picore/rpc/process.py` 模块注释、`process.py` `wait_ready`） |
 
-结论先说：**主链路（就绪握手、`prompt` / `steer` 字段名、流式增量外形、turn 收尾）已按真实 pi 0.74 实测修正**，不再是纯 PRD 假设；但命令与事件表里仍有大量 ⚠️ 项只有 `fake_pi` 一条证据链。换 pi 版本或首次接入其他机器时，按 §6 逐项核对，任何一项对不上都会体现在命令/事件映射层。
+结论先说：**主链路（就绪握手、`prompt` / `steer` 字段名、流式增量外形、turn 收尾）已按真实 pi 实测修正**（0.74 首测、1.10.0 复测通过），不再是纯 PRD 假设；但命令与事件表里仍有大量 ⚠️ 项只有 `fake_pi` 一条证据链。换 pi 版本或首次接入其他机器时，按 §6 逐项核对，任何一项对不上都会体现在命令/事件映射层。
 
 ---
 
@@ -79,19 +79,19 @@
 | `extension_ui_request` | `supervisor.py` `_open_permission` | `ui.request`（四类 payload）或 `event(ui.unsupported)` | ⚠️ 仅 fake_pi（四型可强制） |
 | `session_created` | `supervisor.py` | `session.created` | ⚠️ 仅 fake_pi |
 | `session_switched` | `supervisor.py` | `session.switched` | ⚠️ 仅 fake_pi |
-| `agent_settled` / `agent_end` | `supervisor.py` `_handle_message` → `_finish_turn` | `turn.ended` | ✅ pi 0.74 实测：真机末尾是 `turn_end` → `agent_end`，**没有** `agent_settled`（那是 fake_pi 自造的），两者都认 |
+| `agent_settled` / `agent_end` | `supervisor.py` `_handle_message` → `_finish_turn` | `turn.ended` | ✅ pi 0.74 实测：真机末尾是 `turn_end` → `agent_end`，**没有** `agent_settled`（那是 fake_pi 自造的）；pi 1.10.0 复测末尾为 `turn_end` → `agent_end` → `agent_settled`，实测 `turn.ended{reason:"settled"}`。两者都认 |
 | `message_start` / `message_end` | `message_end` → `_publish_message_usage` + `normalize_event`；`message_start` 仍落兜底 | `usage.message` / `event` | ✅ `message_end` 的 usage 已按真机对齐（0.3.1）；`message_start` 仅兜底 |
 
 ### 2.1 增量文本的提取
 
-`extract_delta`（`events.py`）与 `DELTA_KIND_MAP`（`events.py`）：delta 类型名可能是 `text_delta` / `text`（→ text）、`thinking_delta` / `thinking` / `reasoning`（→ thinking）、`tool_delta` / `tool`（→ tool）。**真实 pi 0.74 的增量在 `assistantMessageEvent.delta`，不是顶层 `delta`**——这条是按真机实测补的（0.3.1）。messageId 缺失时 `_message_id`（`events.py`）依次尝试 `messageId` / `message_id` / `id`；真机事件不带 message id，改由 `_turn_scoped_message_id`（`supervisor.py`）按轮次生成 `<turnId>-assistant`，否则客户端按 messageId 记 seq 去重时，第二轮起会被整段误判为重复丢掉。
+`extract_delta`（`events.py`）与 `DELTA_KIND_MAP`（`events.py`）：delta 类型名可能是 `text_delta` / `text`（→ text）、`thinking_delta` / `thinking` / `reasoning`（→ thinking）、`tool_delta` / `tool`（→ tool）。**真实 pi 0.74 的增量在 `assistantMessageEvent.delta`，不是顶层 `delta`**——这条是按真机实测补的（0.3.1）。pi 1.10.0 起 `message_update` 改为 delta-only（去掉累计 `message` 与 `assistantMessageEvent.partial`），读取路径不变。messageId 缺失时 `_message_id`（`events.py`）依次尝试 `messageId` / `message_id` / `id`；真机事件不带 message id，改由 `_turn_scoped_message_id`（`supervisor.py`）按轮次生成 `<turnId>-assistant`，否则客户端按 messageId 记 seq 去重时，第二轮起会被整段误判为重复丢掉。
 
 - 若 pi 的增量类型名不在映射表：该条 `message_update` 被**丢弃**（`supervisor.py` `if delta is None: return`），前端表现为"这段没有流式输出，但 turn 会正常结束"。这是明确的降级行为，不是丢消息 bug。
 - 若 pi 一次性给整段而非增量：`stream` 仍会按 24ms/20 字符切片（`config.py`、`config.py`），seq 语义不受影响。
 
 ### 2.2 turn 生命周期
 
-- 一轮结束认 `agent_settled` **或** `agent_end`（`supervisor.py` `_handle_message`）。fake_pi 发前者；真实 pi 0.74 的末尾是 `turn_end` → `agent_end`，**没有** `agent_settled`，只认前者会让真机上的 turn 永远停在 busy、`AGENT_BUSY` 锁死后续 `prompt`——0.3.1 修的就是这条。
+- 一轮结束认 `agent_settled` **或** `agent_end`（`supervisor.py` `_handle_message`）。fake_pi 发前者；真实 pi 0.74 的末尾是 `turn_end` → `agent_end`，**没有** `agent_settled`，只认前者会让真机上的 turn 永远停在 busy、`AGENT_BUSY` 锁死后续 `prompt`——0.3.1 修的就是这条。pi 1.10.0 起末尾同时发 `agent_end` 与 `agent_settled`（复测 `turn.ended{reason:"settled"}`），两种行为都被覆盖。
 - `agent_end` 带整份 messages，顺手算出会话级累计用量（`_publish_session_usage`，口径同 pi footer）。
 - `turn_end` 本身不单独消费，落到 `normalize_event` 兜底成 `event` 帧，前端忽略，不影响收尾。
 - `abort` 之后同样以 `turn_end` → `agent_end` 收尾；两者都没来则依赖 `abort` 分支自身的状态处理。
@@ -170,7 +170,7 @@
 
 ## 6. 换真实 pi 时的核对清单
 
-拿到真实 `pi`（已实测版本：0.74）后，按下面顺序核对，每步都有明确的"通过判据"，任何一条失败就在 §1/§2 表里把对应项标为"已证伪"并调整映射层：
+拿到真实 `pi`（已实测版本：0.74、1.10.0）后，按下面顺序核对，每步都有明确的"通过判据"，任何一条失败就在 §1/§2 表里把对应项标为"已证伪"并调整映射层：
 
 1. `pi --version` 首行可解析 → `GET /health` 的 `piVersion` 非 `null`。
 2. `pi --mode rpc` 启动后 20s 内输出首条合法 JSON 行 → `POST /projects` 后首轮对话不报 `PI_SPAWN_FAILED`。
