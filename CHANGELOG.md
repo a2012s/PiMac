@@ -29,6 +29,38 @@
 
 - **本机 pi 升级到 1.10.0**（原 0.74.2）：`docs/PI_RPC.md` 同步记录 1.10.0 真机复测结果——`test_real_pi.py` 3 passed / 1 skipped（权限往返该配置未触发），PiCore 完整链路实测收到 `stream.delta`、`usage.message` / `usage.session`、`turn.ended{reason:"settled"}`；1.10.0 的 `message_update` 已改为 delta-only，PiCore 读取 `assistantMessageEvent.delta` 的路径不受影响。**未改 PiCore / macOS / web 代码**。
 
+## [0.4.2] - 2026-12-21
+
+按 `docs/ACCEPTANCE_REPORT.md`（针对 `3d79123` 的验收报告）逐条核实后修复。报告结论成立：核心链路可用，但存在跨项目串话、发送失败无反馈等用户可见缺陷，且收件箱 / worktree 的手机端入口与崩溃清除入口缺失。
+
+### 修复
+
+- **BUG-1 跨项目串话**：`AppModel` / Web `model.ts` 新增 `lastPromptProjectId`，`canRetryLastTurn` 只在「最近一次 prompt 属于当前项目」时成立，切换项目即清空 `lastPromptText` / `lastPromptProjectId`；避免在 A 项目出错后切到 B 项目，点「重试本轮」把 A 的 prompt 发进 B。
+- **BUG-2 steer 失败无反馈**：macOS `sendPrompt` 的 steer 分支改为先本地回显、失败时用新增的 `SessionStore.discardLocalUserMessage(_:)` 撤回（仅允许撤 `local-user-` 前缀），并把原文退回输入框、toast 提示。
+- **BUG-3 Web 发送失败无法重试**：`model.ts` 在 prompt / steer 失败时撤销本地回显并点亮 `canRetryLastTurn`；新增 `hasRetryablePrompt()` 统一判断，`retryLastTurn()` 无可用输入时明确拒绝。
+- **BUG-4 崩溃双通知**：`turn.ended` error 分支置 `turnErrorNotified`，`pi.exit` 分支据此跳过重复通知，末尾复位；两端一致。
+- **BUG-5 `git_commit(paths=...)` 连带提交**：`workspace.git_commit` 在 `paths` 非空时改用 `git commit -m <text> -- <rels>`，判空也改为 `git diff --cached --quiet -- <rels>`，不再把暂存区里其它文件带进提交。
+- **BUG-6 检查点回退无冲突保护**：`checkpoint_restore` 新增 `force: bool = False`，工作区不干净时抛 `GIT_WORKTREE_DIRTY`（409，details 带 `checkpointId` / `count` / `paths`）；`POST /api/checkpoints/restore` 透传 `force`。macOS 变更页据 409 提示「有未提交改动，确认覆盖后再回退」。
+- **BUG-7 `worktree_add(path=...)` 路径越界**：自定义路径必须位于项目父目录之下（按 `os.path.realpath` 比较），否则 `BAD_REQUEST`。
+- **BUG-8 Web 会话搜索并发覆盖**：`refreshSessions` 用单调递增 `sessionsRequestSeq` 只接受最新一次响应（含 catch 分支），慢网络下旧关键词不再覆盖新结果。
+- **BUG-9 Web `setPlanMode` 不回滚**：乐观更新时记 `pendingPlanMode`，收到 `error` 时按它回滚 `planMode`，`session.state` 到达即清空待定标记。
+- **BUG-10 macOS 未连接时静默无响应**：`AppModel` 新增 `requireBridge()`，`selectModel` / `cycleModel` / `setThinkingLevel` / `cycleThinkingLevel` 未连接时 toast 提示；`setPlanMode` 失败回滚开关。
+- **BUG-11 检查点 label 截断**：`supervisor.prompt` 的 label 由「首行前 80 字」改为「空白折叠后前 120 字」，长标题不再被 `%(subject)` 从换行处截断。
+- **BUG-12 收件箱口径**：`GET /api/inbox` 新增 `counts{permissions,crashed,busy}`，`count` 明确为 permissions + crashed，`busy` 仅作状态展示。
+
+### 新增
+
+- **崩溃 runtime 显式重启（GAP-4）**：`supervisor.restart(reason=)` + `POST /api/runtimes/restart`（写命令，`PROJECT_NOT_FOUND` / `AGENT_BUSY` 分别 404 / 409），macOS 侧栏收件箱改为菜单，逐项「重启 <项目>」；Web 顶栏新增崩溃告警条与一键重启按钮。
+- **收件箱 Web 入口（GAP-3 部分）**：`web/src/lib/http.ts` 新增 `fetchInbox` / `restartRuntime`，`model.ts` 新增 `inbox` 状态与 `refreshInbox()`，bootstrap 后自动拉取。
+- **Web 通知改用 ServiceWorker（GAP-1 部分）**：`notify()` 优先走 `navigator.serviceWorker.getRegistration().showNotification()`，不可用时回退构造函数，改善移动端后台通知不生效的问题。
+- **测试**：`test_workflow_ops.py` 新增 7 例（commit paths 收窄与判空、worktree 路径越界与合法路径、检查点脏工作区拒绝、inbox `counts` 口径、崩溃后重启恢复、未知项目重启 404）；`web/tests/inbox.test.ts` 新增 5 例（收件箱整形与缺字段兜底、重启请求形态、`AGENT_BUSY` 抛 ApiError）。当前基线：picore 382 passed / 4 skipped，macOS 93 tests，Web 145 passed。
+
+### 已知未闭环
+
+- **GAP-2**：Plan 模式仍是 prompt 文本约束，非 pi 原生模式。
+- **GAP-3 剩余**：Web 端 worktree 工作台入口未实现（收件箱已补）。
+- **GAP-5**：Plan 模式 / 模型 / 思考等级不持久化，新会话回到默认值。
+
 ## [0.4.1] - 2026-12-10
 
 ### 新增

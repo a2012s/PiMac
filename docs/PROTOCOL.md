@@ -3,7 +3,7 @@
 本文是机器可读定义 `protocol/bridge.schema.json` 的**文字说明**，面向实现者与排查者。
 
 - 真源：`protocol/bridge.schema.json`（`x-protocol-version = "1.0"`、`x-protocol-major = 1`）。本文与 schema 冲突时以 schema 为准，并应提 PR 修正本文。
-- 服务端常量：`picore/picore/config.py` 的 `PROTOCOL_VERSION = "1.0"` 与 `SERVER_VERSION`；后者不在 `config.py` 里另写字面量，而是派生自 `picore/picore/__init__.py` 的 `__version__`（当前 `0.4.1`，打包脚本每次 patch +1 写回该文件）。
+- 服务端常量：`picore/picore/config.py` 的 `PROTOCOL_VERSION = "1.0"` 与 `SERVER_VERSION`；后者不在 `config.py` 里另写字面量，而是派生自 `picore/picore/__init__.py` 的 `__version__`（当前 `0.4.2`，打包脚本每次 patch +1 写回该文件）。
 - 一致性门禁：`picore/tests/test_schema.py` 校验 schema 中每条消息都能被服务端归一化接收，`picore/tests/test_security_config.py` 校验错误码枚举与 schema 的 `errorCode` 枚举逐字一致。
 - 客户端实现参照：macOS 侧 `macos/Sources/PiMacKit/Transport/BridgeClient.swift`，Web 侧 `web/src/bridge/client.ts` 与 `web/src/protocol.ts`。
 
@@ -113,7 +113,7 @@ Token 校验顺序（`picore/picore/api/auth.py` `_resolve`）：
 |---|---|
 | `type` | 固定 `"hello.ack"` |
 | `id` | 回显 hello 的 `id` |
-| `serverVersion` | `SERVER_VERSION`，当前 `0.4.1`（派生自 `picore/__init__.py` 的 `__version__`） |
+| `serverVersion` | `SERVER_VERSION`，当前 `0.4.2`（派生自 `picore/__init__.py` 的 `__version__`） |
 | `protocolVersion` | `PROTOCOL_VERSION`，当前 `1.0` |
 | `piVersion` | 探测到的 pi 版本；未安装为 `null` |
 | `mode` | `"full"` 或 `"readonly"`（由 `Settings.readonly` 决定） |
@@ -234,9 +234,17 @@ pi 的 assistant 消息自带 `usage`（`input` / `output` / `cacheRead` / `cach
 - **轮次检查点**：每轮 `prompt` 开始前，PiCore 用临时 `GIT_INDEX_FILE` 在 `refs/pimac/checkpoints/<turnId>` 下打一个快照
   （不改工作区、不动 HEAD），成功后广播 `event{event:"checkpoint.created", turnId, payload:{checkpointId, commit, label, ...}}`。
   `GET /api/checkpoints` 列出快照；`POST /api/checkpoints/restore` 用 `git checkout <commit> -- .` 加删除快照中不存在的已跟踪文件完成回退。
-- **崩溃收尾**：pi 子进程在一轮中途退出时，`supervisor._handle_exit` 会清空 `turn` / 待确认工具、`rpc.fail_all`、关闭权限卡，
+  回退是破坏性操作：`body.force=false`（默认）且工作区不干净时返回 `409 GIT_WORKTREE_DIRTY`，
+  `details` 带 `checkpointId` / `count` / `paths`，客户端需二次确认后再带 `force=true` 重发。
+- **崩溃收尾与显式重启**：pi 子进程在一轮中途退出时，`supervisor._handle_exit` 会清空 `turn` / 待确认工具、`rpc.fail_all`、关闭权限卡，
   并在持锁 flush 流之后广播 `turn.ended{status:"error", reason:"pi-crashed", error:{code:"PI_CRASHED"}}`，随后再发 `event{event:"pi.exit"}`。
   客户端据此结束流式态并允许「重试本轮」（重发最近一次 `prompt`）。
+  崩溃的 runtime 不必靠发消息唤醒：`POST /api/runtimes/restart{projectId}` 会 stop 后重新 `ensure_started`，
+  返回该 runtime 的最新状态（与收件箱里的 runtime 结构同构）；项目不存在 `404 PROJECT_NOT_FOUND`，
+  正在 `busy` / `starting` 时 `409 AGENT_BUSY`，只读模式 `409 READ_ONLY_MODE`。
+- **跨会话收件箱**：`GET /api/inbox` 汇总待确认权限、崩溃 runtime 与运行中 runtime。
+  `count = counts.permissions + counts.crashed`（`counts.busy` 只作状态展示，不参与「待处理」计数），
+  客户端文案应以 `count` 为准，需要分项时读 `counts`。
 
 ### 4.2 客户端三条义务
 

@@ -95,6 +95,18 @@ public final class SessionStore: ObservableObject {
         return messageId
     }
 
+    /// 撤回一条本地回显的用户消息（发送失败时用）。
+    ///
+    /// 只允许撤本地回显（messageId 前缀 `local-user-`）：服务端广播过的真消息不能从
+    /// 这里消失，否则界面会与磁盘转录对不上。
+    @discardableResult
+    public func discardLocalUserMessage(_ messageId: String) -> Bool {
+        guard messageId.hasPrefix("local-user-"),
+              let index = messages.firstIndex(where: { $0.messageId == messageId }) else { return false }
+        messages.remove(at: index)
+        return true
+    }
+
     /// 采纳服务端广播的 `message.user`（手机端发来的、或本机自己发的那条的权威版本）。
     ///
     /// 本机发 prompt 时会先本地回显一条，服务端随后把同一条消息也广播回来，

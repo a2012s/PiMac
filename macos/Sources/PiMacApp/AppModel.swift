@@ -53,6 +53,8 @@ public final class AppModel: ObservableObject {
     }
     /// 跨会话收件箱待处理数量（待审批权限 + 崩溃的 runtime）。
     @Published public private(set) var inboxCount: Int = 0
+    /// 收件箱里崩溃的 runtime 明细：用于提供「重启」入口（GAP-4）。
+    @Published public private(set) var inboxCrashed: [InboxRuntime] = []
 
     static let notificationsKey = "PiMac.notificationsEnabled"
 
@@ -121,8 +123,18 @@ public final class AppModel: ObservableObject {
     private let autoPromptText: String?
     private let exitAfterAutoPrompt: Bool
     private let notifier = SystemNotifier()
-    /// 最近一次成功发出的 prompt 文本：pi 崩溃后「重试本轮」直接重发它。
+    /// 最近一次成功发出的 prompt 文本 + 它属于哪个项目：pi 崩溃后「重试本轮」直接重发它。
+    /// 必须带上项目归属，否则切项目后重试会把上一个项目的输入发到当前项目（跨项目串话）。
     private var lastPromptText: String?
+    private var lastPromptProjectId: String?
+    /// 本轮崩溃/出错的 turn.ended 已经通知过了吗？pi.exit 紧跟其后，避免重复弹两次通知。
+    private var turnErrorNotified = false
+
+    /// 当前项目是否还有可重试的上一轮输入。
+    private var hasRetryablePrompt: Bool {
+        guard let text = lastPromptText, !text.isEmpty else { return false }
+        return lastPromptProjectId == workspace.selectedProject?.projectId
+    }
 
     /// SessionStore / WorkspaceStore 是各自的 ObservableObject，视图只订阅 AppModel。
     /// 不把它们的变化转发上来，流式增量即使进了 store 界面也不会重绘 —— 表现就是
@@ -241,8 +253,11 @@ public final class AppModel: ObservableObject {
             sessions.finish(ended)
             permissions.closeTurn(turnId: ended.turnId)
             if ended.status == "error" {
-                canRetryLastTurn = lastPromptText != nil
+                canRetryLastTurn = hasRetryablePrompt
                 notifyTurnEnded(ended)
+                // pi 崩溃时服务端先发 turn.ended（reason=pi-crashed）再发 pi.exit，
+                // 记下「已经通知过」，让随后的 handlePiExit 不再重复弹一次。
+                turnErrorNotified = true
             } else if ended.status == "done" {
                 canRetryLastTurn = false
                 notifyTurnEnded(ended)
@@ -368,16 +383,20 @@ public final class AppModel: ObservableObject {
         if sessions.isStreaming {
             sessions.failTurn(BridgeFailure(code: "PI_CRASHED", message: message))
         }
-        if lastPromptText != nil { canRetryLastTurn = true }
-        if notificationsEnabled, !NSApplication.shared.isActive {
+        if hasRetryablePrompt { canRetryLastTurn = true }
+        // 崩溃时 turn.ended 已经在前面通知过了；这里只补「空闲态 pi 自己退出」的通知。
+        if notificationsEnabled, !NSApplication.shared.isActive, !turnErrorNotified {
             notifier.notify(title: "PiMac 进程崩溃", body: message)
         }
+        turnErrorNotified = false
     }
 
     /// 重试上一轮输入：pi 崩溃或本轮出错后，一键重发最近一次 prompt。
+    /// 只重试**当前项目**的那一轮，切过项目就作废（否则会串到别的项目里去）。
     public func retryLastTurn() async {
-        guard let text = lastPromptText, !text.isEmpty else {
+        guard hasRetryablePrompt, let text = lastPromptText else {
             toast = "没有可重试的上一轮输入。"
+            canRetryLastTurn = false
             return
         }
         composerText = text
@@ -433,8 +452,17 @@ public final class AppModel: ObservableObject {
         _ = try? await bridge.getAvailableModels(projectId: projectId)
     }
 
+    /// 「未连接 / 未选项目」时按钮静默 return，用户只会觉得按钮坏了，这里统一给提示。
+    private func requireBridge() -> (projectId: String, bridge: BridgeClient)? {
+        guard let projectId = workspace.selectedProject?.projectId, let bridge else {
+            toast = "尚未连接 PiCore，请稍候重试。"
+            return nil
+        }
+        return (projectId, bridge)
+    }
+
     public func selectModel(_ model: ModelOption) async {
-        guard let projectId = workspace.selectedProject?.projectId, let bridge else { return }
+        guard let (projectId, bridge) = requireBridge() else { return }
         do {
             try await bridge.setModel(projectId: projectId, provider: model.provider, modelId: model.id)
         } catch {
@@ -443,7 +471,7 @@ public final class AppModel: ObservableObject {
     }
 
     public func cycleModel() async {
-        guard let projectId = workspace.selectedProject?.projectId, let bridge else { return }
+        guard let (projectId, bridge) = requireBridge() else { return }
         do {
             try await bridge.cycleModel(projectId: projectId)
         } catch {
@@ -452,7 +480,7 @@ public final class AppModel: ObservableObject {
     }
 
     public func setThinkingLevel(_ level: String) async {
-        guard let projectId = workspace.selectedProject?.projectId, let bridge else { return }
+        guard let (projectId, bridge) = requireBridge() else { return }
         do {
             try await bridge.setThinkingLevel(projectId: projectId, level: level)
         } catch {
@@ -461,7 +489,7 @@ public final class AppModel: ObservableObject {
     }
 
     public func cycleThinkingLevel() async {
-        guard let projectId = workspace.selectedProject?.projectId, let bridge else { return }
+        guard let (projectId, bridge) = requireBridge() else { return }
         do {
             try await bridge.cycleThinkingLevel(projectId: projectId)
         } catch {
@@ -470,12 +498,14 @@ public final class AppModel: ObservableObject {
     }
 
     /// 切换任务级 Plan 模式（下一轮起生效，只出计划不改文件）。
+    /// 只在服务端确认成功后才改本地状态：失败就保持原样，不能让开关显示成已打开。
     public func setPlanMode(_ enabled: Bool) async {
-        guard let projectId = workspace.selectedProject?.projectId, let bridge else { return }
+        guard let (projectId, bridge) = requireBridge() else { return }
         do {
             try await bridge.setPlanMode(projectId: projectId, enabled: enabled)
             planMode = enabled
         } catch {
+            planMode = !enabled
             toast = WorkspaceStore.describe(error)
         }
     }
@@ -567,8 +597,22 @@ public final class AppModel: ObservableObject {
         do {
             let payload = try await http.inbox()
             inboxCount = payload.count ?? 0
+            inboxCrashed = payload.crashed ?? []
         } catch {
             // 收件箱是增强信息，失败不打断主流程
+        }
+    }
+
+    /// 重启某个崩溃的 runtime：把 crashed 收敛回 ready，不用发消息来「唤醒」。
+    public func restartRuntime(projectId: String) async {
+        guard let http else { return }
+        do {
+            let runtime = try await http.restartRuntime(projectId: projectId)
+            let label = runtime.name ?? projectId
+            toast = runtime.state == "ready" ? "已重启 \(label)" : "已发起重启 \(label)"
+            await refreshInbox()
+        } catch {
+            toast = WorkspaceStore.describe(error)
         }
     }
 
@@ -916,6 +960,9 @@ public final class AppModel: ObservableObject {
             availableModels = []
             planMode = false
             canRetryLastTurn = false
+            // 上一轮的 prompt 属于旧项目，切项目后必须作废，禁止「重试本轮」跨项目重发。
+            lastPromptText = nil
+            lastPromptProjectId = nil
         }
         await workspace.refreshSessions()
         await workspace.refreshChanges()
@@ -949,12 +996,17 @@ public final class AppModel: ObservableObject {
             isSendingPrompt = true
             defer { isSendingPrompt = false }
             composerText = ""
-            sessions.appendUserPrompt(text)
+            let localId = sessions.appendUserPrompt(text)
             do {
                 try await bridge.steer(projectId: projectId, text: text)
             } catch {
                 let failure = (error as? BridgeFailure) ?? BridgeFailure(code: "WS_SEND_FAILED", message: error.localizedDescription)
+                // 追加指令没发出去：撤掉本地回显并把文字退回输入框，不能留下
+                // 「界面显示已发送、pi 其实没收到」的假象。
+                sessions.discardLocalUserMessage(localId)
+                composerText = text
                 lastError = failure.errorDescription
+                toast = "追加指令发送失败，内容已退回输入框。"
             }
             return
         }
@@ -962,6 +1014,7 @@ public final class AppModel: ObservableObject {
         defer { isSendingPrompt = false }
         composerText = ""
         lastPromptText = text
+        lastPromptProjectId = projectId
         sessions.appendUserPrompt(text)
         do {
             try await bridge.prompt(projectId: projectId, text: text, sessionId: sessions.sessionId)

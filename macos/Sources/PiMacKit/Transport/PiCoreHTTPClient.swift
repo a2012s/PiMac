@@ -349,6 +349,17 @@ public struct PiCoreHTTPClient: Sendable {
         )
     }
 
+    /// 显式重启某个项目的 pi 进程：崩溃后不必靠发消息才能恢复（GAP-4）。
+    /// 返回的 runtime 状态与收件箱里的 `InboxRuntime` 同构，直接复用该模型。
+    public func restartRuntime(projectId: String) async throws -> InboxRuntime {
+        struct Body: Encodable { let projectId: String }
+        let body = try JSONEncoder().encode(Body(projectId: projectId))
+        return try await send(
+            InboxRuntime.self,
+            request: request(path: "api/runtimes/restart", method: "POST", body: body)
+        )
+    }
+
     public func revert(projectId: String, path: String) async throws -> GitMutationResult {
         struct Body: Encodable {
             let projectId: String

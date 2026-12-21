@@ -258,9 +258,26 @@ struct SidebarView: View {
                     .disabled(model.serverMode == "readonly")
                 }
                 if model.inboxCount > 0 {
-                    Text("收件箱：\(model.inboxCount) 项待处理")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
+                    Menu {
+                        if model.inboxCrashed.isEmpty {
+                            Text("没有崩溃的会话")
+                        } else {
+                            ForEach(model.inboxCrashed) { runtime in
+                                Button("重启 \(runtime.name ?? runtime.projectId)") {
+                                    Task { await model.restartRuntime(projectId: runtime.projectId) }
+                                }
+                            }
+                        }
+                    } label: {
+                        Text("收件箱：\(model.inboxCount) 项待处理")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .disabled(model.serverMode == "readonly")
+                    .help("点击可重启崩溃的会话")
                 }
             }
             .padding(.horizontal, 12)

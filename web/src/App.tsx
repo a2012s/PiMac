@@ -67,6 +67,23 @@ export function App(): ReactElement {
       {state.readonly ? (
         <div className="banner readonly" data-testid="pi-readonly-banner">只读模式：PiCore 以 readonly 启动，本端只能浏览，无法发起 prompt 或写入类操作。</div>
       ) : null}
+      {state.inbox && state.inbox.crashed.length > 0 ? (
+        <div className="banner inbox" data-testid="pi-inbox-crashed">
+          <span>收件箱：{state.inbox.counts.crashed} 个会话已崩溃</span>
+          {state.inbox.crashed.map((runtime) => (
+            <button
+              key={runtime.projectId}
+              type="button"
+              className="link-btn"
+              data-testid={`pi-restart-${runtime.projectId}`}
+              disabled={state.readonly}
+              onClick={() => appModel.restartRuntime(runtime.projectId)}
+            >
+              重启 {runtime.name ?? runtime.projectId}
+            </button>
+          ))}
+        </div>
+      ) : null}
 
       {state.status !== 'connected' ? (
         <div className="banner warn">

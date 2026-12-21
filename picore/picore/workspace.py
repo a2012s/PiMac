@@ -407,22 +407,34 @@ class WorkspaceService:
         *,
         actor: str = "mac",
     ) -> dict[str, Any]:
-        """提交改动；``paths`` 非空时先只暂存这些路径再提交。"""
+        """提交改动。
+
+        ``paths`` 非空时**只提交这些路径**：先只暂存这些路径，再用 pathspec 形式
+        ``git commit -- <paths>`` 收窄提交范围——git 在带 pathspec 时按工作区内容
+        提交这些路径、并忽略其它路径的暂存内容，所以用户之前点过「暂存全部」留下
+        的其它文件不会被一起带走。
+        ``paths`` 为空时提交当前暂存区（暂存区为空即报错，不看工作区）。
+        """
         project = self._require_git(project_id)
         text = (message or "").strip()
         if not text:
             raise PimacError(ErrorCode.BAD_REQUEST, "提交说明不能为空。")
         if len(text) > 5000:
             raise PimacError(ErrorCode.BAD_REQUEST, "提交说明过长（上限 5000 字符）。")
+        rels: list[str] = []
         if paths:
-            staged = self.git_stage(project_id, paths, actor=actor)
-            if staged.get("count", 0) == 0:
+            rels = self._relative_paths(project, paths)
+            self.git_stage(project_id, paths, actor=actor)
+            # 判定必须看暂存区：git_changes 的 count 是工作区改动总数，用它判空会把
+            # 「这些路径没改动、别的文件有改动」误判成可以提交。
+            if self._git(project, ["diff", "--cached", "--quiet", "--", *rels]).returncode == 0:
                 raise PimacError(ErrorCode.BAD_REQUEST, "没有可提交的改动。")
-        else:
-            status = self._git(project, ["status", "--porcelain"])
-            if not status.stdout.strip():
-                raise PimacError(ErrorCode.BAD_REQUEST, "没有可提交的改动。")
-        result = self._git(project, ["commit", "-m", text], actor=actor)
+        elif self._git(project, ["diff", "--cached", "--quiet"]).returncode == 0:
+            raise PimacError(ErrorCode.BAD_REQUEST, "没有可提交的改动。")
+        args = ["commit", "-m", text]
+        if rels:
+            args.extend(["--", *rels])
+        result = self._git(project, args, actor=actor)
         if result.returncode != 0:
             stderr = result.stderr.strip() or result.stdout.strip()
             if "nothing to commit" in stderr.lower():
@@ -601,10 +613,32 @@ class WorkspaceService:
             raise PimacError(ErrorCode.NOT_FOUND, "检查点不存在。", details={"checkpointId": checkpoint_id})
         return result.stdout.strip()
 
-    def checkpoint_restore(self, project_id: str, checkpoint_id: str, *, actor: str = "mac") -> dict[str, Any]:
-        """把工作树恢复到指定检查点（已跟踪/已暂存文件回滚；未跟踪文件保留）。"""
+    def checkpoint_restore(
+        self,
+        project_id: str,
+        checkpoint_id: str,
+        *,
+        force: bool = False,
+        actor: str = "mac",
+    ) -> dict[str, Any]:
+        """把工作树恢复到指定检查点（已跟踪/已暂存文件回滚；未跟踪文件保留）。
+
+        回退会用检查点内容覆盖已跟踪文件，**未提交改动会随之丢失**：工作区不干净时
+        必须由调用方显式传 ``force=True``（UI 二次确认后传），否则直接拒绝。
+        """
         project = self._require_git(project_id)
         commit = self._resolve_checkpoint(project, checkpoint_id)
+        dirty = [line for line in self._git(project, ["status", "--porcelain"]).stdout.splitlines() if line.strip()]
+        if dirty and not force:
+            raise PimacError(
+                ErrorCode.GIT_WORKTREE_DIRTY,
+                f"工作区有 {len(dirty)} 处未提交改动，回退检查点会覆盖它们；确认后带 force 重试。",
+                details={
+                    "checkpointId": checkpoint_id,
+                    "count": len(dirty),
+                    "paths": [line[3:].strip() for line in dirty[:20]],
+                },
+            )
         result = self._git(project, ["checkout", commit, "--", "."], actor=actor)
         if result.returncode != 0:
             raise PimacError(ErrorCode.INTERNAL_ERROR, f"恢复检查点失败：{result.stderr.strip()[:300]}")
@@ -668,16 +702,25 @@ class WorkspaceService:
     ) -> dict[str, Any]:
         """新建并行工作树（默认落在主仓库同级 ``<项目名>-<分支>``）。
 
-        分支已存在则直接检出该分支；路径禁止落在主工作树内部（避免递归污染）。
+        分支已存在则直接检出该分支；路径禁止落在主工作树内部（避免递归污染）；
+        自定义路径必须位于项目父目录之下（否则等于允许在任意目录建目录再登记成
+        项目，是越权写入面）。
         """
         project = self._require_git(project_id)
         name = (branch or "").strip()
         if not name or ".." in name or not _SAFE_BRANCH.match(name):
             raise PimacError(ErrorCode.BAD_REQUEST, "分支名不合法。", details={"branch": branch})
+        base = Path(os.path.realpath(project.path.parent))
         if path:
             target = Path(os.path.realpath(Path(path).expanduser()))
+            if target == base or not target.is_relative_to(base):
+                raise PimacError(
+                    ErrorCode.BAD_REQUEST,
+                    "自定义 worktree 路径必须位于项目父目录之下。",
+                    details={"path": str(target), "baseDir": str(base)},
+                )
         else:
-            target = project.path.parent / f"{project.name}-{name.replace('/', '-')}"
+            target = base / f"{project.name}-{name.replace('/', '-')}"
         target_str = str(target)
         if target == project.path or target_str.startswith(str(project.path) + os.sep):
             raise PimacError(ErrorCode.BAD_REQUEST, "worktree 路径不能位于主工作树内部。", details={"path": target_str})

@@ -20,6 +20,7 @@ import {
   fetchGitDiff,
   fetchGitRevert,
   fetchGitStage,
+  fetchInbox,
   fetchProjects,
   fetchReveal,
   fetchSessionClone,
@@ -31,9 +32,11 @@ import {
   pairClaim,
   pairNew,
   pairStatus,
+  restartRuntime,
   type FsEntry,
   type GitChange,
   type GitDiff,
+  type InboxPayload,
   type PairNewPayload,
 } from '../lib/http';
 import type {
@@ -148,6 +151,8 @@ export interface AppState {
   changesAction: string | null;
   /** 会话搜索关键词 */
   searchKeyword: string;
+  /** 跨会话收件箱：待审批权限 + 崩溃 runtime（手机端也能看到并重启） */
+  inbox: InboxPayload | null;
 }
 
 const initialState: AppState = {
@@ -189,6 +194,7 @@ const initialState: AppState = {
   canRetryLastTurn: false,
   changesAction: null,
   searchKeyword: '',
+  inbox: null,
 };
 
 const STREAM_KINDS: StreamKind[] = ['text', 'thinking', 'tool'];
@@ -290,6 +296,20 @@ export class AppModel {
   private pairTimer: number | null = null;
   /** 最近一次发出的 prompt：出错/崩溃后「重试本轮」直接重发。 */
   private lastPromptText: string | null = null;
+  /** lastPromptText 属于哪个项目：切项目后必须作废，否则会把 A 项目的输入重发进 B 项目。 */
+  private lastPromptProjectId: string | null = null;
+  /** 会话列表请求序号：慢网络下旧请求后返回会覆盖新关键词的结果，只接受最新一次。 */
+  private sessionsRequestSeq = 0;
+  /** 乐观更新过的 planMode：服务端回 error 时要按它回滚开关。 */
+  private pendingPlanMode: boolean | null = null;
+  /** 本轮出错的 turn.ended 已经通知过：紧随其后的 pi.exit 不再重复通知一次。 */
+  private turnErrorNotified = false;
+
+  /** 当前项目是否还有可重试的上一轮输入（跨项目一律不算）。 */
+  private hasRetryablePrompt(): boolean {
+    if (!this.lastPromptText) return false;
+    return this.lastPromptProjectId === this.state.activeProjectId;
+  }
 
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -440,9 +460,11 @@ export class AppModel {
           ),
         });
         if (ended.status === 'error') {
-          this.patch({ canRetryLastTurn: Boolean(this.lastPromptText) });
+          this.patch({ canRetryLastTurn: this.hasRetryablePrompt() });
           this.toast('error', ended.error?.message ? `本轮出错：${ended.error.message}` : '本轮出错');
           this.notify('PiMac 本轮出错', ended.error?.message ?? '请回到窗口查看');
+          // 崩溃时服务端先发 turn.ended 再发 pi.exit，标记一下避免连弹两条通知。
+          this.turnErrorNotified = true;
         } else if (ended.status === 'done') {
           this.patch({ canRetryLastTurn: false });
           const preview = [...this.state.entries].reverse().find((entry) => entry.role === 'assistant')?.text ?? '';
@@ -477,6 +499,8 @@ export class AppModel {
       }
       case 'session.state': {
         const state = frame as SessionStateFrame;
+        // 服务端已回真值，之前的乐观更新不再需要回滚。
+        this.pendingPlanMode = null;
         this.patch({
           sessionState: state,
           planMode: state.planMode ?? this.state.planMode,
@@ -530,6 +554,12 @@ export class AppModel {
       case 'error': {
         const error = frame as Extract<ServerFrame, { type: 'error' }>;
         this.toast('error', `${error.error?.message ?? '服务端返回错误'}（${error.error?.code ?? 'UNKNOWN'}）`);
+        // Plan 开关是乐观更新的：服务端拒绝（只读 / 非法 projectId 等）时回滚，
+        // 不能让界面显示「已打开」而服务端根本没接受。
+        if (this.pendingPlanMode !== null) {
+          this.patch({ planMode: !this.pendingPlanMode });
+          this.pendingPlanMode = null;
+        }
         this.patch({ sending: false });
         return;
       }
@@ -657,11 +687,13 @@ export class AppModel {
       this.patch({
         sending: false,
         streamingTurnId: null,
-        canRetryLastTurn: Boolean(this.lastPromptText),
+        canRetryLastTurn: this.hasRetryablePrompt(),
         entries: this.state.entries.map((entry) => (entry.streaming ? { ...entry, streaming: false } : entry)),
       });
       this.toast('error', message);
-      this.notify('PiMac 进程崩溃', message);
+      // 崩溃时 turn.ended 已经通知过一次；这里只补「空闲态 pi 自己退出」的通知。
+      if (!this.turnErrorNotified) this.notify('PiMac 进程崩溃', message);
+      this.turnErrorNotified = false;
       return;
     }
   }
@@ -671,10 +703,34 @@ export class AppModel {
     if (typeof Notification === 'undefined') return;
     if (Notification.permission !== 'granted') return;
     if (typeof document !== 'undefined' && !document.hidden) return;
+    // 移动端（iOS Safari、Android Chrome）不支持用构造函数直接发通知，必须走
+    // ServiceWorkerRegistration.showNotification；否则 new Notification() 会抛
+    // TypeError（经典 JSC）或被静默忽略（部分 WebView）。
+    const serviceWorker = typeof navigator !== 'undefined' ? navigator.serviceWorker : undefined;
+    if (serviceWorker && typeof serviceWorker.getRegistration === 'function') {
+      void serviceWorker
+        .getRegistration()
+        .then((registration) => {
+          if (registration) {
+            void registration.showNotification(title, { body, tag: 'pimac-turn' });
+            return;
+          }
+          this.notifyViaConstructor(title, body);
+        })
+        .catch(() => {
+          this.notifyViaConstructor(title, body);
+        });
+      return;
+    }
+    this.notifyViaConstructor(title, body);
+  }
+
+  /** 桌面浏览器回退路径：ServiceWorker 不可用时用构造函数发通知。 */
+  private notifyViaConstructor(title: string, body: string): void {
     try {
       new Notification(title, { body });
     } catch {
-      // 某些移动浏览器要求 ServiceWorker 才能发通知，忽略即可
+      // 不支持的环境直接忽略，不打断会话
     }
   }
 
@@ -784,15 +840,46 @@ export class AppModel {
     }
     await this.refreshSessions();
     this.refreshState();
+    void this.refreshInbox();
+  }
+
+  /** 跨会话收件箱：待审批权限 + 崩溃 runtime（手机端也要能看到有没有事要处理）。 */
+  async refreshInbox(): Promise<void> {
+    const connection = this.state.connection;
+    if (!connection) return;
+    try {
+      const inbox = await fetchInbox(connection);
+      this.patch({ inbox });
+    } catch {
+      // 收件箱是增强信息，失败不打断主流程
+    }
+  }
+
+  /** 重启崩溃的 runtime（GAP-4）：手机端也能把它救回来，不用发一条消息。 */
+  async restartRuntime(projectId: string): Promise<void> {
+    const connection = this.state.connection;
+    if (!connection) return;
+    try {
+      const runtime = await restartRuntime(connection, projectId);
+      const label = runtime.name ?? projectId;
+      this.toast('info', runtime.state === 'ready' ? `已重启 ${label}` : `已发起重启 ${label}`);
+      await this.refreshInbox();
+    } catch (error) {
+      this.toast('error', `重启失败：${describeError(error)}`);
+    }
   }
 
   async refreshSessions(): Promise<void> {
     const connection = this.state.connection;
     if (!connection) return;
+    // 搜索框有 250ms 防抖，但请求本身没有先后保证：慢网络下先发出的旧关键词
+    // 可能后返回并覆盖新关键词的结果。用单调递增序号只接受最新一次响应。
+    const seq = (this.sessionsRequestSeq += 1);
     this.patch({ sessionsLoading: true });
     try {
       const keyword = this.state.searchKeyword.trim();
       const sessions = await fetchSessions(connection, keyword || undefined);
+      if (seq !== this.sessionsRequestSeq) return;
       let activeSessionId = this.state.activeSessionId;
       // 列表接口可能暂时为空（例如服务端刚重启、或磁盘布局尚未被识别）。
       // 这时绝不能把当前会话置空：turn.ended 会触发本方法，流式刚结束就把
@@ -805,6 +892,7 @@ export class AppModel {
         await this.loadTranscript(activeSessionId);
       }
     } catch (error) {
+      if (seq !== this.sessionsRequestSeq) return;
       this.patch({ sessionsLoading: false });
       this.toast('error', `读取会话失败：${describeError(error)}`);
     }
@@ -867,6 +955,9 @@ export class AppModel {
     if (!projectId || projectId === this.state.activeProjectId) return;
     this.ledger = new SeqLedger();
     this.turnMessageId.clear();
+    // 上一轮的 prompt 属于旧项目，切项目后作废，禁止「重试本轮」跨项目重发。
+    this.lastPromptText = null;
+    this.lastPromptProjectId = null;
     this.patch({
       activeProjectId: projectId,
       entries: [],
@@ -929,12 +1020,18 @@ export class AppModel {
       return false;
     }
     const sent = this.client.send({ type: 'set_plan_mode', projectId, enabled });
-    if (sent) this.patch({ planMode: enabled });
+    if (sent) {
+      // 乐观更新：开关立刻响应。服务端拒绝时只回 error 帧，所以要记下期望值，
+      // 收到 error 再按它回滚，避免开关一直显示成「已打开」而服务端其实没开。
+      this.pendingPlanMode = enabled;
+      this.patch({ planMode: enabled });
+    }
     return sent;
   }
 
   retryLastTurn(): boolean {
-    if (!this.lastPromptText) {
+    if (!this.hasRetryablePrompt() || !this.lastPromptText) {
+      this.patch({ canRetryLastTurn: false });
       this.toast('error', '没有可重试的上一轮输入。');
       return false;
     }
@@ -994,12 +1091,14 @@ export class AppModel {
       this.patch({ entries: [...this.state.entries, entry], sending: true });
       const sent = this.client.send({ type: 'steer', projectId, text: trimmed });
       if (!sent) {
-        this.patch({ sending: false });
+        // 撤掉本地回显：不能留下「界面显示已发送、pi 其实没收到」的假象。
+        this.patch({ entries: this.state.entries.filter((item) => item.key !== entry.key), sending: false });
         this.toast('error', '连接已断开，追加指令未发出。');
       }
       return sent;
     }
     this.lastPromptText = trimmed;
+    this.lastPromptProjectId = projectId;
     this.patch({ entries: [...this.state.entries, entry], sending: true, canRetryLastTurn: false });
     const sent = this.client.send({
       type: 'prompt',
@@ -1008,7 +1107,12 @@ export class AppModel {
       sessionId: this.state.activeSessionId || null,
     });
     if (!sent) {
-      this.patch({ sending: false });
+      // 撤掉本地回显并把「重试本轮」点亮：保留 lastPromptText，用户可一键重发。
+      this.patch({
+        entries: this.state.entries.filter((item) => item.key !== entry.key),
+        sending: false,
+        canRetryLastTurn: this.hasRetryablePrompt(),
+      });
       this.toast('error', '连接已断开，消息未发出。');
     }
     return sent;

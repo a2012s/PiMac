@@ -244,9 +244,19 @@ def test_checkpoint_create_list_restore(
     ids = [item["checkpointId"] for item in listing.json()["checkpoints"]]
     assert "cp-1" in ids
 
-    restored = client.post(
+    # 工作区不干净时回退会覆盖未提交改动：不带 force 必须被拒，且不动文件
+    refused = client.post(
         "/api/checkpoints/restore",
         json={"projectId": project_id, "checkpointId": "cp-1"},
+        headers=auth_headers,
+    )
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["error"]["code"] == "GIT_WORKTREE_DIRTY"
+    assert (project_path / "README.md").read_text(encoding="utf-8") == "v2\n"
+
+    restored = client.post(
+        "/api/checkpoints/restore",
+        json={"projectId": project_id, "checkpointId": "cp-1", "force": True},
         headers=auth_headers,
     )
     assert restored.status_code == 200, restored.text
@@ -303,6 +313,122 @@ def test_worktree_add_registers_project(
     assert len(engine.workspace.list()) == 2
 
 
+def test_git_commit_paths_excludes_other_staged_files(
+    engine: Engine,
+    client: TestClient,
+    auth_headers: dict[str, str],
+    env: dict[str, Path],
+) -> None:
+    """``paths`` 只提交选中路径：暂存区里别的文件不能被一起带走。"""
+    project_path = env["project"]
+    _init_repo(project_path)
+    project, _runtime = _register(engine, project_path)
+    project_id = project.project_id
+
+    (project_path / "README.md").write_text("v2\n", encoding="utf-8")
+    (project_path / "other.txt").write_text("other\n", encoding="utf-8")
+    # 先把两个文件都暂存（模拟用户点过「暂存全部」）
+    staged = client.post("/api/git/stage", json={"projectId": project_id}, headers=auth_headers)
+    assert staged.status_code == 200, staged.text
+
+    committed = client.post(
+        "/api/git/commit",
+        json={"projectId": project_id, "message": "只提交 README", "paths": ["README.md"]},
+        headers=auth_headers,
+    )
+    assert committed.status_code == 200, committed.text
+    touched = [line for line in _git(project_path, "show", "--name-only", "--pretty=format:", "HEAD").splitlines() if line]
+    assert touched == ["README.md"]
+    status = _git(project_path, "status", "--porcelain")
+    assert "other.txt" in status
+    assert "README.md" not in status
+
+
+def test_git_commit_paths_without_changes_is_rejected(
+    engine: Engine,
+    client: TestClient,
+    auth_headers: dict[str, str],
+    env: dict[str, Path],
+) -> None:
+    """别的文件有改动、``paths`` 指向的路径没改动时必须报错，不能空跑一次提交。"""
+    project_path = env["project"]
+    _init_repo(project_path)
+    project, _runtime = _register(engine, project_path)
+    project_id = project.project_id
+    head_before = _git(project_path, "rev-parse", "HEAD").strip()
+
+    (project_path / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+    response = client.post(
+        "/api/git/commit",
+        json={"projectId": project_id, "message": "空提交", "paths": ["README.md"]},
+        headers=auth_headers,
+    )
+    assert response.status_code == 400, response.text
+    assert _git(project_path, "rev-parse", "HEAD").strip() == head_before
+
+
+def test_git_commit_requires_staged_changes(
+    engine: Engine,
+    client: TestClient,
+    auth_headers: dict[str, str],
+    env: dict[str, Path],
+) -> None:
+    """不传 ``paths`` 时只提交暂存区：工作区有改动但没暂存也必须报错。"""
+    project_path = env["project"]
+    _init_repo(project_path)
+    project, _runtime = _register(engine, project_path)
+    (project_path / "README.md").write_text("unstaged\n", encoding="utf-8")
+    response = client.post(
+        "/api/git/commit",
+        json={"projectId": project.project_id, "message": "没暂存"},
+        headers=auth_headers,
+    )
+    assert response.status_code == 400, response.text
+
+
+def test_worktree_add_rejects_path_outside_parent(
+    engine: Engine,
+    client: TestClient,
+    auth_headers: dict[str, str],
+    env: dict[str, Path],
+) -> None:
+    """自定义 worktree 路径必须位于项目父目录之下，越界直接拒。"""
+    project_path = env["project"]
+    _init_repo(project_path)
+    project, _runtime = _register(engine, project_path)
+    outside = project_path.parent.parent / "pi-escape-worktree"
+
+    response = client.post(
+        "/api/git/worktrees",
+        json={"projectId": project.project_id, "branch": "feat-escape", "path": str(outside)},
+        headers=auth_headers,
+    )
+    assert response.status_code in {400, 403}, response.text
+    assert not outside.exists()
+    assert len(engine.workspace.list()) == 1
+
+
+def test_worktree_add_accepts_path_under_parent(
+    engine: Engine,
+    client: TestClient,
+    auth_headers: dict[str, str],
+    env: dict[str, Path],
+) -> None:
+    """父目录之下的自定义路径必须照常可用（不要把限制做成误伤）。"""
+    project_path = env["project"]
+    _init_repo(project_path)
+    project, _runtime = _register(engine, project_path)
+    inside = project_path.parent / "parallel-inside"
+
+    response = client.post(
+        "/api/git/worktrees",
+        json={"projectId": project.project_id, "branch": "feat-inside", "path": str(inside)},
+        headers=auth_headers,
+    )
+    assert response.status_code == 200, response.text
+    assert Path(response.json()["path"]) == inside.resolve()
+
+
 def test_inbox_lists_pending_items(
     engine: Engine,
     client: TestClient,
@@ -313,4 +439,52 @@ def test_inbox_lists_pending_items(
     response = client.get("/api/inbox", headers=auth_headers)
     assert response.status_code == 200
     payload = response.json()
-    assert {"permissions", "crashed", "busy", "count"} <= set(payload)
+    assert {"permissions", "crashed", "busy", "counts", "count"} <= set(payload)
+    # count 只统计需要人动手的项，busy 不计入（分项在 counts 里单独给出）
+    assert payload["count"] == payload["counts"]["permissions"] + payload["counts"]["crashed"]
+    assert payload["counts"]["busy"] == len(payload["busy"])
+
+
+def test_restart_runtime_recovers_from_crashed_state(
+    engine: Engine,
+    client: TestClient,
+    auth_headers: dict[str, str],
+    events: list[dict],
+    env: dict[str, Path],
+    wait_until,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """崩溃后要有显式重启入口：把 crashed 收敛回 ready，并从收件箱里清掉。"""
+    monkeypatch.setenv("FAKE_PI_MODE", "exit_mid_turn")
+    monkeypatch.setenv("FAKE_PI_NO_UI", "1")
+    project, runtime = _register(engine, env["project"])
+
+    runtime.prompt("这一轮会崩")
+    assert wait_until(lambda: runtime.state == "crashed")
+    inbox = client.get("/api/inbox", headers=auth_headers).json()
+    assert [item["projectId"] for item in inbox["crashed"]] == [project.project_id]
+
+    monkeypatch.setenv("FAKE_PI_MODE", "normal")
+    response = client.post(
+        "/api/runtimes/restart",
+        json={"projectId": project.project_id},
+        headers=auth_headers,
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == "ready"
+    assert runtime.state == "ready"
+    # 重启后收件箱的崩溃待办必须清空，否则红点会一直挂着
+    assert client.get("/api/inbox", headers=auth_headers).json()["crashed"] == []
+
+
+def test_restart_unknown_project_is_rejected(
+    client: TestClient,
+    auth_headers: dict[str, str],
+) -> None:
+    response = client.post(
+        "/api/runtimes/restart",
+        json={"projectId": "proj-does-not-exist"},
+        headers=auth_headers,
+    )
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "PROJECT_NOT_FOUND"

@@ -241,6 +241,47 @@ export async function fetchReveal(connection: Connection, projectId: string, pat
   });
 }
 
+// ---- 跨会话收件箱（手机端补齐）----
+
+export interface InboxRuntime {
+  projectId: string;
+  name?: string;
+  path?: string;
+  state?: string;
+  pid?: number;
+  sessionId?: string;
+  turnId?: string;
+  lastError?: string;
+}
+
+export interface InboxPayload {
+  count: number;
+  counts: { permissions: number; crashed: number; busy: number };
+  /** 待审批权限事件原样透传，由 model 层决定如何渲染。 */
+  permissions: Array<Record<string, unknown>>;
+  crashed: InboxRuntime[];
+  busy: InboxRuntime[];
+}
+
+export async function fetchInbox(connection: Connection): Promise<InboxPayload> {
+  const payload = await requestJson<Partial<InboxPayload>>(connection, '/api/inbox');
+  return {
+    count: payload.count ?? 0,
+    counts: payload.counts ?? { permissions: 0, crashed: 0, busy: 0 },
+    permissions: payload.permissions ?? [],
+    crashed: payload.crashed ?? [],
+    busy: payload.busy ?? [],
+  };
+}
+
+/** 显式重启崩溃的 runtime：不必发一条消息才能把它唤醒。 */
+export async function restartRuntime(connection: Connection, projectId: string): Promise<InboxRuntime> {
+  return requestJson<InboxRuntime>(connection, '/api/runtimes/restart', {
+    method: 'POST',
+    body: { projectId },
+  });
+}
+
 // ---- 会话操作（手机端补齐）----
 
 export async function fetchSessionRename(connection: Connection, sessionId: string, name: string): Promise<void> {

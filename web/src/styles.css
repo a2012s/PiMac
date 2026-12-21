@@ -857,6 +857,28 @@ pre.block.dim {
   border-bottom: 1px solid rgba(251, 191, 36, 0.25);
 }
 
+/* 收件箱：跨会话崩溃告警 + 一键重启（GAP-3/GAP-4） */
+.banner.inbox {
+  background: rgba(248, 113, 113, 0.14);
+  color: #fecaca;
+  border-bottom: 1px solid rgba(248, 113, 113, 0.35);
+}
+
+.banner.inbox .link-btn {
+  background: none;
+  border: 1px solid rgba(248, 113, 113, 0.5);
+  border-radius: 6px;
+  color: inherit;
+  font-size: 12px;
+  padding: 2px 8px;
+  cursor: pointer;
+}
+
+.banner.inbox .link-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .msg-usage {
   display: flex;
   gap: 8px;

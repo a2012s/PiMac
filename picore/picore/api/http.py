@@ -143,6 +143,14 @@ class FsRevealBody(BaseModel):
 class CheckpointRestoreBody(BaseModel):
     projectId: str
     checkpointId: str = Field(min_length=1, max_length=64)
+    #: 工作区有未提交改动时必须显式确认（UI 二次确认后传 true），回退会覆盖它们。
+    force: bool = False
+
+
+class RuntimeRestartBody(BaseModel):
+    """显式重启某个项目的 pi 进程（用于把 crashed 状态收敛回可用）。"""
+
+    projectId: str = Field(min_length=1)
 
 
 class SecretBody(BaseModel):
@@ -601,22 +609,46 @@ def create_http_router(engine) -> APIRouter:
         return engine.workspace.checkpoint_restore(
             body.projectId,
             body.checkpointId,
+            force=body.force,
             actor=context.device_kind or "mac",
         )
 
     # ---- 跨会话收件箱 ---------------------------------------------------
+    @router.post("/runtimes/restart")
+    def restart_runtime(body: RuntimeRestartBody, context: AuthContext = Depends(auth)) -> dict[str, Any]:
+        """显式重启该项目的 pi 进程：崩溃后不必靠发消息才能恢复。"""
+        require_writable(context)
+        runtime = engine.supervisor.find(body.projectId)
+        if runtime is None:
+            raise PimacError(
+                ErrorCode.PROJECT_NOT_FOUND,
+                "项目未登记或 runtime 不存在。",
+                details={"projectId": body.projectId},
+            )
+        return runtime.restart(reason=f"restart-by-{context.device_kind or 'mac'}")
+
     @router.get("/inbox")
     def inbox(context: AuthContext = Depends(auth)) -> dict[str, Any]:
-        """需要人处理的待办：待审批权限 + 崩溃的 runtime + 正在跑的 runtime。"""
+        """需要人处理的待办：待审批权限 + 崩溃的 runtime + 正在跑的 runtime。
+
+        ``count`` 是「需要人动手」的条数（待审批 + 崩溃），不含 ``busy``——正在跑的
+        会话只是状态展示，把它算进红点会让人点进去发现无事可做。分项另有 ``counts``。
+        """
         pending_permissions = [item.to_dict() for item in engine.permissions.pending()]
         runtimes = engine.supervisor.list()
         crashed = [item for item in runtimes if item.get("state") == "crashed"]
         busy = [item for item in runtimes if item.get("state") == "busy"]
+        counts = {
+            "permissions": len(pending_permissions),
+            "crashed": len(crashed),
+            "busy": len(busy),
+        }
         return {
             "permissions": pending_permissions,
             "crashed": crashed,
             "busy": busy,
-            "count": len(pending_permissions) + len(crashed),
+            "counts": counts,
+            "count": counts["permissions"] + counts["crashed"],
         }
 
     # ---- 权限卡片 -------------------------------------------------------

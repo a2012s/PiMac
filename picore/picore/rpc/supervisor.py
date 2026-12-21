@@ -314,6 +314,37 @@ class ProjectRuntime:
             detail={"reason": reason},
         )
 
+    def restart(self, *, reason: str = "requested") -> dict[str, Any]:
+        """显式重启 pi 进程：把 ``crashed`` 收敛成可用态。
+
+        崩溃后 runtime 会一直停在 ``crashed``，此前只能靠下一轮 ``prompt()`` 触发
+        ``ensure_started()`` 才被动重启；收件箱里的这条待办也就一直挂着。这里给它
+        一个显式的「重启」入口。正在跑轮次时直接拒绝，避免把进行中的工作打断。
+        """
+        self._require_writable()
+        with self._lock:
+            state = self.state
+        if state in {STATE_BUSY, STATE_STARTING}:
+            raise PimacError(
+                ErrorCode.AGENT_BUSY,
+                "该会话正在运行，请先中止当前轮再重启。",
+                details={"projectId": self.project_id, "state": state},
+            )
+        self.stop(reason=reason)
+        with self._lock:
+            self.last_error = None
+        self.ensure_started()
+        status = self.status()
+        self._audit.record(
+            actor="mac",
+            action="pi.restart",
+            argv=["pi", "--mode", "rpc"],
+            project=self.project_id,
+            result="ok",
+            detail={"from": state, "to": status.get("state")},
+        )
+        return status
+
     # ---- 命令 -----------------------------------------------------------
     def _require_writable(self) -> None:
         if self.settings.readonly:
@@ -354,7 +385,9 @@ class ProjectRuntime:
             # 每轮开始前打一份工作树快照（非 git 仓库时由钩子静默跳过）。
             # 失败只吞掉：检查点坏掉不能阻断正常对话。
             try:
-                first_line = text.strip().splitlines()[0][:80] if text.strip() else ""
+                # label 覆盖整段 prompt 的首行（换行折叠成空格），上限 120 字符：
+                # 太短会让检查点列表里的 subject 全变成「…」看不出是哪一轮。
+                first_line = " ".join(text.strip().split())[:120] if text.strip() else ""
                 self._checkpoint_hook(self.project_id, turn.turn_id, first_line)
             except Exception:  # noqa: BLE001 - 检查点失败不影响主流程
                 pass
