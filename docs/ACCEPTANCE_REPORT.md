@@ -122,11 +122,53 @@
 
 #### 0.5.3 仍未闭环
 
-1. **GAP-2**：Plan 模式仍是 prompt 文本约束，不是 pi 原生；`steer` 不带前缀。属设计缺口，需 pi 侧支持，本轮不动。
-2. **GAP-5**：Plan 模式 / 模型 / 思考等级不持久化。
-3. **公开前待办**：`.workbuddy-ai/` 仍未跟踪未纳入提交。
+1. **GAP-2**：Plan 模式仍是 prompt 文本约束，不是 pi 原生。~~`steer` 不带前缀~~ **0.6 已补 `steer` 短前缀**，剩下的是「pi 侧原生只读模式」这一设计缺口。
+2. **GAP-5**：~~Plan 模式 / 模型 / 思考等级不持久化~~ **Plan 模式 0.6 已落盘**；模型与思考等级仍以 pi 的 `get_state` 回读为准，PiCore 侧不落盘。
+3. **公开前待办**：`.workbuddy-ai/` ~~仍未跟踪未纳入提交~~ **0.6 已纳入 `.gitignore`**。
 
 结论：0.1 的 P1-1、P2-1、P2-2 与 0.2 的三条 P3 均已闭环，检查点回退在两端都可用了（含未提交改动时的确认覆盖），Web 侧检查点 / 工作树入口补齐，三批能力可以进入验收。
+
+### 0.6 本轮处置（0.4.3 收口第二批）与逐条回应
+
+0.5 只回应了缺陷清单，检查点**只建不删**这个真实缺陷当时被记为「非本批范围」。本轮把 0.5 遗留的 6 项一次做完：
+
+| 清单项 | 状态 | 落点 |
+|---|---|---|
+| 1. 检查点保留策略（真实缺陷） | 已闭环 | `workspace.py` 新增 `worktree_has_changes` / `checkpoint_prune` / `checkpoint_delete` 与 `CHECKPOINT_KEEP_RECENT=20` / `CHECKPOINT_KEEP_DAYS=7`；`app.py` 的 `_checkpoint_for_turn` 改为「工作树干净则跳过」+ 打点后 prune；新增 `DELETE /api/checkpoints/{checkpoint_id}` |
+| 2. 检查点可手动删除（三端入口） | 已闭环 | Web `fetchCheckpointDelete` + `model.deleteCheckpoint` + `FilesScreen` 删除确认态；macOS `PiCoreHTTPClient.deleteCheckpoint` / `WorkspaceStore.deleteCheckpoint` / `AppModel.deleteCheckpoint` + `ChangesView` 删除按钮与二次确认 |
+| 3. Web UI 层测试缺口 | 已闭环 | 新增 8 个测试文件（`App.shell` / `ChatView` / `ConnectScreen` / `FilesScreen.tabs` / `FilesScreen.checkpoints` / `SessionDrawer` / `main.bootstrap` / `markdown.inline`）+ `model.actions` 动作层；全部 src 行覆盖 68.61% → 77.87% |
+| 4. GAP-5 Plan 模式持久化 | 已闭环 | `state.json` 的 `settings.planMode`（`{projectId: bool}`）+ `Engine.stored_plan_mode` / `_remember_plan_mode`，`Supervisor` 注册时 seed、`set_plan_mode` 落盘 |
+| 5. GAP-2 `steer` 前缀 | 已闭环（部分） | 新增 `PLAN_MODE_STEER_PREFIX`，仅 plan_mode 为真时前置；广播的 `message.user.text` 仍为用户原话 |
+| 6. `.workbuddy-ai/` 清理 | 已闭环 | `.gitignore` 追加 `.workbuddy-ai/` |
+
+#### 0.6.1 检查点为什么会单调膨胀
+
+`_checkpoint_for_turn` 原先的注释就是「每轮 prompt 前打工作树检查点」，实现也照做，但全仓没有任何 prune / 上限 / 删除路径：`grep checkpoint_prune|checkpoint_clean` 无结果，协议层只有 `GET /checkpoints` 与 `POST /checkpoints/restore`。两个后果：
+
+1. 每轮一个 `refs/pimac/checkpoints/<turnId>`，ref 可达 → 对应对象永远进不了 `git gc`，仓库只增不减；
+2. 工作树干净时也照打，产出的 commit 与上一轮 tree 完全相同、只有 commit ID 不同，是纯冗余。
+
+现在两刀都做了：干净跳过 + 保留窗口（最近 20 个 + 最近 7 天每天一个）。回退语义不变——检查点记的是「本轮开始前的工作树」，工作树干净意味着与上一检查点 tree 相同，跳过不会造成「本来能回退却回退不了」。
+
+#### 0.6.2 本轮新增用例
+
+| 文件 | 数量 | 覆盖 |
+|---|---|---|
+| `web/tests/model.actions.test.ts` | 31 | 暂存 / 提交 / 还原 / 删除检查点 / 工作树 / 会话 / 文件浏览 / 配对的动作层请求形态、失败文案、未连接短路 |
+| `web/tests/App.shell.test.tsx` 等 8 个 UI 测试文件 | — | 首屏挂载、聊天渲染与截断、连接表单、文件/改动/检查点/工作树四页签、会话抽屉、SW 注册、行内 Markdown |
+| `macos/Tests/PiMacKitTests/WorkspaceCheckpointConflictTests.swift` | +2 | 删除走 `DELETE` 且带 `projectId`；删除失败不清列表 |
+| `picore/tests/test_workflow_ops.py` | +12 | 干净跳过打点、保留窗口 prune、非 git 项目 prune noop、`DELETE` 接口与 404/400、只读模式拒绝删除、Plan 持久化与 `steer` 前缀 |
+
+#### 0.6.3 本轮实测基线
+
+| 项目 | 命令 | 结果 |
+|---|---|---|
+| Python 核心 | `env -u BAILIAN_API_KEY python -m pytest -o addopts="" -q` | 395 passed / 4 skipped |
+| macOS | `swift test` | Executed 99 tests, 0 failures |
+| Web | `npx vitest run` | 360 passed（22 文件） |
+| Web 类型与构建 | `npx tsc --noEmit`、`npm run build` | 均通过 |
+| Web 覆盖率 | `vitest run --coverage` | 全部 src 语句 77.87% / 分支 81.29% / 函数 82.8% / 行 77.87% |
+| 门禁 | `check-all.sh`（含 self-test、文档引用、基线、重复代码、安全规则、版本、协议夹具） | 全部通过 |
 
 ---
 

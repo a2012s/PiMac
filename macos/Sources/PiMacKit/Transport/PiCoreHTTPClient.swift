@@ -413,6 +413,20 @@ public struct PiCoreHTTPClient: Sendable {
         )
     }
 
+    public func deleteCheckpoint(
+        projectId: String,
+        checkpointId: String
+    ) async throws -> CheckpointDeleteResult {
+        try await send(
+            CheckpointDeleteResult.self,
+            request: request(
+                path: "api/checkpoints/\(checkpointId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? checkpointId)",
+                query: [URLQueryItem(name: "projectId", value: projectId)],
+                method: "DELETE"
+            )
+        )
+    }
+
     // MARK: - worktree 并行工作区
 
     public func worktrees(projectId: String) async throws -> [WorktreeInfo] {

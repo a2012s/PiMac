@@ -286,6 +286,25 @@ export async function restoreCheckpoint(
   });
 }
 
+export interface CheckpointDeleteResult {
+  projectId?: string;
+  checkpointId?: string;
+  deleted?: boolean;
+}
+
+/** 删除单个检查点（服务端只删 `refs/pimac/checkpoints/<id>`，不动工作树与索引）。 */
+export async function deleteCheckpoint(
+  connection: Connection,
+  projectId: string,
+  checkpointId: string,
+): Promise<CheckpointDeleteResult> {
+  return requestJson<CheckpointDeleteResult>(
+    connection,
+    `/api/checkpoints/${encodeURIComponent(checkpointId)}`,
+    { method: 'DELETE', params: { projectId } },
+  );
+}
+
 // ---- 并行工作树（手机端补齐）----
 
 export interface WorktreeInfo {

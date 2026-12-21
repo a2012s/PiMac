@@ -30,6 +30,8 @@ export function FilesScreen(): ReactElement | null {
   const [confirmRevert, setConfirmRevert] = useState<string | null>(null);
   /** 待确认回退的检查点（先确认，再发请求；真正的「覆盖」确认由服务端 409 触发） */
   const [confirmCheckpoint, setConfirmCheckpoint] = useState<string | null>(null);
+  // 删除与恢复是两条互斥的确认流程，各自独立状态，避免一个确认按钮被借去干另一件事
+  const [confirmDeleteCheckpoint, setConfirmDeleteCheckpoint] = useState<string | null>(null);
   const [worktreeBranch, setWorktreeBranch] = useState('');
   const [worktreePath, setWorktreePath] = useState('');
   const [confirmWorktree, setConfirmWorktree] = useState<string | null>(null);
@@ -282,7 +284,7 @@ export function FilesScreen(): ReactElement | null {
 
           {state.checkpointsError ? <p className="form-error">{state.checkpointsError}</p> : null}
           {!state.checkpointsLoading && !state.checkpointsError && state.checkpoints.length === 0 ? (
-            <p className="field-hint">还没有检查点：每轮任务开始前会自动打一份快照。</p>
+            <p className="field-hint">还没有检查点：工作树有未提交改动时，每轮任务开始前会自动打一份快照。</p>
           ) : null}
 
           <ul className="file-list">
@@ -294,6 +296,41 @@ export function FilesScreen(): ReactElement | null {
                   <span className="file-size">{formatStamp(checkpoint.createdAt)}</span>
                 </div>
                 <div className="change-actions">
+                  {confirmDeleteCheckpoint === checkpoint.checkpointId ? (
+                    <>
+                      <button
+                        type="button"
+                        className="btn stop small"
+                        data-testid="pi-checkpoint-delete-confirm"
+                        disabled={busy}
+                        onClick={() => {
+                          setConfirmDeleteCheckpoint(null);
+                          void appModel.deleteCheckpoint(checkpoint.checkpointId);
+                        }}
+                      >
+                        确认删除
+                      </button>
+                      <button
+                        type="button"
+                        className="btn ghost small"
+                        data-testid="pi-checkpoint-delete-cancel"
+                        disabled={busy}
+                        onClick={() => setConfirmDeleteCheckpoint(null)}
+                      >
+                        取消
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn ghost small"
+                      data-testid="pi-checkpoint-delete"
+                      disabled={busy || state.readonly}
+                      onClick={() => setConfirmDeleteCheckpoint(checkpoint.checkpointId)}
+                    >
+                      删除
+                    </button>
+                  )}
                   {confirmCheckpoint === checkpoint.checkpointId ? (
                     <button
                       type="button"

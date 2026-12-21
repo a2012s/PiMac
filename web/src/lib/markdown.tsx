@@ -185,16 +185,19 @@ const INLINE_SOURCES = [
   '\\\\\\(.*?\\\\\\)', // 9 \( ... \) → 等宽
 ];
 
-const INLINE = new RegExp(INLINE_SOURCES.map((source) => `(${source})`).join('|'), 'g');
+const INLINE_SOURCE = INLINE_SOURCES.map((source) => `(${source})`).join('|');
 
 function renderInline(text: string, keyPrefix: string): ReactNode[] {
+  // 每次调用都用独立的 g 正则实例：渲染是递归的（粗体里再套斜体/代码），
+  // 共用模块级 g 正则会互相踩 lastIndex —— 内层扫完把 lastIndex 归零后，
+  // 外层 exec 会从 0 重新命中同一片段，无限 push 直到浏览器/进程 OOM。
+  const inline = new RegExp(INLINE_SOURCE, 'g');
   const nodes: ReactNode[] = [];
   let lastIndex = 0;
   let match: RegExpExecArray | null;
-  INLINE.lastIndex = 0;
   let counter = 0;
 
-  while ((match = INLINE.exec(text)) !== null) {
+  while ((match = inline.exec(text)) !== null) {
     if (match.index > lastIndex) {
       nodes.push(text.slice(lastIndex, match.index));
     }
@@ -241,7 +244,7 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
         </code>,
       );
     }
-    lastIndex = INLINE.lastIndex;
+    lastIndex = inline.lastIndex;
   }
 
   if (lastIndex < text.length) nodes.push(text.slice(lastIndex));

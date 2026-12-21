@@ -14,3 +14,11 @@ import { afterEach } from 'vitest';
 afterEach(() => {
   cleanup();
 });
+
+// jsdom 没有实现 scrollIntoView：ChatView 在消息变化时会把底部锚点滚进可视区，
+// 缺了它所有渲染外壳的用例都会在 effect 里抛 TypeError，看起来像组件坏了。
+if (typeof Element !== 'undefined' && !Element.prototype.scrollIntoView) {
+  Element.prototype.scrollIntoView = function scrollIntoView(): void {
+    /* jsdom 无布局，滚动位置无意义，只需方法存在 */
+  };
+}

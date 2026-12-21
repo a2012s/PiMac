@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -76,6 +77,13 @@ STATUS_LETTERS = ("M", "A", "U", "D", "R", "!")
 #: 轮次检查点：每轮开始前把工作树写成 commit 对象，挂在独立命名空间下，
 #: 不污染分支历史与 ``git log``；回退即把工作树恢复到该 commit。
 CHECKPOINT_REF_PREFIX = "refs/pimac/checkpoints/"
+
+#: 检查点保留策略：ref 可达会让 ``git gc`` 永不回收，每轮一个 ref 会单调膨胀。
+#: 保留「最近 ``CHECKPOINT_KEEP_RECENT`` 个」+「最近 ``CHECKPOINT_KEEP_DAYS`` 天里
+#: 每天最新的一个」，其余 ref 在每轮打点后清掉（commit/tree 对象随之可被 gc 回收）。
+CHECKPOINT_KEEP_RECENT = 20
+CHECKPOINT_KEEP_DAYS = 7
+
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _SAFE_BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
 
@@ -603,6 +611,85 @@ class WorkspaceService:
             )
         items.sort(key=lambda item: item["createdAt"], reverse=True)
         return {"projectId": project_id, "checkpoints": items}
+
+    def worktree_has_changes(self, project_id: str) -> bool:
+        """工作树是否有可记录的内容（含未跟踪文件，遵循 ``.gitignore``）。
+
+        检查点会把当前工作树 ``add -A`` 写成 commit：工作树完全干净时打出来的
+        commit 与上一轮 tree 完全相同，只有 commit ID 不同——纯冗余对象却会因为
+        ref 可达而永不被 ``git gc`` 回收。每轮打点前用它判断，干净就跳过。
+        """
+        project = self.get(project_id)
+        if not self.is_git_repo(project_id):
+            return False
+        result = self._git(project, ["status", "--porcelain"])
+        if result.returncode != 0:
+            return False
+        return any(line.strip() for line in result.stdout.splitlines())
+
+    def checkpoint_delete(self, project_id: str, checkpoint_id: str, *, actor: str = "picore") -> dict[str, Any]:
+        """删除单个检查点（只删 ref，不动工作树、索引与分支历史）。"""
+        project = self._require_git(project_id)
+        commit = self._resolve_checkpoint(project, checkpoint_id)
+        ref = f"{CHECKPOINT_REF_PREFIX}{checkpoint_id}"
+        result = self._git(project, ["update-ref", "-d", ref, commit], actor=actor)
+        if result.returncode != 0:
+            raise PimacError(ErrorCode.INTERNAL_ERROR, f"删除检查点失败：{result.stderr.strip()[:300]}")
+        self._audit.record(
+            actor=actor,
+            action="checkpoint.delete",
+            argv=["checkpoint", "delete", checkpoint_id],
+            project=project_id,
+            result="ok",
+            detail={"checkpointId": checkpoint_id, "commit": commit},
+        )
+        return {"projectId": project_id, "checkpointId": checkpoint_id, "deleted": True}
+
+    def checkpoint_prune(
+        self,
+        project_id: str,
+        *,
+        keep: int = CHECKPOINT_KEEP_RECENT,
+        keep_days: int = CHECKPOINT_KEEP_DAYS,
+        actor: str = "picore",
+    ) -> dict[str, Any]:
+        """按保留策略清理检查点 ref。
+
+        保留：最近 ``keep`` 个 + 最近 ``keep_days`` 个自然日里每天最新的一个（后者
+        用来覆盖「隔天回来已经没有可回退点」）；其余 ref 全部删除。只动
+        ``refs/pimac/checkpoints/``，不触碰工作树与分支历史。
+        """
+        project = self.get(project_id)
+        if not self.is_git_repo(project_id):
+            return {"projectId": project_id, "removed": [], "kept": 0}
+        items = self.checkpoint_list(project_id)["checkpoints"]
+        window = max(1, int(keep))
+        keep_ids = {item["checkpointId"] for item in items[:window]}
+        per_day: dict[str, str] = {}
+        for item in items[window:]:
+            created = item.get("createdAt") or 0
+            day = datetime.fromtimestamp(created).strftime("%Y-%m-%d") if created else "unknown"
+            per_day.setdefault(day, item["checkpointId"])
+        for checkpoint_id in list(per_day.values())[: max(0, int(keep_days))]:
+            keep_ids.add(checkpoint_id)
+        removed: list[str] = []
+        for item in items:
+            checkpoint_id = item["checkpointId"]
+            if checkpoint_id in keep_ids:
+                continue
+            ref = f"{CHECKPOINT_REF_PREFIX}{checkpoint_id}"
+            self._git(project, ["update-ref", "-d", ref, item["commit"]], actor=actor)
+            removed.append(checkpoint_id)
+        if removed:
+            self._audit.record(
+                actor=actor,
+                action="checkpoint.prune",
+                argv=["checkpoint", "prune"],
+                project=project_id,
+                result="ok",
+                detail={"removed": removed, "kept": len(items) - len(removed)},
+            )
+        return {"projectId": project_id, "removed": removed, "kept": len(items) - len(removed)}
 
     def _resolve_checkpoint(self, project: Project, checkpoint_id: str) -> str:
         if not _SAFE_ID.match(checkpoint_id or ""):

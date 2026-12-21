@@ -521,6 +521,16 @@ public struct CheckpointsPayload: Decodable, Sendable {
     public let checkpoints: [CheckpointRecord]?
 }
 
+/// 删除单个检查点的结果（`DELETE /api/checkpoints/{id}`）。
+///
+/// 服务端只删 `refs/pimac/checkpoints/<id>` 这个 ref：不动工作树、索引与分支历史，
+/// 所以 `deleted == true` 只代表「这个回退点没了」，不代表改动被丢弃。
+public struct CheckpointDeleteResult: Decodable, Sendable, Equatable {
+    public let projectId: String?
+    public let checkpointId: String?
+    public let deleted: Bool?
+}
+
 public struct CheckpointRestoreResult: Decodable, Sendable {
     public let projectId: String?
     public let checkpointId: String?

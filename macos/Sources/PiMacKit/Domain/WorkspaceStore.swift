@@ -357,6 +357,40 @@ public final class WorkspaceStore: ObservableObject {
         restoreConflict = nil
     }
 
+    /// 删除一个检查点（只删 `refs/pimac/checkpoints/<id>`，不动工作树与分支历史）。
+    ///
+    /// 为什么需要它：每轮 prompt 前都会打点，保留策略之外的旧点由服务端自动 prune，
+    /// 但「这一轮我不想留这个回退点」只能由用户手动删——此前协议里只有 list 与 restore，
+    /// 客户端根本没有清理入口。
+    ///
+    /// 与 restore / revert 一样走 ``changesActionInFlight``：删除会改写 ref，并发操作容易撞。
+    @discardableResult
+    public func deleteCheckpoint(_ checkpoint: CheckpointRecord) async -> Bool {
+        guard let project = selectedProject else { return false }
+        guard changesActionInFlight == nil else {
+            lastChangesError = "上一个变更操作还在进行中，请稍候。"
+            return false
+        }
+        guard let client = try? requireClient() else {
+            lastChangesError = BridgeFailure.notConnected.message
+            return false
+        }
+        changesActionInFlight = "删除检查点"
+        lastChangesError = nil
+        defer { changesActionInFlight = nil }
+        do {
+            _ = try await client.deleteCheckpoint(
+                projectId: project.projectId,
+                checkpointId: checkpoint.checkpointId
+            )
+        } catch {
+            lastChangesError = Self.describe(error)
+            return false
+        }
+        await refreshCheckpoints()
+        return true
+    }
+
     // MARK: - worktree 并行工作区
 
     public func refreshWorktrees() async {

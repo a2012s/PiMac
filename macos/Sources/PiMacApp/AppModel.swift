@@ -569,6 +569,13 @@ public final class AppModel: ObservableObject {
         workspace.clearRestoreConflict()
     }
 
+    /// 删除单个检查点（UI 侧先弹二次确认，这里假定用户已确认）。
+    public func deleteCheckpoint(_ checkpoint: CheckpointRecord) async {
+        let ok = await workspace.deleteCheckpoint(checkpoint)
+        guard ok, reportChangesError() else { return }
+        toast = "已删除检查点 \(checkpoint.shortCommit.isEmpty ? checkpoint.checkpointId : checkpoint.shortCommit)"
+    }
+
     public func refreshCheckpoints() async {
         await workspace.refreshCheckpoints()
     }

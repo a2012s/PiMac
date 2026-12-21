@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 import uuid
@@ -62,6 +63,16 @@ PLAN_MODE_PREFIX = (
     "不要执行任何写操作或安装命令；等我确认后再开始实施。用户需求如下：\n"
 )
 
+#: 同一 turn 内追加指令（steer）时的 Plan 模式前缀。
+#:
+#: 为什么 steer 也要带前缀：Plan 模式的约束原本只挂在首轮 prompt 上，turn 已经开始
+#: 后用户再用 steer 补一句「顺便把那个文件改了」，agent 收到的是纯文本指令，
+#: 于是绕过了「只出计划」的护栏。这里用一段不带「用户需求如下」的短前缀重新声明边界，
+#: 既不改变 steer 的追加语义，也不让约束在 turn 中途失效。
+PLAN_MODE_STEER_PREFIX = (
+    "[计划模式] 仍在计划模式：只更新计划、不要改文件或执行写操作，等我确认后再实施。补充说明：\n"
+)
+
 #: 用户消息来源。服务端只认这几种，其余一律归为 unknown（避免客户端塞任意字符串）。
 MESSAGE_ORIGINS = ("mac", "pwa", "cli", "api", "unknown")
 ORIGIN_LABELS = {
@@ -113,6 +124,7 @@ class ProjectRuntime:
         secrets: SecretStore | None = None,
         clock: Callable[[], float] = time.time,
         checkpoint_hook: Callable[[str, str, str], None] | None = None,
+        plan_mode_persist: Callable[[str, bool], None] | None = None,
     ) -> None:
         self.project = project
         self.settings = settings
@@ -123,6 +135,8 @@ class ProjectRuntime:
         self._secrets_store = secrets
         self._clock = clock
         self._checkpoint_hook = checkpoint_hook
+        #: Plan 模式开关的落盘回调 ``(project_id, enabled)``；由 Engine 装配。
+        self._plan_mode_persist = plan_mode_persist
 
         self._lock = threading.RLock()
         self._process: PiProcess | None = None
@@ -462,15 +476,23 @@ class ProjectRuntime:
             if self.turn is None:
                 raise PimacError(ErrorCode.AGENT_BUSY, "当前没有进行中的 turn，无法 steer。")
             turn_id = self.turn.turn_id
+            plan_mode = self.plan_mode
         prepared = prepare_images(images)
-        request_id = self.rpc.fire(build_steer(text, prepared["images"] or None))
+        payload_text = f"{PLAN_MODE_STEER_PREFIX}{text}" if plan_mode else text
+        request_id = self.rpc.fire(build_steer(payload_text, prepared["images"] or None))
         self._audit.record(
             actor="agent",
             action="pi.steer",
             argv=["steer"],
             project=self.project_id,
             result="ok",
-            detail={"turnId": turn_id, "requestId": request_id, "chars": len(text), "origin": source},
+            detail={
+                "turnId": turn_id,
+                "requestId": request_id,
+                "chars": len(text),
+                "origin": source,
+                "planMode": plan_mode,
+            },
         )
         # steer 不新开 turn，没有自己的 messageId；用 requestId 作为这条用户消息的标识，
         # 各端按 origin 决定是本地已回显还是补一条。
@@ -574,10 +596,20 @@ class ProjectRuntime:
         }
 
     def set_plan_mode(self, enabled: bool) -> dict[str, Any]:
-        """任务级 Plan 模式开关：只影响后续 prompt 的前置约束，不改 pi 配置。"""
+        """任务级 Plan 模式开关：只影响后续 prompt / steer 的前置约束，不改 pi 配置。
+
+        开关本身落盘（见 Engine 的 plan_mode 持久化）：Plan 模式是「别动我的文件」这道
+        安全阀，重启 PiCore 或切走再切回来时静默复位成可写状态，用户会以为还在计划模式，
+        实际下一句就直接改了工作树。模型与思考等级不在这里管——那是 pi 自己的会话配置。
+        """
         self._require_writable()
         with self._lock:
             self.plan_mode = bool(enabled)
+            persist = self._plan_mode_persist
+        if persist is not None:
+            with contextlib.suppress(Exception):
+                # 落盘失败不回滚内存状态：本轮仍然按用户刚点的来，只是重启后不保留。
+                persist(self.project_id, self.plan_mode)
         # 只在 pi 已启动时广播状态：纯开关操作不该把 pi 拉起来
         if self.started:
             self._publish_state()
@@ -1259,6 +1291,8 @@ class Supervisor:
         publish: Callable[[dict[str, Any]], None],
         secrets: SecretStore | None = None,
         clock: Callable[[], float] = time.time,
+        plan_mode_seed: Callable[[str], bool] | None = None,
+        plan_mode_persist: Callable[[str, bool], None] | None = None,
     ) -> None:
         self.settings = settings
         self.audit = audit
@@ -1269,6 +1303,9 @@ class Supervisor:
         self._clock = clock
         self._lock = threading.RLock()
         self._runtimes: dict[str, ProjectRuntime] = {}
+        #: 新建 runtime 时读取该项目的 Plan 模式初值（Engine 从 state.json 读）
+        self._plan_mode_seed = plan_mode_seed
+        self._plan_mode_persist = plan_mode_persist
         #: 每轮 prompt 开始前的检查点钩子 ``(project_id, turn_id, label)``；
         #: 由 Engine 装配（workspace 在 supervisor 之后创建）。
         self.checkpoint_hook: Callable[[str, str, str], None] | None = None
@@ -1298,7 +1335,11 @@ class Supervisor:
                     secrets=self.secrets,
                     clock=self._clock,
                     checkpoint_hook=self.checkpoint_hook,
+                    plan_mode_persist=self._plan_mode_persist,
                 )
+                if self._plan_mode_seed is not None:
+                    with contextlib.suppress(Exception):
+                        runtime.plan_mode = bool(self._plan_mode_seed(project.project_id))
                 self._runtimes[project.project_id] = runtime
             return runtime
 

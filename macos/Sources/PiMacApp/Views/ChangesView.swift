@@ -9,6 +9,8 @@ struct ChangesView: View {
     @State private var commitMessage = ""
     @State private var revertTarget: String?
     @State private var restoreTarget: CheckpointRecord?
+    /// 待确认删除的检查点（删 ref 不可撤销，必须二次确认）。
+    @State private var deleteCheckpointTarget: CheckpointRecord?
 
     var body: some View {
         HSplitView {
@@ -147,6 +149,22 @@ struct ChangesView: View {
             Text("工作树会回到「\(checkpoint.label ?? checkpoint.checkpointId)」时的状态（未跟踪文件保留）。当前未提交改动会丢失。")
         }
         .alert(
+            "删除检查点？",
+            isPresented: Binding(
+                get: { deleteCheckpointTarget != nil },
+                set: { if !$0 { deleteCheckpointTarget = nil } }
+            ),
+            presenting: deleteCheckpointTarget
+        ) { checkpoint in
+            Button("删除", role: .destructive) {
+                deleteCheckpointTarget = nil
+                Task { await model.deleteCheckpoint(checkpoint) }
+            }
+            Button("取消", role: .cancel) { deleteCheckpointTarget = nil }
+        } message: { checkpoint in
+            Text("「\(checkpoint.label ?? checkpoint.checkpointId)」这个回退点会被移除，之后无法再回到它。工作树与提交历史不受影响。")
+        }
+        .alert(
             "工作区有未提交改动",
             isPresented: Binding(
                 get: { model.workspace.restoreConflict != nil },
@@ -236,7 +254,7 @@ struct ChangesView: View {
             .padding(.vertical, 6)
 
             if model.workspace.checkpoints.isEmpty {
-                Text("每轮对话开始前会自动打一份工作树快照，可一键回退。")
+                Text("工作树有未提交改动时，每轮对话开始前会自动打一份快照，可一键回退或删除。")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 12)
@@ -258,6 +276,16 @@ struct ChangesView: View {
                                     restoreTarget = checkpoint
                                 }
                                 .controlSize(.mini)
+                                .disabled(model.workspace.isChangesActionBusy || model.serverMode == "readonly")
+                                Button {
+                                    deleteCheckpointTarget = checkpoint
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.borderless)
+                                .controlSize(.mini)
+                                .help("删除这个检查点")
                                 .disabled(model.workspace.isChangesActionBusy || model.serverMode == "readonly")
                             }
                             .padding(.horizontal, 12)

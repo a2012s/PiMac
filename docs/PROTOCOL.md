@@ -65,7 +65,7 @@ Token 校验顺序（`picore/picore/api/auth.py` `_resolve`）：
 | GET | `/git/changes`、`/git/diff`、`/git/worktrees` | token | `http.py` / `294` / `303` |
 | POST | `/git/worktrees`、`/git/worktrees/remove` | token | 新建工作树会同时登记为新项目 + 独立 pi 进程（`http.py`） |
 | POST | `/git/stage`、`/git/commit`、`/git/revert` | token | 暂存 / 提交 / 还原单文件（`http.py`） |
-| GET | `/checkpoints`、POST `/checkpoints/restore` | token | 轮次检查点列表与回退（`http.py`） |
+| GET | `/checkpoints`、POST `/checkpoints/restore`、DELETE `/checkpoints/{checkpoint_id}` | token | 轮次检查点列表 / 回退 / 删除（`http.py`） |
 | GET | `/inbox` | token | 跨会话待处理汇总（待确认 / 崩溃 / 运行中）（`http.py`） |
 | GET | `/permissions` | token | `http.py` |
 | POST | `/permissions/{permission_id}/answer` | token | `http.py` |
@@ -230,12 +230,20 @@ pi 的 assistant 消息自带 `usage`（`input` / `output` / `cacheRead` / `cach
 
 ### 3.1.2 Plan 模式、检查点与崩溃收尾
 
-- **任务级 Plan 模式**：`set_plan_mode{projectId, enabled}` 只改 runtime 内存开关（`supervisor.py` `set_plan_mode`），
+- **任务级 Plan 模式**：`set_plan_mode{projectId, enabled}` 改 runtime 开关（`supervisor.py` `set_plan_mode`）并**落盘**到
+  `state.json` 的 `settings.planMode`（`{projectId: bool}`，按项目区分；重启 PiCore 后新建 runtime 时用它初始化），
   `session.state` 回带 `planMode`。开启后，`prompt` 真正发给 pi 的文本前置一段只读约束前缀（`PLAN_MODE_PREFIX`），
-  但广播给客户端的 `message.user.text` 仍是用户原始输入，不会把前缀展示出来。`steer` 不追加前缀。
+  `steer` 追加的是短前缀 `PLAN_MODE_STEER_PREFIX`（同样声明「只更新计划、不要改文件」，但不带「用户需求如下」），
+  避免 turn 中途追加的指令绕过计划模式。两条路径下广播给客户端的 `message.user.text` 都仍是用户原始输入，不会把前缀展示出来。
+  模型与思考等级不在 PiCore 侧持久化，以 pi 的 `get_state` 回读值为准。
 - **轮次检查点**：每轮 `prompt` 开始前，PiCore 用临时 `GIT_INDEX_FILE` 在 `refs/pimac/checkpoints/<turnId>` 下打一个快照
   （不改工作区、不动 HEAD），成功后广播 `event{event:"checkpoint.created", turnId, payload:{checkpointId, commit, label, ...}}`。
   `GET /api/checkpoints` 列出快照；`POST /api/checkpoints/restore` 用 `git checkout <commit> -- .` 加删除快照中不存在的已跟踪文件完成回退。
+  `DELETE /api/checkpoints/{checkpoint_id}?projectId=...` 只删 `refs/pimac/checkpoints/<id>` 这个 ref（不动对象、不碰工作区与 HEAD），
+  返回 `{projectId, checkpointId, deleted: true}`（只删自身 ref，不带 `removed` 数量）；ref 不存在时 `404 NOT_FOUND`，只读模式 `409 READ_ONLY_MODE`。
+  保留策略：工作树干净（`git status --porcelain` 为空）时**不打点**（tree 与上一轮相同的 commit 纯冗余）；
+  打点后按 `CHECKPOINT_KEEP_RECENT`（最近 20 个）与 `CHECKPOINT_KEEP_DAYS`（最近 7 天每天留最新一个）自动 prune，
+  避免每轮一个 ref 让对象永不被 `git gc` 回收。prune 失败只记日志，不影响当轮对话。
   回退是破坏性操作：`body.force=false`（默认）且工作区不干净时返回 `409 GIT_WORKTREE_DIRTY`，
   `details` 带 `checkpointId` / `count` / `paths`，客户端需二次确认后再带 `force=true` 重发。
 - **崩溃收尾与显式重启**：pi 子进程在一轮中途退出时，`supervisor._handle_exit` 会清空 `turn` / 待确认工具、`rpc.fail_all`、关闭权限卡，

@@ -613,6 +613,16 @@ def create_http_router(engine) -> APIRouter:
             actor=context.device_kind or "mac",
         )
 
+    @router.delete("/checkpoints/{checkpoint_id}")
+    def checkpoint_delete(
+        checkpoint_id: str,
+        projectId: str,
+        context: AuthContext = Depends(auth),
+    ) -> dict[str, Any]:
+        """删除单个检查点 ref：用户手动清理旧快照的入口（历史无此能力，只能等仓库膨胀）。"""
+        require_writable(context)
+        return engine.workspace.checkpoint_delete(projectId, checkpoint_id, actor=context.device_kind or "mac")
+
     # ---- 跨会话收件箱 ---------------------------------------------------
     @router.post("/runtimes/restart")
     def restart_runtime(body: RuntimeRestartBody, context: AuthContext = Depends(auth)) -> dict[str, Any]:

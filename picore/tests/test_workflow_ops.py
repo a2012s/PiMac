@@ -10,8 +10,10 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from conftest import messages_of, run_git
+from conftest import TOKEN, messages_of, run_git
+from picore.api.http import create_app
 from picore.app import Engine
+from picore.config import Settings
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -126,6 +128,103 @@ def test_plan_mode_prefixes_prompt_but_not_broadcast(
     raw = json.dumps(runtime.get_messages(), ensure_ascii=False)
     assert "[计划模式]" in raw
     assert runtime.set_plan_mode(False) == {"planMode": False}
+
+
+def test_plan_mode_survives_restart(
+    engine: Engine,
+    env: dict[str, Path],
+) -> None:
+    """Plan 模式开关落盘：重启（新建 Engine）后仍生效。
+
+    回归背景：plan_mode 原来只是 Runtime 实例字段，重启 PiCore 或切项目再切回来就
+    静默复位成可写状态——用户以为还在计划模式，下一句 prompt 直接改了工作树。
+    """
+    project, runtime = _register(engine, env["project"])
+    assert runtime.set_plan_mode(True) == {"planMode": True}
+
+    stored = json.loads((env["base"] / "state.json").read_text(encoding="utf-8"))
+    assert stored["settings"]["planMode"] == {project.project_id: True}
+
+    # 模拟重启：同一 base_dir 新建一个 Engine，重新登记同一路径
+    from picore.config import Settings
+
+    restarted = Engine(Settings.from_env())
+    try:
+        _project, fresh = _register(restarted, env["project"])
+        assert fresh.plan_mode is True
+        assert fresh.state_snapshot()["planMode"] is True
+        # 项目之间互不串味
+        assert restarted.stored_plan_mode("some-other-project") is False
+    finally:
+        restarted.stop()
+
+
+def test_plan_mode_steer_carries_prefix(
+    engine: Engine,
+    events: list[dict],
+    env: dict[str, Path],
+    wait_until,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """steer 也必须带 Plan 模式前缀，否则 turn 中途追加的指令会绕过「只出计划」。"""
+    monkeypatch.setenv("FAKE_PI_NO_UI", "1")
+    # 拉长 turn，保证 steer 一定落在 busy 期间
+    monkeypatch.setenv("FAKE_PI_DELTA_COUNT", "200")
+    monkeypatch.setenv("FAKE_PI_DELTA_DELAY", "0.01")
+    _project, runtime = _register(engine, env["project"])
+    runtime.set_plan_mode(True)
+
+    turn_id = runtime.prompt("重构登录模块")
+    assert wait_until(lambda: runtime.turn is not None)
+
+    sent: list[dict] = []
+    original_fire = runtime.rpc.fire
+
+    def spy(payload):
+        sent.append(payload)
+        return original_fire(payload)
+
+    monkeypatch.setattr(runtime.rpc, "fire", spy)
+
+    runtime.steer("顺便把 README 也改了")
+    assert wait_until(lambda: any(e.get("type") == "turn.ended" and e.get("turnId") == turn_id for e in events))
+
+    steers = [payload for payload in sent if payload.get("type") == "steer"]
+    assert steers, sent
+    assert steers[-1]["message"].startswith("[计划模式]")
+    assert "顺便把 README 也改了" in steers[-1]["message"]
+    # 广播给各端的仍是用户原话，前缀只出现在发给 pi 的载荷里
+    assert messages_of(events, "message.user")[-1]["text"] == "顺便把 README 也改了"
+
+
+def test_plan_mode_off_steer_has_no_prefix(
+    engine: Engine,
+    events: list[dict],
+    env: dict[str, Path],
+    wait_until,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FAKE_PI_NO_UI", "1")
+    monkeypatch.setenv("FAKE_PI_DELTA_COUNT", "200")
+    monkeypatch.setenv("FAKE_PI_DELTA_DELAY", "0.01")
+    _project, runtime = _register(engine, env["project"])
+
+    turn_id = runtime.prompt("随便看看")
+    assert wait_until(lambda: runtime.turn is not None)
+
+    sent: list[dict] = []
+    original_fire = runtime.rpc.fire
+
+    def spy(payload):
+        sent.append(payload)
+        return original_fire(payload)
+
+    monkeypatch.setattr(runtime.rpc, "fire", spy)
+
+    runtime.steer("再加一行日志")
+    assert wait_until(lambda: any(e.get("type") == "turn.ended" and e.get("turnId") == turn_id for e in events))
+    steers = [payload for payload in sent if payload.get("type") == "steer"]
+    assert steers and steers[-1]["message"] == "再加一行日志"
 
 
 # ---------------------------------------------------------------------------
@@ -591,3 +690,130 @@ def test_late_exit_from_previous_process_is_ignored(
     # 同一代（当前进程）的真退出仍要按崩溃处理，别把保护写成「永不崩溃」
     runtime._handle_exit(1, generation=runtime._generation)  # noqa: SLF001
     assert runtime.state == "crashed"
+
+
+# ---------------------------------------------------------------------------
+# 检查点保留策略：干净跳过 / 保留窗口 / 手动删除
+# ---------------------------------------------------------------------------
+def test_checkpoint_skipped_when_worktree_clean(
+    engine: Engine,
+    events: list[dict],
+    env: dict[str, Path],
+) -> None:
+    """工作树干净时不打点：那种 commit 的 tree 与上一轮相同，纯冗余。"""
+    project_path = env["project"]
+    _init_repo(project_path)
+    project, _runtime = _register(engine, project_path)
+    events.clear()
+
+    engine._checkpoint_for_turn(project.project_id, "turn-clean", "干净轮次")  # noqa: SLF001
+
+    assert [e for e in messages_of(events, "event") if e.get("event") == "checkpoint.created"] == []
+    assert engine.workspace.checkpoint_list(project.project_id)["checkpoints"] == []
+
+    # 有改动（含未跟踪文件）必须照常打点
+    (project_path / "README.md").write_text("dirty\n", encoding="utf-8")
+    (project_path / "untracked.txt").write_text("u\n", encoding="utf-8")
+    engine._checkpoint_for_turn(project.project_id, "turn-dirty", "脏轮次")  # noqa: SLF001
+    ids = [item["checkpointId"] for item in engine.workspace.checkpoint_list(project.project_id)["checkpoints"]]
+    assert "turn-dirty" in ids
+    assert any(e.get("event") == "checkpoint.created" for e in messages_of(events, "event"))
+
+
+def test_checkpoint_prune_applies_retention_window(engine: Engine, env: dict[str, Path]) -> None:
+    """prune 只保留「最近 N 个 + 每日一个」，且不动工作树与分支历史。"""
+    project_path = env["project"]
+    _init_repo(project_path)
+    project, _runtime = _register(engine, project_path)
+    project_id = project.project_id
+
+    for index in range(6):
+        (project_path / "README.md").write_text(f"v{index}\n", encoding="utf-8")
+        assert engine.workspace.checkpoint_create(project_id, f"cp-{index}", f"第{index}轮")
+    all_ids = {item["checkpointId"] for item in engine.workspace.checkpoint_list(project_id)["checkpoints"]}
+    assert all_ids == {f"cp-{i}" for i in range(6)}
+
+    result = engine.workspace.checkpoint_prune(project_id, keep=2, keep_days=0)
+
+    assert result["kept"] == 2
+    assert len(result["removed"]) == 4
+    remaining = {item["checkpointId"] for item in engine.workspace.checkpoint_list(project_id)["checkpoints"]}
+    assert len(remaining) == 2
+    assert remaining.isdisjoint(result["removed"])
+    assert remaining | set(result["removed"]) == all_ids
+    # 工作树内容与 git 历史不受影响
+    assert (project_path / "README.md").read_text(encoding="utf-8") == "v5\n"
+    assert _git(project_path, "log", "--oneline").count("\n") == 1
+
+    # 同一天只保留最新一个：keep=1 时还剩「最近 1 个 + 当日 1 个」= 2 个
+    assert engine.workspace.checkpoint_prune(project_id, keep=1, keep_days=7)["kept"] == 2
+
+
+def test_checkpoint_prune_non_git_project_is_noop(engine: Engine, env: dict[str, Path]) -> None:
+    project, _runtime = _register(engine, env["project"])
+    assert engine.workspace.checkpoint_prune(project.project_id) == {
+        "projectId": project.project_id,
+        "removed": [],
+        "kept": 0,
+    }
+
+
+def test_checkpoint_delete_api(
+    engine: Engine,
+    client: TestClient,
+    auth_headers: dict[str, str],
+    env: dict[str, Path],
+) -> None:
+    """用户可手动删除旧检查点（历史只有 list/restore，仓库只能单向膨胀）。"""
+    project_path = env["project"]
+    _init_repo(project_path)
+    project, _runtime = _register(engine, project_path)
+    project_id = project.project_id
+    (project_path / "README.md").write_text("v1\n", encoding="utf-8")
+    engine.workspace.checkpoint_create(project_id, "cp-del", "待删")
+
+    response = client.delete("/api/checkpoints/cp-del", params={"projectId": project_id}, headers=auth_headers)
+    assert response.status_code == 200, response.text
+    assert response.json()["deleted"] is True
+    assert engine.workspace.checkpoint_list(project_id)["checkpoints"] == []
+
+    # 再删一次 → 404（不是静默成功，避免 UI 误以为删掉了别的东西）
+    again = client.delete("/api/checkpoints/cp-del", params={"projectId": project_id}, headers=auth_headers)
+    assert again.status_code == 404
+
+    # 非法 ID 直接 400
+    bad = client.delete("/api/checkpoints/bad id!", params={"projectId": project_id}, headers=auth_headers)
+    assert bad.status_code in {400, 404, 422}
+
+
+def test_checkpoint_delete_rejected_in_readonly_mode(
+    engine: Engine,
+    env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """只读模式下删除检查点必须被服务端拒绝。
+
+    DELETE 是这一批里唯一新增的「破坏 ref」入口，漏掉写闸门就是手机端
+    一条请求能把所有回退点删干净，因此单独锁一条。
+    """
+    project_path = env["project"]
+    _init_repo(project_path)
+    project, _runtime = _register(engine, project_path)
+    (project_path / "README.md").write_text("v1\n", encoding="utf-8")
+    engine.workspace.checkpoint_create(project.project_id, "cp-ro", "只读")
+
+    monkeypatch.setenv("PI_WEB_TOKEN", "off")
+    readonly_engine = Engine(Settings.from_env())
+    with TestClient(
+        create_app(readonly_engine, manage_lifecycle=False), client=("127.0.0.1", 51234)
+    ) as client:
+        response = client.delete(
+            "/api/checkpoints/cp-ro",
+            params={"projectId": project.project_id},
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        )
+
+    assert response.status_code == 403, response.text
+    assert response.json()["error"]["code"] == "READ_ONLY_MODE"
+    # 请求被拒绝，ref 仍在
+    assert engine.workspace.checkpoint_list(project.project_id)["checkpoints"]

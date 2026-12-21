@@ -13,6 +13,7 @@ import { clearConnection, saveConnection, type Connection } from '../lib/connect
 import { SeqLedger } from '../lib/ledger';
 import {
   ApiError,
+  deleteCheckpoint as deleteCheckpointRequest,
   fetchCheckpoints,
   fetchFilePreview,
   fetchFiles,
@@ -1467,6 +1468,24 @@ export class AppModel {
 
   dismissRestoreConflict(): void {
     this.patch({ restoreConflict: null });
+  }
+
+  /**
+   * 删除单个检查点。
+   *
+   * 只删服务端的 ref（`update-ref -d`），不动工作树、索引与分支历史；删除后重拉
+   * 列表，避免界面留着一条已经点不动的「幽灵快照」。
+   */
+  async deleteCheckpoint(checkpointId: string): Promise<boolean> {
+    const connection = this.state.connection;
+    const projectId = this.state.activeProjectId;
+    if (!connection || !projectId) return false;
+    const ok = await this.runChangesAction('删除检查点', async () => {
+      await deleteCheckpointRequest(connection, projectId, checkpointId);
+      await this.loadCheckpoints();
+    });
+    if (ok) this.toast('info', '已删除该检查点');
+    return ok;
   }
 
   // ---- 并行工作树（手机端补齐）-----------------------------------------

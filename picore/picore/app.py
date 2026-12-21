@@ -13,7 +13,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 from .api.ws import ConnectionManager
 from .audit import AuditLog
@@ -107,6 +107,8 @@ class Engine:
             permissions=self.permissions,
             publish=self.connections.broadcast,
             secrets=self.secrets,
+            plan_mode_seed=self.stored_plan_mode,
+            plan_mode_persist=self._remember_plan_mode,
         )
         self.workspace = WorkspaceService(
             self.audit,
@@ -201,8 +203,46 @@ class Engine:
                 ids.append(runtime.session_id)
         return ids
 
+    # ---- Plan 模式持久化（state.json → settings.planMode）----------------
+    def stored_plan_mode(self, project_id: str) -> bool:
+        """读某项目上次落盘的 Plan 模式开关（缺省 False）。
+
+        存在 ``state.json`` 的 ``settings.planMode`` 字典里，键是 projectId。
+        刻意不做成全局布尔：用户常在 A 项目开计划模式、在 B 项目直接干活，
+        一个全局开关会让另一侧莫名被拦。
+        """
+        with self.state.locked():
+            settings = self.state.data.get("settings")
+            settings = settings if isinstance(settings, Mapping) else {}
+            modes = settings.get("planMode")
+            modes = modes if isinstance(modes, Mapping) else {}
+            return bool(modes.get(project_id, False))
+
+    def _remember_plan_mode(self, project_id: str, enabled: bool) -> None:
+        """把 Plan 模式写回 state.json（原子替换 + .bak，见 StateStore.save）。"""
+
+        def mutate(data: dict[str, Any]) -> None:
+            settings = data.setdefault("settings", {})
+            if not isinstance(settings, dict):
+                settings = {}
+                data["settings"] = settings
+            modes = settings.setdefault("planMode", {})
+            if not isinstance(modes, dict):
+                modes = {}
+                settings["planMode"] = modes
+            modes[project_id] = bool(enabled)
+
+        self.state.update(mutate)
+
     def _checkpoint_for_turn(self, project_id: str, turn_id: str, label: str) -> None:
-        """每轮 prompt 前打工作树检查点；非 git 仓库静默跳过。"""
+        """每轮 prompt 前打工作树检查点；非 git 仓库静默跳过。
+
+        两个保留性约束（历史上缺失会导致仓库单调膨胀）：
+        - 工作树干净（``status --porcelain`` 为空）时**不打点**：那种 commit 的 tree
+          与上一轮完全相同，只有 commit ID 不同，纯冗余；
+        - 打完点按 ``CHECKPOINT_KEEP_RECENT`` / ``CHECKPOINT_KEEP_DAYS`` 清理旧 ref，
+          否则每轮一个 ref 会让对应对象永不被 ``git gc`` 回收。
+        """
         runtime = self.supervisor.find(project_id)
         if runtime is None:
             return
@@ -210,6 +250,9 @@ class Engine:
             project = self.workspace.get(project_id)
         except PimacError:
             project = self.workspace.register(runtime.project.path)
+        if not self.workspace.worktree_has_changes(project.project_id):
+            logger.debug("checkpoint: worktree clean, skip project=%s turn=%s", project_id, turn_id)
+            return
         result = self.workspace.checkpoint_create(project.project_id, turn_id, label or "")
         if result:
             self.supervisor.publish(
@@ -221,6 +264,11 @@ class Engine:
                     "payload": result,
                 }
             )
+            try:
+                self.workspace.checkpoint_prune(project.project_id, actor="picore")
+            except PimacError:
+                # 清理失败不能影响这一轮对话本身。
+                logger.warning("checkpoint: prune failed project=%s", project_id, exc_info=True)
 
     def _on_permission_close(self, request: PermissionRequest, reason: str) -> None:
         # 关闭/超时同样只广播 ui.resolved 终态；不得再发 ui.request。

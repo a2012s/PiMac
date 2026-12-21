@@ -49,19 +49,30 @@
 - **Web 检查点回退入口**：`web/src/lib/http.ts` 新增 `fetchCheckpoints` / `restoreCheckpoint`，`model.ts` 新增 `checkpoints` 状态与 `restoreToCheckpoint` / `confirmRestoreOverwrite` / `dismissRestoreConflict`，`FilesScreen` 新增「检查点」页签（回退二次确认 + 冲突弹层）。
 - **Web 并行工作树入口**：`fetchWorktrees` / `fetchWorktreeAdd` / `fetchWorktreeRemove` + `loadWorktrees` / `addWorktree` / `removeWorktree`，「工作树」页签支持新建（分支必填、路径可选）与移除（二次确认）。至此 GAP-3 两端齐平。
 - **协议**：错误帧新增可选 `replyTo`（`picore/api/ws.py` 的 `_send_error` 在 `PimacError` 与 `INTERNAL_ERROR` 两处均回填 `requestId`），`docs/PROTOCOL.md` §3.3 同步说明，用于客户端按请求回滚乐观更新。
+- **检查点保留策略与手动删除（收口第二批）**：检查点此前只建不删——每轮一个 `refs/pimac/checkpoints/<turnId>`，ref 可达导致对象永不被 `git gc` 回收，且工作树干净时也照打（tree 相同、只有 commit ID 不同的纯冗余）。现在 `workspace.worktree_has_changes()` 让干净轮次直接跳过打点，打完点按 `CHECKPOINT_KEEP_RECENT`（20）+ `CHECKPOINT_KEEP_DAYS`（7 天每天一个）自动 prune（prune 失败只记日志、不影响当轮）；新增 `DELETE /api/checkpoints/{checkpoint_id}?projectId=...`（只 `update-ref -d` 自身 ref，不动工作树与 HEAD；不存在 404、非法 ID 400、只读模式 403），Web「检查点」页签与 macOS「变更」页签各补删除按钮 + 二次确认。
+- **Plan 模式持久化（GAP-5 收口）**：`state.json` 新增 `settings.planMode`（`{projectId: bool}`，按项目区分），`Engine.stored_plan_mode()` / `_remember_plan_mode()` 负责读写；`Supervisor` 新建 runtime 时用 seed 初始化 `plan_mode`，`set_plan_mode` 落盘后广播。重启 PiCore 或切项目回来不再退回默认值。模型与思考等级仍以 pi 的 `get_state` 回读为准。
+- **`steer` 补齐计划模式前缀（GAP-2 部分收口）**：新增 `PLAN_MODE_STEER_PREFIX`，plan 模式开启时给追加指令前置一段「只更新计划、不要改文件」的短约束（不带 `PLAN_MODE_PREFIX` 的「用户需求如下」）；广播给客户端的 `message.user.text` 仍是用户原话。`steer` 的 `detail` 新增 `planMode`，客户端可据此提示。
+
+### 修复（收口第二批）
+
+- **检查点无上限**：见上条「检查点保留策略」，旧仓库里已堆积的 ref 可用 `DELETE` 或下一次打点后的自动 prune 收掉。
+- **`.workbuddy-ai/` 入 `.gitignore`**：本地协作工具残留目录不再出现在 `git status`，也避免它把检查点脏判定搅成「永远有未跟踪文件」。
 
 ### 测试
 
 - 新增 `web/tests/checkpoints-worktrees.test.ts`（15 例：http 契约含 `force` 与路径归一、`describeRestoreConflict` 三档兜底、409 → 待确认 → `force` 重试、取消不再发请求、页签惰性加载与切页签清冲突）。
 - 新增 `web/tests/model.crash-notify.test.ts`（7 例：崩溃通知去重、`planModeRollbackTarget` 按 `replyTo` 回滚）。
-- 新增 `macos/Tests/PiMacKitTests/WorkspaceCheckpointConflictTests.swift`（4 例：409 落冲突、确认后带 `force` 重试并清冲突、清冲突不重发、切换项目清冲突）。
-- `picore/tests/test_workflow_ops.py` 新增 9 例：`commit paths` 收窄与判空、worktree 路径越界与合法路径、检查点脏工作区拒绝、未跟踪文件不算脏、主动 stop 不广播假崩溃、旧代际退出回调被丢弃、inbox `counts` 口径、重启审计 actor。
-- 当前基线：picore `387 passed / 4 skipped`，macOS `Executed 97 tests, 0 failures`，Web `167 passed (13 files)`，`npm run build` 成功。
+- 新增 `web/tests/model.actions.test.ts`（31 例：暂存/提交/还原/删检查点/工作树/会话/文件浏览/配对的动作层请求形态与失败文案、未连接短路、非 git 仓库专门文案）。
+- 新增 Web UI 层测试 8 个文件：`App.shell.test.tsx`、`ChatView.test.tsx`、`ConnectScreen.test.tsx`、`FilesScreen.tabs.test.tsx`、`FilesScreen.checkpoints.test.tsx`、`SessionDrawer.test.tsx`、`main.bootstrap.test.tsx`、`markdown.inline.test.tsx`——此前 `App.tsx` / `FilesScreen.tsx` / `ChatView.tsx` / `SessionDrawer.tsx` / `ConnectScreen.tsx` / `main.tsx` 行覆盖全为 0.00%，P1-1 的二次确认弹窗即便 DOM 断裂门禁也全绿。
+- 新增 `macos/Tests/PiMacKitTests/WorkspaceCheckpointConflictTests.swift`（6 例：409 落冲突、确认后带 `force` 重试并清冲突、清冲突不重发、切换项目清冲突、删除走 `DELETE` 且带 `projectId`、删除失败不清列表）。
+- `picore/tests/test_workflow_ops.py` 新增 21 例：`commit paths` 收窄与判空、worktree 路径越界与合法路径、检查点脏工作区拒绝、未跟踪文件不算脏、主动 stop 不广播假崩溃、旧代际退出回调被丢弃、inbox `counts` 口径、重启审计 actor、干净工作树跳过打点、保留窗口 prune、非 git 项目 prune noop、`DELETE` 接口 404/400、只读模式拒绝删除、Plan 模式落盘与重启后保持、`steer` 前缀有无两态。
+- 当前基线：picore `395 passed / 4 skipped`，macOS `Executed 99 tests, 0 failures`，Web `360 passed (22 files)`，`npm run build` 成功，全部 src 行覆盖 77.87%（0.4.3 前为 68.61%）。
 
 ### 已知未闭环
 
-- **GAP-2**：Plan 模式仍是 prompt 文本约束，非 pi 原生模式；`steer` 不带前缀。
-- **GAP-5**：Plan 模式 / 模型 / 思考等级不持久化，新会话回到默认值。
+- **GAP-2（剩设计缺口）**：Plan 模式仍是 prompt 文本约束，不是 pi 原生只读模式；`steer` 前缀已补。
+- **GAP-5（剩余）**：模型与思考等级不在 PiCore 侧持久化，重启后以 pi `get_state` 回读为准；Plan 模式已持久化。
+- **检查点回退的未跟踪文件边界**：检查点恢复不删除快照外的未跟踪文件（它们不算脏、也不进快照），回退后这类文件会留在原地。
 
 ## [0.4.2] - 2026-12-21
 

@@ -26,3 +26,6 @@ temp/
 
 # PWA 静态产物：由 deploy/sync_pwa.sh 从 web/dist 同步生成，不入库
 picore/picore/static/
+
+# 本机 AI 协作工具的记忆目录（WorkBuddy 等本地进程写入，属本机产物，不入库）
+.workbuddy-ai/

@@ -15,12 +15,19 @@ final class WorkspaceCheckpointConflictTests: XCTestCase {
     private final class StubURLProtocol: URLProtocol {
         nonisolated(unsafe) static var handler: ((URLRequest, Data) -> (Int, String))?
 
+        /// 记录收到的 DELETE 请求（"方法 + 路径 + query"），用来断言删除走对了路由与参数。
+        nonisolated(unsafe) static var deleteRequests: [String] = []
+
         override class func canInit(with request: URLRequest) -> Bool { true }
         override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
         override func startLoading() {
             let body = Self.bodyData(of: request)
             RestoreRecorder.shared.record(path: request.url?.path ?? "", body: body)
+            if request.httpMethod == "DELETE" {
+                let url = request.url
+                Self.deleteRequests.append("\(url?.path ?? "")?\(url?.query ?? "")")
+            }
             let (status, payload) = Self.handler?(request, body) ?? (500, "{}")
             let response = HTTPURLResponse(
                 url: request.url!,
@@ -82,6 +89,7 @@ final class WorkspaceCheckpointConflictTests: XCTestCase {
 
     private func makeStore() async -> WorkspaceStore {
         RestoreRecorder.shared.reset()
+        StubURLProtocol.deleteRequests = []
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [StubURLProtocol.self]
         let client = PiCoreHTTPClient(
@@ -97,6 +105,8 @@ final class WorkspaceCheckpointConflictTests: XCTestCase {
                 return (200, #"{"files":[]}"#)
             case "/api/checkpoints":
                 return (200, #"{"projectId":"proj-a","checkpoints":[]}"#)
+            case "/api/checkpoints/ck-1" where request.httpMethod == "DELETE":
+                return (200, #"{"projectId":"proj-a","checkpointId":"ck-1","deleted":true}"#)
             case "/api/checkpoints/restore":
                 // 不带 force 一律 409，带 force 才放行：与服务端 checkpoint_restore 一致。
                 let forced = String(decoding: body, as: UTF8.self).contains("\"force\":true")
@@ -164,6 +174,45 @@ final class WorkspaceCheckpointConflictTests: XCTestCase {
 
         XCTAssertNil(store.restoreConflict)
         XCTAssertEqual(RestoreRecorder.shared.bodies.count, 1, "取消不该触发第二次回退")
+    }
+
+    func testDeleteCheckpointHitsDeleteRouteWithProjectId() async throws {
+        let store = await makeStore()
+
+        let deleted = await store.deleteCheckpoint(checkpoint())
+
+        XCTAssertTrue(deleted, "服务端 200 deleted=true 时应当返回成功")
+        XCTAssertNil(store.lastChangesError)
+        XCTAssertFalse(store.isChangesActionBusy, "结束时必须清掉 in-flight，否则后续动作全被挡住")
+        XCTAssertEqual(
+            StubURLProtocol.deleteRequests,
+            ["/api/checkpoints/ck-1?projectId=proj-a"],
+            "删除必须走 DELETE /api/checkpoints/{id} 并带上 projectId，否则服务端无法定位项目"
+        )
+        XCTAssertTrue(RestoreRecorder.shared.bodies.isEmpty, "删除不该触发任何 restore 请求")
+    }
+
+    func testDeleteCheckpointFailureReportsErrorWithoutClearingList() async throws {
+        let store = await makeStore()
+        StubURLProtocol.handler = { request, _ in
+            switch request.url?.path ?? "" {
+            case "/api/projects":
+                return (200, #"{"items":[{"projectId":"proj-a","name":"A","path":"/tmp/a"}]}"#)
+            case "/api/checkpoints":
+                return (200, #"{"projectId":"proj-a","checkpoints":[]}"#)
+            case "/api/checkpoints/ck-1":
+                return (500, #"{"error":{"code":"INTERNAL_ERROR","message":"删除检查点失败"}}"#)
+            default:
+                return (200, "{}")
+            }
+        }
+        await store.refreshProjects()
+
+        let deleted = await store.deleteCheckpoint(checkpoint())
+
+        XCTAssertFalse(deleted, "服务端报错时不能假装删成功")
+        XCTAssertNotNil(store.lastChangesError, "失败必须给出可见提示，否则用户点了没反应")
+        XCTAssertFalse(store.isChangesActionBusy)
     }
 
     func testSwitchingProjectDropsStaleConflict() async throws {
