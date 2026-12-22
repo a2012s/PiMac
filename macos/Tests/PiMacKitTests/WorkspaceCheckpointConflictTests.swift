@@ -18,6 +18,9 @@ final class WorkspaceCheckpointConflictTests: XCTestCase {
         /// 记录收到的 DELETE 请求（"方法 + 路径 + query"），用来断言删除走对了路由与参数。
         nonisolated(unsafe) static var deleteRequests: [String] = []
 
+        /// 回退成功时服务端报的未跟踪文件数量（nil 表示老服务端不带这个字段）。
+        nonisolated(unsafe) static var restoreUntrackedCount: Int?
+
         override class func canInit(with request: URLRequest) -> Bool { true }
         override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
@@ -90,6 +93,7 @@ final class WorkspaceCheckpointConflictTests: XCTestCase {
     private func makeStore() async -> WorkspaceStore {
         RestoreRecorder.shared.reset()
         StubURLProtocol.deleteRequests = []
+        StubURLProtocol.restoreUntrackedCount = nil
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [StubURLProtocol.self]
         let client = PiCoreHTTPClient(
@@ -111,7 +115,12 @@ final class WorkspaceCheckpointConflictTests: XCTestCase {
                 // 不带 force 一律 409，带 force 才放行：与服务端 checkpoint_restore 一致。
                 let forced = String(decoding: body, as: UTF8.self).contains("\"force\":true")
                 if forced {
-                    return (200, #"{"projectId":"proj-a","checkpointId":"ck-1","commit":"abc1234","removed":2}"#)
+                    // 未跟踪文件不进快照、回退也不删，服务端用 untrackedCount 报个数；
+                    // nil 时按老服务端处理（响应里不带这两个字段）。
+                    let untracked = StubURLProtocol.restoreUntrackedCount.map {
+                        #","untracked":["notes.md"],"untrackedCount":\#($0)"#
+                    } ?? ""
+                    return (200, #"{"projectId":"proj-a","checkpointId":"ck-1","commit":"abc1234","removed":2\#(untracked)}"#)
                 }
                 let json = #"""
                 {"error":{"code":"GIT_WORKTREE_DIRTY","message":"工作区有未提交改动","details":{"checkpointId":"ck-1","count":2,"paths":["Sources/a.swift","web/src/b.ts"]}}}
@@ -213,6 +222,28 @@ final class WorkspaceCheckpointConflictTests: XCTestCase {
         XCTAssertFalse(deleted, "服务端报错时不能假装删成功")
         XCTAssertNotNil(store.lastChangesError, "失败必须给出可见提示，否则用户点了没反应")
         XCTAssertFalse(store.isChangesActionBusy)
+    }
+
+    func testRestoreRecordsUntrackedCount() async throws {
+        let store = await makeStore()
+        StubURLProtocol.restoreUntrackedCount = 3
+
+        _ = await store.restoreCheckpoint(checkpoint())
+        _ = await store.confirmRestoreConflict()
+
+        // 快照外的未跟踪文件回退后仍在原地，界面必须如实报个数，
+        // 否则用户会以为工作树已被完整还原到快照那一刻。
+        XCTAssertEqual(store.lastRestoreUntrackedCount, 3)
+    }
+
+    func testRestoreWithoutUntrackedFieldFallsBackToZero() async throws {
+        let store = await makeStore()
+
+        _ = await store.restoreCheckpoint(checkpoint())
+        _ = await store.confirmRestoreConflict()
+
+        // 老服务端不带 untrackedCount 时不能把上一轮的数字留在界面上。
+        XCTAssertEqual(store.lastRestoreUntrackedCount, 0)
     }
 
     func testSwitchingProjectDropsStaleConflict() async throws {

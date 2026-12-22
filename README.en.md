@@ -114,10 +114,10 @@ cd web && PATH=/opt/homebrew/bin:$PATH node scripts/e2e-smoke.mjs
 
 Additional notes:
 
-- Run all three stacks: `bash scripts/check-all.sh`, which chains architecture rules (`check-arch.mjs --strict`) → protocol fixtures unchanged (`gen-protocol-fixtures.mjs --check`) → document references (`check-doc-refs.mjs --self-test`, covering 32 docs and 82 symbol references) → baseline never grows (`check-baseline-growth.mjs`) → duplicate-code report (`check-dup.mjs --report-only`) → semgrep security rules (ERROR level only; that step returns rc=1 when semgrep is not installed) → pytest → `swift build` + `swift test` → `tsc --noEmit` → `vitest run` → coverage baseline (`web/scripts/coverage-baseline.mjs`).
+- Run all three stacks: `bash scripts/check-all.sh`, which chains architecture rules (`check-arch.mjs --strict`) → protocol fixtures unchanged (`gen-protocol-fixtures.mjs --check`) → document references (`check-doc-refs.mjs --self-test`, covering 47 docs and 116 symbol references) → baseline never grows (`check-baseline-growth.mjs`) → duplicate-code report (`check-dup.mjs --report-only`) → semgrep security rules (ERROR level only; that step returns rc=1 when semgrep is not installed) → pytest → `swift build` + `swift test` → `tsc --noEmit` → `vitest run` → coverage baseline (`web/scripts/coverage-baseline.mjs`).
 - Package `PiMac.app`: `bash deploy/make_app_bundle.sh` (assembly + `plutil -lint` + ad-hoc signing, printing the absolute path at the end); details in §5.3.
 - Individual smoke scenarios: `node scripts/e2e-smoke.mjs --only pair` / `--only reconnect` / `--only readonly` / `--only rw`; the working directory defaults to `${TMPDIR}/pimac-web-e2e`, artifacts to `${WORK}/artifacts`.
-- Last measured run (2026-12-21): pytest `387 passed, 4 skipped`; `swift test` `Executed 97 tests, 0 failures`; `vitest run` `167 passed (13 files)`; `node scripts/check-arch.mjs --diff`, `check-baseline-growth.mjs`, `check-doc-refs.mjs`, `check-version.mjs`, `gen-protocol-fixtures.mjs --check` all green.
+- Last measured run (2026-12-22): pytest `428 passed, 4 skipped`; `swift test` `Executed 101 tests, 0 failures`; `vitest run` `373 passed (23 files)`; `node scripts/check-arch.mjs --diff`, `check-baseline-growth.mjs`, `check-doc-refs.mjs`, `check-version.mjs`, `gen-protocol-fixtures.mjs --check` all green.
 
 ---
 

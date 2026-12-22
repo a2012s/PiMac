@@ -194,18 +194,48 @@ Plan 模式的实现方式是把 `PLAN_MODE_PREFIX` 前置到发给 pi 的 promp
 | `picore/tests/test_workflow_ops.py` | +9 | 未跟踪文件不进快照且回退不删（`untracked` / `untrackedCount`）、`checkpoint.restored` 广播带 `untrackedCount`、Plan 违反上报 `plan.violation`、开轮前已脏不误报、Plan 关闭不校验、`sessionPrefs` 落盘 / 重放 / 未知模型跳过 |
 | `web/tests/model.frames.test.ts` | +2 | `plan.violation` 报出被改文件并重拉改动列表、只给数量时文案仍可读 |
 | `web/tests/model.actions.test.ts` | +3 | 检查点回退带未跟踪提示并重拉改动与列表、无残留时提示简短、409 落 `restoreConflict` 不弹 toast |
-| `macos/Tests/PiMacKitTests` | 0 | 走既有 `WorkspaceCheckpointConflictTests` 的 `restoreCheckpoint` 路径，`untrackedCount` 缺字段兜底为 0 |
+| `macos/Tests/PiMacKitTests/WorkspaceCheckpointConflictTests.swift` | +2 | 回退成功后 `lastRestoreUntrackedCount` 落服务端报数；老服务端不带 `untrackedCount` 时回落 0 |
 
 #### 0.7.3 本轮实测基线
 
 | 项目 | 命令 | 结果 |
 |---|---|---|
-| Python 核心 | `env -u BAILIAN_API_KEY .venv/bin/python -m pytest -o addopts="" -q` | 404 passed / 4 skipped |
-| macOS | `swift build`、`swift test` | 构建通过；Executed 99 tests, 0 failures |
+| Python 核心 | `env -u BAILIAN_API_KEY .venv/bin/python -m pytest -o addopts="" -q` | 428 passed / 4 skipped |
+| macOS | `swift build`、`swift test` | 构建通过；Executed 101 tests, 0 failures |
 | Web | `npx vitest run` | 373 passed（23 文件） |
 | Web 类型与构建 | `npx tsc --noEmit` | 通过 |
 | Web 覆盖率 | `vitest run --coverage` | 全部 src 语句 79.28% / 分支 81.54% / 函数 83.56% / 行 79.28% |
 | 门禁 | `bash scripts/check-all.sh` | 全部通过（含 self-test、文档引用 47 份 / 116 处符号、基线未增长、重复代码 113 文件、安全规则、版本、协议夹具、三端测试） |
+
+### 0.8 本轮处置（0.4.3 收口第四批）与逐条回应
+
+0.7 之后剩下的不是缺陷，而是「门禁本身漏掉的层」。本轮补的是**能被机器守住的地方**，而不是继续加功能：
+
+| 清单项 | 状态 | 落点 |
+|---|---|---|
+| 1. `PI_VERSION_UNSUPPORTED` 只有枚举、没有抛出点 | 已闭环 | 新增 `picore/picore/pi_version.py`：`probe_version` / `is_supported` / `ensure_supported`，`Supervisor.start()` 在 spawn **之前**过门禁；不支持则 503 + `last_error` + `action="pi.version.reject"` 审计 |
+| 2. schema 事件枚举与三端字面量之间没有约束 | 已闭环 | 新增 `scripts/check-event-coverage.mjs`（含 `--self-test`），比对 `bridge.schema.json` 的 `event` 枚举与 picore / web / macos 三端字面量，接入 `check-all.sh` |
+| 3. Web 覆盖率「只出基线、不判成败」 | 已闭环（改为相对回退即失败） | `web/scripts/coverage-baseline.mjs` 增 `--check` / `--update`，水位存 `web/coverage-baseline.json`，`check-all.sh` 计入 rc |
+| 4. 文档里的测试计数与实测脱节 | 已闭环 | `README.md` / `README.en.md` / `AGENTS.md` / `CHANGELOG.md` / 本报告统一为 pytest 428 / macOS 101 / web 373 |
+
+#### 0.8.1 为什么版本门禁要保守
+
+本仓对 pi 的所有假设（`get_state` 握手、`agent_settled` / `agent_end` 双认、`--mode rpc` 的事件形态）都是按 **0.74** 实测写下来的。换一个形态不同的 pi，故障不会报错，而是**表现成「对话永远 busy」**——那条 `agent_settled` 改名成 `agent_end` 的坑就是这么翻出来的。
+
+所以门禁写成：`>= 0.74` 且主版本 `<= 1` 才放行；**版本串解析不出就放行**（包装脚本、自编译版的版本串千奇百怪，凭一条正则解不出就拒绝启动，误伤面远大于收益，这类情况交给 `PI_NOT_FOUND` / `PI_SPAWN_FAILED` 报）。探测方式是把 `resolve_pi_argv()` 返回的 `--mode rpc` 段砍掉再跑 `--version`，否则真实 pi 会先按 rpc 模式起来。
+
+#### 0.8.2 为什么覆盖率不写死阈值
+
+istanbul 式硬阈值在这个仓里只会被顺手调低——它是「一个数字」，改了没有 diff 可看。改成把实测值存进 `web/coverage-baseline.json` 当水位，`--check` 只拦「相对上次基线明显回退」（整体 0.3 个百分点、单组件 1.0 个百分点），想抬高水位必须显式 `--update` 并让基线文件的 diff 进 review。整体与单组件容差分开，是因为几十行的组件改两行分支比例就跳一档，卡 0.3 会天天红。
+
+#### 0.8.3 本轮新增用例
+
+| 文件 | 数量 | 覆盖 |
+|---|---|---|
+| `picore/tests/test_pi_version.py` | +24 | 版本串解析（含 `fake-pi 1.0.0 (...)` 前缀形态、`v2.3.4-beta.1`、解析不出）、支持面边界（0.73 拒 / 0.74 放 / 1.x 放 / 2.x 拒）、`executable_prefix` 砍掉 `--mode rpc`、探测失败放行、`Supervisor.start()` 真的在 spawn 前拦住（`spawn_count == 0`、`last_error` 落码、审计有记录）、支持版本正常启动并回填 `pi_version` |
+| `macos/Tests/PiMacKitTests/WorkspaceCheckpointConflictTests.swift` | +2 | 见 0.7.2（本批一并提交） |
+
+---
 
 ---
 

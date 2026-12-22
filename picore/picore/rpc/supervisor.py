@@ -17,6 +17,7 @@ from ..audit import AuditLog
 from ..config import SERVER_VERSION, Settings
 from ..errors import ErrorCode, PimacError
 from ..permissions import PermissionCenter, PermissionRequest
+from ..pi_version import ensure_supported
 from ..providers import KIND_SECRET, TIER_STANDARD, is_injectable, resolve
 from ..secrets import SecretStore
 from ..share import create_gist
@@ -166,6 +167,8 @@ class ProjectRuntime:
         # pi 当前模型与上下文窗口：来自 get_state，用于把 usage 换算成「占上下文多少 %」
         self.model_id: str = ""
         self.context_window: int = 0
+        # 版本门禁的结果（`<pi> --version` 首行）。None = 没探到/还没起过进程。
+        self.pi_version: str | None = None
 
     # ---- 基本信息 -------------------------------------------------------
     @property
@@ -248,6 +251,24 @@ class ProjectRuntime:
                 return
             self.state = STATE_STARTING
             argv = self.settings.resolve_pi_argv()
+            # 版本门禁：本仓对 pi 的假设（get_state 握手、agent_settled / agent_end 双认、
+            # --mode rpc 事件形态）都是按 0.74 写的，先确认版本在支持面内再 spawn，
+            # 否则不同形态的 pi 会把故障表现成"对话永远 busy"，比直接报错更难查。
+            try:
+                self.pi_version = ensure_supported(argv)
+            except PimacError as exc:
+                self.state = STATE_CRASHED
+                self.last_error = exc.code.value
+                self._audit.record(
+                    actor="picore",
+                    action="pi.version.reject",
+                    argv=argv,
+                    result="error",
+                    project=self.project_id,
+                    error=exc.code.value,
+                    detail={"version": exc.details.get("version"), "requirement": exc.details.get("requirement")},
+                )
+                raise
             injected = self.injected_secrets()
             self._generation += 1
             generation = self._generation

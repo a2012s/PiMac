@@ -79,7 +79,19 @@
 
 - `picore/tests/test_workflow_ops.py` 新增 9 例：未跟踪文件不进快照且回退不删（`untracked` / `untrackedCount` 断言）、`checkpoint.restored` 广播带 `untrackedCount`、Plan 模式本轮改动文件上报 `plan.violation`、开轮前已脏的文件不误报、Plan 模式关闭时不校验、`settings.sessionPrefs` 落盘、重启后重放、未知模型跳过重放。
 - `web/tests/model.frames.test.ts` 新增 2 例：`plan.violation` 报出被改文件并重拉改动列表、只给数量时也有可读文案；`model.actions.test.ts` 新增「检查点回退」3 例（带未跟踪提示并重拉、无残留时提示简短、409 落 `restoreConflict` 不弹 toast）。
-- 当前基线：picore `404 passed / 4 skipped`，macOS `Executed 99 tests, 0 failures`，Web `373 passed (23 files)`，`npm run build` 成功，全部 src 语句 79.28% / 分支 81.54% / 函数 83.56% / 行 79.28%。
+- `macos/Tests/PiMacKitTests/WorkspaceCheckpointConflictTests.swift` 新增 2 例：回退成功后 `lastRestoreUntrackedCount` 落服务端报数、老服务端不带 `untrackedCount` 时回落 0。
+- 当前基线：picore `428 passed / 4 skipped`，macOS `Executed 101 tests, 0 failures`，Web `373 passed (23 files)`，`npm run build` 成功，全部 src 语句 79.28% / 分支 81.54% / 函数 83.56% / 行 79.28%。
+
+### 新增（收口第四批）
+
+- **pi 版本门禁（`PI_VERSION_UNSUPPORTED` 落地）**：新增 `picore/picore/pi_version.py`。`Supervisor.start()` 在 spawn 之前把 `resolve_pi_argv()` 的可执行前缀接 `--version` 探一次版本，要求 `>= 0.74` 且主版本 `<= 1`，否则抛 `PI_VERSION_UNSUPPORTED`（503，`details` 带 `version` / `requirement`）、置 `last_error`、记一条 `action="pi.version.reject"` 审计。此前这个错误码只有枚举没有抛出点，版本不匹配时的表现是「对话永远 busy」而不是明确报错。版本串解析不出时放行（包装脚本 / 自编译版很常见），交给 `PI_NOT_FOUND` / `PI_SPAWN_FAILED` 报。
+- **协议事件名 ↔ 三端实现校验**：新增 `scripts/check-event-coverage.mjs`（含 `--self-test`），读 `protocol/bridge.schema.json` 的 `event` 枚举，比对 picore / web / macOS 三端的字面量，并把 `agent_end` / `message_start` / `message_end` / `session_created` / `session_switched` 这类服务端内部别名、`agent_ready`（fake_pi 就绪信号，picore 折成 `pi.ready` 广播）登记为例外；`CLIENT_REQUIRED` 里的 9 个事件要求两端都接。接入 `scripts/check-all.sh`。
+- **Web 覆盖率加入判定**：`web/scripts/coverage-baseline.mjs` 增 `--check` / `--update`，水位落 `web/coverage-baseline.json`（整体 + `PermissionCard` / `Composer` 两个重点组件，四口径）。`--check` 只拦相对基线的明显回退（整体容差 0.3 个百分点、单组件 1.0），明显升高则提示 `--update`；`check-all.sh` 在覆盖率摘要存在时把该判定计入 rc。不写 istanbul 硬阈值：写死一个数字只会被顺手调低，改动没有 diff 可 review。
+
+### 测试（收口第四批）
+
+- `picore/tests/test_pi_version.py` 新增 24 例：版本串解析（`0.74` / `0.74.1` / `fake-pi 1.0.0 (pi --mode rpc emulator)` / `v2.3.4-beta.1` / 解析不出）、支持面边界（0.73 拒、0.74 放、1.x 放、2.x 拒）、`executable_prefix` 砍掉 `--mode rpc`、`probe_version` 读 fake_pi 输出、探测失败放行、`Supervisor.start()` 在 spawn 前拦住（`spawn_count == 0`、`last_error` 落码、审计有 `pi.version.reject`）、支持版本正常启动并回填 `pi_version`。
+- 计数更新：`README.md` / `README.en.md` / `AGENTS.md` / 本文件统一为 pytest `428 passed / 4 skipped`、macOS `Executed 101 tests, 0 failures`、Web `373 passed (23 files)`。
 
 ### 已知未闭环
 

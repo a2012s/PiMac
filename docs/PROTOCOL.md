@@ -370,7 +370,7 @@ pending ──answer──▶ answered
 | 错误码 | HTTP | 语义 / 触发点 |
 |---|---|---|
 | `PI_NOT_FOUND` | 503 | `PI_BIN` 不可执行 |
-| `PI_VERSION_UNSUPPORTED` | 503 | pi 主版本不在支持范围 |
+| `PI_VERSION_UNSUPPORTED` | 503 | `pi --version` 首行解析出的版本超出支持面（要求 `>= 0.74` 且主版本 `<= 1`），在 spawn 之前由 `pi_version.ensure_supported` 抛出，`details` 带 `version` / `requirement`，并记一条 `action="pi.version.reject"` 审计；版本串解析不出时放行（交给 `PI_NOT_FOUND` / `PI_SPAWN_FAILED`） |
 | `PI_SPAWN_FAILED` | 503 | 20s 内未就绪（`picore/picore/rpc/process.py`） |
 | `PI_CRASHED` | 502 | 子进程异常退出 |
 | `RPC_PARSE_ERROR` | 502 | pi 输出非 JSON 行；或 WS 收到非 JSON 对象 |

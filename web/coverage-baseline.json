@@ -1,0 +1,23 @@
+{
+  "generatedAt": "2026-12-22",
+  "total": {
+    "statements": 79.28,
+    "branches": 81.54,
+    "functions": 83.56,
+    "lines": 79.28
+  },
+  "focus": {
+    "src/components/PermissionCard.tsx": {
+      "statements": 100,
+      "branches": 93.1,
+      "functions": 95,
+      "lines": 100
+    },
+    "src/components/Composer.tsx": {
+      "statements": 100,
+      "branches": 93.65,
+      "functions": 100,
+      "lines": 100
+    }
+  }
+}
