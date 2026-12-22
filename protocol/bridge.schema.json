@@ -1632,6 +1632,9 @@
             "pi.ready",
             "pi.exit",
             "checkpoint.created",
+            "checkpoint.deleted",
+            "checkpoint.restored",
+            "plan.violation",
             "ui.unsupported",
             "unknown"
           ]

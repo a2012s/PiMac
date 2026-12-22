@@ -68,11 +68,23 @@
 - `picore/tests/test_workflow_ops.py` 新增 21 例：`commit paths` 收窄与判空、worktree 路径越界与合法路径、检查点脏工作区拒绝、未跟踪文件不算脏、主动 stop 不广播假崩溃、旧代际退出回调被丢弃、inbox `counts` 口径、重启审计 actor、干净工作树跳过打点、保留窗口 prune、非 git 项目 prune noop、`DELETE` 接口 404/400、只读模式拒绝删除、Plan 模式落盘与重启后保持、`steer` 前缀有无两态。
 - 当前基线：picore `395 passed / 4 skipped`，macOS `Executed 99 tests, 0 failures`，Web `360 passed (22 files)`，`npm run build` 成功，全部 src 行覆盖 77.87%（0.4.3 前为 68.61%）。
 
+### 新增（收口第三批）
+
+- **模型与思考等级持久化（GAP-5 收口）**：`state.json` 新增 `settings.sessionPrefs`（`{projectId: {provider, modelId, thinkingLevel}}`），`Engine.stored_session_prefs()` / `_remember_session_prefs()` 负责读写；`Supervisor` 新建 runtime 时 seed，`set_model` / `set_thinking_level` 成功后落盘。重启 PiCore 或重新登记项目后，模型与思考等级不再退回默认值；未知模型名在重放时跳过并记审计，不阻塞启动。本次会话内仍以 pi 的 `get_state` 回读值为准。
+- **Plan 模式事后校验（GAP-2 收口）**：Plan 模式在 pi 侧只是 prompt 文本前缀，模型仍可能「嘴上答应、手上照改」。新增 `workspace.worktree_change_paths()`（解析 `git status --porcelain`，rename 取箭头后新路径，非 git 返回空集），`supervisor` 在 `prompt` 进 Plan 分支时记下开轮基线，`_finish_turn` 出锁后做差集：有新增路径就广播 `event{event:"plan.violation", payload:{count, paths}}` 并记一条 `action="plan.violation"` 审计。基线里已有的脏文件不算本轮违规；探测回调失败只跳过校验，不影响当轮。
+- **检查点回退的未跟踪文件边界（已知问题补提示）**：`checkpoint_restore` 返回值与 `checkpoint.restored` 广播新增 `untrackedCount`（路径不外发、最多 20 条只在 HTTP 返回里），macOS `WorkspaceStore.lastRestoreUntrackedCount` 与 Web `restoreToCheckpoint` 据此提示「另有 N 个未跟踪文件仍在工作区（回退不会删除它们）」，不再让用户以为工作树被完整还原。
+- **协议**：`protocol/bridge.schema.json` 的 `event` 枚举补 `checkpoint.deleted` / `checkpoint.restored` / `plan.violation` 三项（此前服务端会发、schema 未收录）；`docs/PROTOCOL.md` 同步说明 Plan 事后校验、`plan.violation` 载荷与 `settings.sessionPrefs` 重放规则。
+
+### 测试（收口第三批）
+
+- `picore/tests/test_workflow_ops.py` 新增 9 例：未跟踪文件不进快照且回退不删（`untracked` / `untrackedCount` 断言）、`checkpoint.restored` 广播带 `untrackedCount`、Plan 模式本轮改动文件上报 `plan.violation`、开轮前已脏的文件不误报、Plan 模式关闭时不校验、`settings.sessionPrefs` 落盘、重启后重放、未知模型跳过重放。
+- `web/tests/model.frames.test.ts` 新增 2 例：`plan.violation` 报出被改文件并重拉改动列表、只给数量时也有可读文案；`model.actions.test.ts` 新增「检查点回退」3 例（带未跟踪提示并重拉、无残留时提示简短、409 落 `restoreConflict` 不弹 toast）。
+- 当前基线：picore `404 passed / 4 skipped`，macOS `Executed 99 tests, 0 failures`，Web `373 passed (23 files)`，`npm run build` 成功，全部 src 语句 79.28% / 分支 81.54% / 函数 83.56% / 行 79.28%。
+
 ### 已知未闭环
 
-- **GAP-2（剩设计缺口）**：Plan 模式仍是 prompt 文本约束，不是 pi 原生只读模式；`steer` 前缀已补。
-- **GAP-5（剩余）**：模型与思考等级不在 PiCore 侧持久化，重启后以 pi `get_state` 回读为准；Plan 模式已持久化。
-- **检查点回退的未跟踪文件边界**：检查点恢复不删除快照外的未跟踪文件（它们不算脏、也不进快照），回退后这类文件会留在原地。
+- **GAP-2（剩设计缺口）**：Plan 模式仍是 prompt 文本约束，pi 侧没有原生只读模式；`steer` 前缀与事后校验已补，能做到「改了必报」，但做不到「改了必拒」。
+- **发布动作**：仓库至今未打过 tag，0.4.3 的改动全部并在这一个未发布版本段里；打 tag 与版本自增按发布流程另行处理。
 
 ## [0.4.2] - 2026-12-21
 

@@ -775,6 +775,38 @@ export class AppModel {
       }
       return;
     }
+    if (frame.event === 'checkpoint.created' || frame.event === 'checkpoint.deleted') {
+      // 检查点集合变了：另一台设备（Mac/手机）打点或删除之后，本端列表必须跟上，
+      // 否则会留一条点开即 404 的幽灵快照。
+      if (frame.projectId && frame.projectId !== this.state.activeProjectId) return;
+      void this.loadCheckpoints();
+      return;
+    }
+    if (frame.event === 'checkpoint.restored') {
+      // 回退改写的是工作树本体：改动列表、检查点列表都要重拉。本端发起的回退自己在
+      // runChangesAction 里已经刷过，这里只补刷新、不重复弹提示。
+      if (frame.projectId && frame.projectId !== this.state.activeProjectId) return;
+      const local = this.state.changesAction === '恢复检查点';
+      void this.refreshAfterExternalRestore(local);
+      return;
+    }
+    if (frame.event === 'plan.violation') {
+      // Plan 模式只是 prompt 前缀，模型想改照样能改：轮次结束后服务端会拿工作树
+      // 与开轮基线做差集，有增量就在这里如实报出来，别让用户以为工作树没被动过。
+      if (frame.projectId && frame.projectId !== this.state.activeProjectId) return;
+      const count = typeof payload.count === 'number' ? payload.count : 0;
+      const paths = Array.isArray(payload.paths) ? payload.paths.map((item) => String(item)) : [];
+      const sample = paths.slice(0, 3).join('、');
+      const suffix = paths.length > 3 ? ` 等 ${count} 个文件` : '';
+      this.toast(
+        'error',
+        sample
+          ? `计划模式本轮改动了工作树：${sample}${suffix}。回退可用上一轮检查点。`
+          : `计划模式本轮改动了 ${count} 个文件。回退可用上一轮检查点。`,
+      );
+      void this.loadChanges();
+      return;
+    }
     if (frame.event === 'ui.unsupported') {
       this.toast('error', '服务端不支持这种交互类型，已忽略一条扩展请求。');
       return;
@@ -1438,9 +1470,11 @@ export class AppModel {
     const connection = this.state.connection;
     const projectId = this.state.activeProjectId;
     if (!connection || !projectId) return false;
+    let leftover = 0;
     const ok = await this.runChangesAction('恢复检查点', async () => {
       try {
-        await restoreCheckpoint(connection, projectId, checkpointId, force);
+        const restored = await restoreCheckpoint(connection, projectId, checkpointId, force);
+        leftover = restored.untrackedCount ?? 0;
       } catch (error) {
         if (!force && error instanceof ApiError && error.code === 'GIT_WORKTREE_DIRTY') {
           this.patch({ restoreConflict: describeRestoreConflict(checkpointId, error.details) });
@@ -1453,7 +1487,16 @@ export class AppModel {
       this.patch({ changes });
       await this.loadCheckpoints();
     });
-    if (ok && !this.state.restoreConflict) this.toast('info', '已恢复到该检查点');
+    if (ok && !this.state.restoreConflict) {
+      // 未跟踪文件不在检查点里，回退不会删它们：不说清楚，用户会以为工作树已经
+      // 完全回到那一刻，回头提交时把这些残留文件一并带了进去。
+      this.toast(
+        'info',
+        leftover > 0
+          ? `已恢复到该检查点，另有 ${leftover} 个未跟踪文件仍在工作区（回退不会删除它们）`
+          : '已恢复到该检查点',
+      );
+    }
     return ok;
   }
 
@@ -1486,6 +1529,29 @@ export class AppModel {
     });
     if (ok) this.toast('info', '已删除该检查点');
     return ok;
+  }
+
+  /**
+   * 其他设备回退了工作树之后，把本端界面拉到真实状态。
+   *
+   * `local` 为真表示这轮回退是本端发起的（`runChangesAction` 已经刷过改动与列表），
+   * 这里只做幂等补刷，避免同一次回退弹两遍提示。
+   */
+  private async refreshAfterExternalRestore(local: boolean): Promise<void> {
+    const connection = this.state.connection;
+    const projectId = this.state.activeProjectId;
+    if (!connection || !projectId) return;
+    try {
+      const [changes] = await Promise.all([
+        fetchGitChanges(connection, projectId),
+        this.loadCheckpoints(),
+      ]);
+      this.patch({ changes, diff: null, diffPath: '', restoreConflict: null });
+    } catch (error) {
+      this.toast('error', `刷新改动失败：${describeError(error)}`);
+      return;
+    }
+    if (!local) this.toast('info', '工作树已被其他设备回退到检查点，已刷新改动列表。');
   }
 
   // ---- 并行工作树（手机端补齐）-----------------------------------------

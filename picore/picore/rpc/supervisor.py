@@ -125,6 +125,9 @@ class ProjectRuntime:
         clock: Callable[[], float] = time.time,
         checkpoint_hook: Callable[[str, str, str], None] | None = None,
         plan_mode_persist: Callable[[str, bool], None] | None = None,
+        session_prefs_seed: Callable[[str], Mapping[str, Any]] | None = None,
+        session_prefs_persist: Callable[[str, Mapping[str, Any]], None] | None = None,
+        plan_guard: Callable[[str], Mapping[str, Any] | None] | None = None,
     ) -> None:
         self.project = project
         self.settings = settings
@@ -137,6 +140,11 @@ class ProjectRuntime:
         self._checkpoint_hook = checkpoint_hook
         #: Plan 模式开关的落盘回调 ``(project_id, enabled)``；由 Engine 装配。
         self._plan_mode_persist = plan_mode_persist
+        #: 模型与思考等级的落盘 / 重放回调；由 Engine 装配（见 _replay_session_prefs）。
+        self._session_prefs_seed = session_prefs_seed
+        self._session_prefs_persist = session_prefs_persist
+        #: 工作树改动探测 ``(project_id) -> {count, paths} | None``；Plan 模式事后校验用。
+        self._plan_guard = plan_guard
 
         self._lock = threading.RLock()
         self._process: PiProcess | None = None
@@ -153,6 +161,8 @@ class ProjectRuntime:
         self._generation = 0
         # 任务级 Plan 模式开关（只出计划、不改文件），由 set_plan_mode 切换。
         self.plan_mode = False
+        # Plan 模式本轮开始前的工作树改动基线（None 表示本轮没在 Plan 模式下跑 prompt）。
+        self._plan_baseline: set[str] | None = None
         # pi 当前模型与上下文窗口：来自 get_state，用于把 usage 换算成「占上下文多少 %」
         self.model_id: str = ""
         self.context_window: int = 0
@@ -285,12 +295,24 @@ class ProjectRuntime:
         # 这是 pi 自己 footer 的口径。取不到就留空，不影响主流程。
         try:
             state = self._rpc.request({"type": "get_state"}, timeout=min(3.0, self.settings.spawn_timeout))
-            model = (state.get("data") or {}).get("model") or {}
+            handshake = state.get("data") or {}
+            model = handshake.get("model") or {}
             self.model_id = str(model.get("id") or "")
             self.context_window = int(model.get("contextWindow") or 0)
+            current_provider = str(model.get("provider") or "")
+            current_thinking = str(handshake.get("thinkingLevel") or "")
         except (PimacError, AttributeError, TypeError, ValueError):
             self.model_id = ""
             self.context_window = 0
+            current_provider = ""
+            current_thinking = ""
+        # 模型 / 思考等级是 pi 的会话配置，重启后它会退回默认值：把上次用户选的重放一遍，
+        # 否则「昨天选了 xhigh，今天一开就是 off」这种静默降级根本没人发现。
+        self._replay_session_prefs(
+            current_provider=current_provider,
+            current_model=self.model_id,
+            current_thinking=current_thinking,
+        )
         self._audit.record(
             actor="picore",
             action="pi.spawn",
@@ -413,6 +435,10 @@ class ProjectRuntime:
                 self._checkpoint_hook(self.project_id, turn.turn_id, first_line)
             except Exception:  # noqa: BLE001 - 检查点失败不影响主流程
                 pass
+        if plan_mode:
+            # Plan 模式基线：记下本轮开始前工作树已有的改动，turn 结束只上报「增量」，
+            # 免得把上一轮遗留的脏文件算到这一轮头上（那会天天误报）。
+            self._plan_baseline = self._plan_paths()
         payload_text = f"{PLAN_MODE_PREFIX}{text}" if plan_mode else text
         payload = build_prompt(payload_text, prepared["images"] or None)
         request_id = self.rpc.fire(payload)
@@ -615,6 +641,80 @@ class ProjectRuntime:
             self._publish_state()
         return {"planMode": self.plan_mode}
 
+    # ---- 模型 / 思考等级的跨重启保持 ------------------------------------
+    def _replay_session_prefs(
+        self,
+        *,
+        current_provider: str = "",
+        current_model: str = "",
+        current_thinking: str = "",
+    ) -> None:
+        """把上次落盘的模型 / 思考等级重新应用到刚起来的 pi。
+
+        pi 自己只在会话文件里记，进程重启后 CLI 会回到默认配置；PiCore 侧不记住
+        就是「昨天选的 xhigh，今天一开变 off」这种静默降级。这里只在启动握手后重放
+        一次，失败只记审计不抛错——配置没跟上不该让整个项目不可用。
+        """
+        seed = self._session_prefs_seed
+        rpc = self._rpc
+        if seed is None or rpc is None:
+            return
+        try:
+            prefs = seed(self.project_id)
+        except Exception:  # noqa: BLE001 - 读盘失败等同于「没有历史偏好」
+            return
+        if not isinstance(prefs, Mapping):
+            return
+        provider = str(prefs.get("provider") or "")
+        model_id = str(prefs.get("modelId") or "")
+        level = str(prefs.get("thinkingLevel") or "")
+        applied: dict[str, Any] = {}
+        if model_id and (model_id != current_model or (provider and provider != current_provider)):
+            try:
+                rpc.request(build_set_model(provider, model_id))
+                applied["modelId"] = model_id
+                self.model_id = model_id
+            except (PimacError, AttributeError, TypeError):
+                # provider 空或模型已下架：保持 pi 当前模型，不要因此启动失败
+                pass
+        if level and level != current_thinking:
+            try:
+                rpc.request(build_set_thinking_level(level))
+                applied["thinkingLevel"] = level
+            except (PimacError, AttributeError, TypeError):
+                pass
+        if applied:
+            applied["provider"] = provider
+            self._audit.record(
+                actor="picore",
+                action="pi.restore_prefs",
+                argv=["set_model", "set_thinking_level"],
+                project=self.project_id,
+                result="ok",
+                detail=applied,
+            )
+
+    def _remember_session_prefs(self, state: Mapping[str, Any] | None = None) -> None:
+        """把当前生效的模型 / 思考等级写进 state.json（失败静默）。"""
+        persist = self._session_prefs_persist
+        if persist is None:
+            return
+        snapshot: Mapping[str, Any] = state if isinstance(state, Mapping) else {}
+        if not snapshot:
+            try:
+                snapshot = self.state_snapshot()
+            except (PimacError, AttributeError, TypeError, ValueError):
+                return
+        prefs = {
+            "provider": str(snapshot.get("provider") or ""),
+            "modelId": str(snapshot.get("modelId") or ""),
+            "thinkingLevel": str(snapshot.get("thinkingLevel") or ""),
+        }
+        if not prefs["modelId"] and not prefs["thinkingLevel"]:
+            return
+        with contextlib.suppress(Exception):
+            persist(self.project_id, prefs)
+
     def _ensure_session_id(self) -> str:
         """会话 ID 可能尚未由 pi 事件回填，补齐一次。
 
@@ -687,7 +787,8 @@ class ProjectRuntime:
             result="ok",
             detail={"provider": provider, "modelId": model_id},
         )
-        self._publish_state()
+        state = self._publish_state()
+        self._remember_session_prefs(state)
         return response
 
     def cycle_model(self) -> dict[str, Any]:
@@ -707,7 +808,8 @@ class ProjectRuntime:
             result="ok",
             detail=detail,
         )
-        self._publish_state()
+        state = self._publish_state()
+        self._remember_session_prefs(state)
         return response
 
     def set_thinking_level(self, level: str) -> dict[str, Any]:
@@ -722,7 +824,8 @@ class ProjectRuntime:
             result="ok",
             detail={"level": level},
         )
-        self._publish_state()
+        state = self._publish_state()
+        self._remember_session_prefs(state)
         return response
 
     def cycle_thinking_level(self) -> dict[str, Any]:
@@ -739,7 +842,8 @@ class ProjectRuntime:
             result="ok",
             detail={"level": level},
         )
-        self._publish_state()
+        state = self._publish_state()
+        self._remember_session_prefs(state)
         return response
 
     def rename_session(self, name: str) -> dict[str, Any]:
@@ -1169,6 +1273,7 @@ class ProjectRuntime:
         # 先 flush（此时 pending 已空）并广播 turn.ended，随后 ticker 才广播那条
         # delta。客户端收到「已结束」后又收到流式增量，把 isStreaming 重新置真，
         # 界面永远停在「正在处理」，但服务端状态其实已是 ready。
+        plan_check: tuple[str, str] | None = None
         with self._lock:
             turn = self.turn
             self.turn = None
@@ -1188,6 +1293,59 @@ class ProjectRuntime:
                         "endedAt": self._clock(),
                     }
                 )
+                if self.plan_mode and _turn_status(reason) == "done":
+                    plan_check = (turn.turn_id, turn.message_id)
+        # 校验要跑 git，必须在锁外做（持锁时 git status 会把 ticker 也堵住）。
+        if plan_check is not None:
+            self._check_plan_violation(*plan_check)
+
+    def _plan_paths(self) -> set[str]:
+        """当前工作树改动路径集合（探测回调缺失或失败时给空集，绝不抛错）。"""
+        guard = self._plan_guard
+        if guard is None:
+            return set()
+        try:
+            found = guard(self.project_id)
+        except Exception:  # noqa: BLE001 - 校验失败不能反噬正常对话
+            return set()
+        if not isinstance(found, Mapping):
+            return set()
+        return {str(item) for item in found.get("paths") or []}
+
+    def _check_plan_violation(self, turn_id: str, message_id: str) -> None:
+        """Plan 模式的事后校验：说好「只出计划」，结束时就对一遍工作树。
+
+        pi 侧没有原生只读模式，``PLAN_MODE_PREFIX`` 只是 prompt 文本约束，模型想改
+        照样能改——所以这里补一道 PiCore 侧硬校验：只统计本轮**新增**的改动路径，
+        与基线做差集，命中就广播 ``plan.violation`` 并记审计。宁可让用户看到一次
+        「计划模式这轮改了 N 个文件」的告警，也不要让他以为工作树没被动过。
+        """
+        baseline = self._plan_baseline
+        self._plan_baseline = None
+        if baseline is None:
+            return
+        touched = sorted(self._plan_paths() - baseline)
+        if not touched:
+            return
+        payload = {"count": len(touched), "paths": touched[:10]}
+        self._publish(
+            {
+                "type": "event",
+                "event": "plan.violation",
+                "projectId": self.project_id,
+                "turnId": turn_id,
+                "messageId": message_id,
+                "payload": payload,
+            }
+        )
+        self._audit.record(
+            actor="picore",
+            action="plan.violation",
+            argv=["plan_mode"],
+            project=self.project_id,
+            result="error",
+            detail={"turnId": turn_id, **payload},
+        )
 
     def _open_permission(self, message: Mapping[str, Any]) -> None:
         normalized = event_utils.normalize_ui_request(message)
@@ -1293,6 +1451,8 @@ class Supervisor:
         clock: Callable[[], float] = time.time,
         plan_mode_seed: Callable[[str], bool] | None = None,
         plan_mode_persist: Callable[[str, bool], None] | None = None,
+        session_prefs_seed: Callable[[str], Mapping[str, Any]] | None = None,
+        session_prefs_persist: Callable[[str, Mapping[str, Any]], None] | None = None,
     ) -> None:
         self.settings = settings
         self.audit = audit
@@ -1306,9 +1466,15 @@ class Supervisor:
         #: 新建 runtime 时读取该项目的 Plan 模式初值（Engine 从 state.json 读）
         self._plan_mode_seed = plan_mode_seed
         self._plan_mode_persist = plan_mode_persist
+        #: 模型 / 思考等级的初值与落盘（Engine 从 state.json 读写）
+        self._session_prefs_seed = session_prefs_seed
+        self._session_prefs_persist = session_prefs_persist
         #: 每轮 prompt 开始前的检查点钩子 ``(project_id, turn_id, label)``；
         #: 由 Engine 装配（workspace 在 supervisor 之后创建）。
         self.checkpoint_hook: Callable[[str, str, str], None] | None = None
+        #: 工作树改动探测 ``(project_id) -> {count, paths}``；Plan 模式事后校验用。
+        #: 同样由 Engine 在 workspace 建好后装配。
+        self.plan_guard: Callable[[str], Mapping[str, Any] | None] | None = None
 
     def publish(self, message: dict[str, Any]) -> None:
         payload = dict(message)
@@ -1336,6 +1502,9 @@ class Supervisor:
                     clock=self._clock,
                     checkpoint_hook=self.checkpoint_hook,
                     plan_mode_persist=self._plan_mode_persist,
+                    session_prefs_seed=self._session_prefs_seed,
+                    session_prefs_persist=self._session_prefs_persist,
+                    plan_guard=self.plan_guard,
                 )
                 if self._plan_mode_seed is not None:
                     with contextlib.suppress(Exception):

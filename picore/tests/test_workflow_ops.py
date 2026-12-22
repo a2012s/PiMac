@@ -159,6 +159,91 @@ def test_plan_mode_survives_restart(
         restarted.stop()
 
 
+def test_plan_mode_violation_reported_when_turn_touches_files(
+    engine: Engine,
+    events: list[dict],
+    env: dict[str, Path],
+    wait_until,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """计划模式只是个 prompt 前缀，模型想改照样改——所以轮次结束要对一遍工作树。
+
+    回归背景：Plan 模式原先全靠 ``PLAN_MODE_PREFIX`` 这段文本约束，pi 侧没有原生
+    只读模式；模型「嘴上答应只出计划、手上照改」时，客户端什么都看不到，用户以为
+    工作树没被动过。
+    """
+    monkeypatch.setenv("FAKE_PI_NO_UI", "1")
+    monkeypatch.setenv("FAKE_PI_DELTA_COUNT", "200")
+    monkeypatch.setenv("FAKE_PI_DELTA_DELAY", "0.01")
+    project_path = env["project"]
+    _init_repo(project_path)
+    _project, runtime = _register(engine, project_path)
+    runtime.set_plan_mode(True)
+
+    turn_id = runtime.prompt("只出计划，别动文件")
+    assert wait_until(lambda: runtime.turn is not None)
+    # turn 进行中工作树冒出新文件，模拟模型没守住计划模式
+    (project_path / "sneaky.py").write_text("print(1)\n", encoding="utf-8")
+    assert wait_until(lambda: any(e.get("type") == "turn.ended" and e.get("turnId") == turn_id for e in events))
+
+    # 校验跑在锁外（要执行 git），turn.ended 广播之后才落地，等它一下。
+    assert wait_until(lambda: any(e.get("event") == "plan.violation" for e in messages_of(events, "event")))
+    violated = [e for e in messages_of(events, "event") if e.get("event") == "plan.violation"]
+    assert len(violated) == 1, messages_of(events, "event")
+    assert violated[0]["turnId"] == turn_id
+    payload = violated[0]["payload"]
+    assert payload["count"] == 1
+    assert payload["paths"] == ["sneaky.py"]
+
+
+def test_plan_mode_violation_ignores_preexisting_changes(
+    engine: Engine,
+    events: list[dict],
+    env: dict[str, Path],
+    wait_until,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """基线里已有的脏文件不算本轮违规，否则用户开着计划模式天天被误报。"""
+    monkeypatch.setenv("FAKE_PI_NO_UI", "1")
+    monkeypatch.setenv("FAKE_PI_DELTA_COUNT", "200")
+    monkeypatch.setenv("FAKE_PI_DELTA_DELAY", "0.01")
+    project_path = env["project"]
+    _init_repo(project_path)
+    _project, runtime = _register(engine, project_path)
+    (project_path / "leftover.md").write_text("上一轮留下的\n", encoding="utf-8")
+    runtime.set_plan_mode(True)
+
+    turn_id = runtime.prompt("只出计划")
+    assert wait_until(lambda: any(e.get("type") == "turn.ended" and e.get("turnId") == turn_id for e in events))
+    # 校验确实跑过（基线被消费），只是没算出增量
+    assert wait_until(lambda: runtime._plan_baseline is None)
+
+    assert not [e for e in messages_of(events, "event") if e.get("event") == "plan.violation"]
+
+
+def test_plan_mode_off_reports_no_violation(
+    engine: Engine,
+    events: list[dict],
+    env: dict[str, Path],
+    wait_until,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """没开计划模式时改文件是正常行为，不该报违规。"""
+    monkeypatch.setenv("FAKE_PI_NO_UI", "1")
+    monkeypatch.setenv("FAKE_PI_DELTA_COUNT", "200")
+    monkeypatch.setenv("FAKE_PI_DELTA_DELAY", "0.01")
+    project_path = env["project"]
+    _init_repo(project_path)
+    _project, runtime = _register(engine, project_path)
+
+    turn_id = runtime.prompt("把这个模块重写一下")
+    assert wait_until(lambda: runtime.turn is not None)
+    (project_path / "rewritten.py").write_text("print(2)\n", encoding="utf-8")
+    assert wait_until(lambda: any(e.get("type") == "turn.ended" and e.get("turnId") == turn_id for e in events))
+
+    assert not [e for e in messages_of(events, "event") if e.get("event") == "plan.violation"]
+
+
 def test_plan_mode_steer_carries_prefix(
     engine: Engine,
     events: list[dict],
@@ -635,6 +720,10 @@ def test_checkpoint_restore_ignores_untracked_files(
     assert (project_path / "README.md").read_text(encoding="utf-8") == "v1\n"
     # 未跟踪文件必须原样保留
     assert (project_path / "scratch" / "notes.md").exists()
+    # 而且要如实回给客户端：不报出来，用户会以为工作树已完全回到快照那一刻
+    body = response.json()
+    assert body["untrackedCount"] == 1
+    assert any("scratch" in path for path in body["untracked"])
 
 
 def test_stop_does_not_broadcast_fake_crash(
@@ -817,3 +906,183 @@ def test_checkpoint_delete_rejected_in_readonly_mode(
     assert response.json()["error"]["code"] == "READ_ONLY_MODE"
     # 请求被拒绝，ref 仍在
     assert engine.workspace.checkpoint_list(project.project_id)["checkpoints"]
+
+
+# ---------------------------------------------------------------------------
+# 检查点跨端同步：删除 / 回退必须广播
+# ---------------------------------------------------------------------------
+def test_checkpoint_delete_broadcasts_event(
+    engine: Engine,
+    client: TestClient,
+    auth_headers: dict[str, str],
+    events: list[dict],
+    env: dict[str, Path],
+) -> None:
+    """删除只走 HTTP 而不广播时，另一台设备的列表会留着点开即 404 的幽灵快照。"""
+    project_path = env["project"]
+    _init_repo(project_path)
+    project, _runtime = _register(engine, project_path)
+    project_id = project.project_id
+    (project_path / "README.md").write_text("v1\n", encoding="utf-8")
+    engine.workspace.checkpoint_create(project_id, "cp-sync", "跨端删除")
+
+    response = client.delete(
+        "/api/checkpoints/cp-sync",
+        params={"projectId": project_id},
+        headers=auth_headers,
+    )
+    assert response.status_code == 200, response.text
+
+    deleted = [e for e in messages_of(events, "event") if e.get("event") == "checkpoint.deleted"]
+    assert len(deleted) == 1
+    assert deleted[0]["projectId"] == project_id
+    assert deleted[0]["payload"] == {"checkpointId": "cp-sync"}
+
+
+def test_checkpoint_restore_broadcasts_event(
+    engine: Engine,
+    client: TestClient,
+    auth_headers: dict[str, str],
+    events: list[dict],
+    env: dict[str, Path],
+) -> None:
+    """回退改写的是工作树本体，其他设备必须收到事件才知道改动列表已失效。"""
+    project_path = env["project"]
+    _init_repo(project_path)
+    project, _runtime = _register(engine, project_path)
+    project_id = project.project_id
+    (project_path / "README.md").write_text("v1\n", encoding="utf-8")
+    engine.workspace.checkpoint_create(project_id, "cp-restore", "回退点")
+    (project_path / "README.md").write_text("v2\n", encoding="utf-8")
+
+    response = client.post(
+        "/api/checkpoints/restore",
+        json={"projectId": project_id, "checkpointId": "cp-restore", "force": True},
+        headers=auth_headers,
+    )
+    assert response.status_code == 200, response.text
+    assert (project_path / "README.md").read_text(encoding="utf-8") == "v1\n"
+
+    restored = [e for e in messages_of(events, "event") if e.get("event") == "checkpoint.restored"]
+    assert len(restored) == 1
+    assert restored[0]["projectId"] == project_id
+    payload = restored[0]["payload"]
+    assert payload["checkpointId"] == "cp-restore"
+    assert payload["commit"]
+    assert payload["removed"] == 0
+    # 未跟踪文件不随广播外发路径，但数量要带出去，否则别的端会显示成「完全干净」
+    assert payload["untrackedCount"] == 0
+
+
+def test_housekeeping_prunes_checkpoints_at_most_once_per_day(
+    engine: Engine,
+    env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """工作树长期干净的仓库永远走不到「打点后 prune」，靠每日 housekeeping 兜底。"""
+    from picore.app import CHECKPOINT_PRUNE_INTERVAL
+
+    project_path = env["project"]
+    _init_repo(project_path)
+    project, _runtime = _register(engine, project_path)
+    project_id = project.project_id
+    for index in range(25):
+        (project_path / "README.md").write_text(f"v{index}\n", encoding="utf-8")
+        assert engine.workspace.checkpoint_create(project_id, f"cp-{index}", f"第{index}轮")
+    assert len(engine.workspace.checkpoint_list(project_id)["checkpoints"]) == 25
+
+    calls: list[str] = []
+    original = engine.workspace.checkpoint_prune
+
+    def counting_prune(target: str, **kwargs: object) -> dict:
+        calls.append(target)
+        return original(target, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(engine.workspace, "checkpoint_prune", counting_prune)
+
+    engine._last_checkpoint_prune = float("-inf")  # noqa: SLF001
+    engine._housekeeping()  # noqa: SLF001
+    assert set(calls) == {project_id}
+    # 默认保留窗口（最近 20 个 + 最近 7 天每日一个）落地后不再单调膨胀。
+    # 同一天创建的 25 个会留下最近 20 个，外加窗口外的一个「当日代表」，故为 20~21。
+    assert 20 <= len(engine.workspace.checkpoint_list(project_id)["checkpoints"]) <= 21
+
+    before = len(calls)
+    engine._housekeeping()  # noqa: SLF001 - 同一天再跑一次必须被节流掉
+    assert len(calls) == before
+
+    engine._last_checkpoint_prune -= CHECKPOINT_PRUNE_INTERVAL  # noqa: SLF001
+    engine._housekeeping()  # noqa: SLF001
+    assert len(calls) >= before + 1
+
+
+# ---------------------------------------------------------------------------
+# 模型 / 思考等级跨重启保持（GAP-5）
+# ---------------------------------------------------------------------------
+def test_session_prefs_persist_to_state_json(
+    engine: Engine,
+    env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """选完模型与思考等级必须落 state.json，否则重启后无从重放。"""
+    monkeypatch.setenv("FAKE_PI_NO_UI", "1")
+    project, runtime = _register(engine, env["project"])
+
+    runtime.set_model("fake", "fake-model-2")
+    runtime.set_thinking_level("high")
+
+    assert engine.stored_session_prefs(project.project_id) == {
+        "provider": "fake",
+        "modelId": "fake-model-2",
+        "thinkingLevel": "high",
+    }
+    stored = json.loads((env["base"] / "state.json").read_text(encoding="utf-8"))
+    assert stored["settings"]["sessionPrefs"][project.project_id]["modelId"] == "fake-model-2"
+    # 未登记的项目不该串味
+    assert engine.stored_session_prefs("some-other-project") == {}
+
+
+def test_session_prefs_replayed_after_pi_restart(
+    engine: Engine,
+    env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """pi 重启会退回默认模型与 off：PiCore 必须把上次的选择重放回去。
+
+    回归背景：模型与思考等级只存在 pi 进程的会话状态里，进程一重启就是默认值，
+    用户看到的是「昨天调的 xhigh 今天变 off」这种静默降级。
+    """
+    monkeypatch.setenv("FAKE_PI_NO_UI", "1")
+    _project, runtime = _register(engine, env["project"])
+    runtime.set_model("fake", "fake-model-2")
+    runtime.set_thinking_level("high")
+    assert runtime.state_snapshot()["modelId"] == "fake-model-2"
+
+    runtime.stop()
+    runtime.start()
+
+    state = runtime.state_snapshot()
+    assert state["modelId"] == "fake-model-2"
+    assert state["thinkingLevel"] == "high"
+
+
+def test_session_prefs_replay_ignores_unknown_model(
+    engine: Engine,
+    env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """历史偏好里的模型已下架时只降级不掉链：启动照常，模型退回 pi 默认。"""
+    monkeypatch.setenv("FAKE_PI_NO_UI", "1")
+    project, runtime = _register(engine, env["project"])
+    engine._remember_session_prefs(  # noqa: SLF001 - 构造一份过期偏好
+        project.project_id,
+        {"provider": "fake", "modelId": "removed-model", "thinkingLevel": "high"},
+    )
+
+    runtime.stop()
+    runtime.start()
+
+    state = runtime.state_snapshot()
+    assert state["modelId"] == "fake-model"
+    # 思考等级与模型解耦，模型重放失败不该连带丢等级
+    assert state["thinkingLevel"] == "high"

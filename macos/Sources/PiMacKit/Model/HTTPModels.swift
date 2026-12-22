@@ -536,6 +536,9 @@ public struct CheckpointRestoreResult: Decodable, Sendable {
     public let checkpointId: String?
     public let commit: String?
     public let removed: Int?
+    /// 回退后仍留在原地的未跟踪文件（不在检查点里，回退不会删它们），最多 20 条。
+    public let untracked: [String]?
+    public let untrackedCount: Int?
     public let changes: GitChangesPayload?
 }
 

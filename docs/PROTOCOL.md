@@ -235,7 +235,13 @@ pi 的 assistant 消息自带 `usage`（`input` / `output` / `cacheRead` / `cach
   `session.state` 回带 `planMode`。开启后，`prompt` 真正发给 pi 的文本前置一段只读约束前缀（`PLAN_MODE_PREFIX`），
   `steer` 追加的是短前缀 `PLAN_MODE_STEER_PREFIX`（同样声明「只更新计划、不要改文件」，但不带「用户需求如下」），
   避免 turn 中途追加的指令绕过计划模式。两条路径下广播给客户端的 `message.user.text` 都仍是用户原始输入，不会把前缀展示出来。
-  模型与思考等级不在 PiCore 侧持久化，以 pi 的 `get_state` 回读值为准。
+  模型与思考等级由 PiCore 落盘到 `settings.sessionPrefs`（`{projectId: {provider, modelId, thinkingLevel}}`），
+  runtime 启动握手后重放给 pi，失败只记审计；本次会话内仍以 pi 的 `get_state` 回读值为准。
+  前缀只是文本约束，pi 侧没有原生只读模式，因此 PiCore 在每轮结束时补一道**事后校验**：
+  记住开轮前的工作树改动路径做基线，`turn.ended` 之后（锁外跑 `git status`）与新状态做差集，
+  有新增就广播 `event{event:"plan.violation", turnId, payload:{count, paths}}` 并记一条
+  `action="plan.violation"` 的审计（`result="error"`）。`paths` 最多 10 条，客户端据此提示
+  「计划模式本轮改了哪些文件」，并重拉改动列表；基线里已有的脏文件不算本轮违规。
 - **轮次检查点**：每轮 `prompt` 开始前，PiCore 用临时 `GIT_INDEX_FILE` 在 `refs/pimac/checkpoints/<turnId>` 下打一个快照
   （不改工作区、不动 HEAD），成功后广播 `event{event:"checkpoint.created", turnId, payload:{checkpointId, commit, label, ...}}`。
   `GET /api/checkpoints` 列出快照；`POST /api/checkpoints/restore` 用 `git checkout <commit> -- .` 加删除快照中不存在的已跟踪文件完成回退。
@@ -246,6 +252,9 @@ pi 的 assistant 消息自带 `usage`（`input` / `output` / `cacheRead` / `cach
   避免每轮一个 ref 让对象永不被 `git gc` 回收。prune 失败只记日志，不影响当轮对话。
   回退是破坏性操作：`body.force=false`（默认）且工作区不干净时返回 `409 GIT_WORKTREE_DIRTY`，
   `details` 带 `checkpointId` / `count` / `paths`，客户端需二次确认后再带 `force=true` 重发。
+  回退成功返回 `{projectId, checkpointId, commit, removed, untracked, untrackedCount, changes}`：
+  未跟踪文件（`??`）不进检查点、回退也不删，客户端必须按 `untrackedCount` 提示「另有 N 个未跟踪文件仍在工作区」，
+  否则用户会以为工作树已完全回到快照那一刻。`checkpoint.restored` 广播只带 `untrackedCount`（路径不外发）。
 - **崩溃收尾与显式重启**：pi 子进程在一轮中途退出时，`supervisor._handle_exit` 会清空 `turn` / 待确认工具、`rpc.fail_all`、关闭权限卡，
   并在持锁 flush 流之后广播 `turn.ended{status:"error", reason:"pi-crashed", error:{code:"PI_CRASHED"}}`，随后再发 `event{event:"pi.exit"}`。
   客户端据此结束流式态并允许「重试本轮」（重发最近一次 `prompt`）。

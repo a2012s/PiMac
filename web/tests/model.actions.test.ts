@@ -228,6 +228,79 @@ describe('检查点删除', () => {
   });
 });
 
+// ---- 检查点回退 -------------------------------------------------------
+
+describe('检查点回退', () => {
+  it('回退后带未跟踪文件数量提示，并重拉改动与列表', async () => {
+    const { model, calls } = await bootModel((url) => {
+      if (url.includes('/api/projects')) return json({ items: [{ projectId: 'proj-a', name: 'A', path: '/tmp/a' }] });
+      if (url.includes('/api/checkpoints/restore')) {
+        return json({
+          projectId: 'proj-a',
+          checkpointId: 'ck-1',
+          commit: 'abc1234',
+          removed: 0,
+          untracked: ['scratch/notes.md'],
+          untrackedCount: 1,
+          changes: { files: [] },
+        });
+      }
+      if (url.includes('/api/git/changes')) return json({ files: [] });
+      if (url.includes('/api/checkpoints')) return json({ projectId: 'proj-a', checkpoints: [] });
+      return json({});
+    });
+
+    const ok = await model.restoreToCheckpoint('ck-1');
+
+    expect(ok).toBe(true);
+    expect(calls.some((c) => c.url.includes('/api/checkpoints/restore'))).toBe(true);
+    expect(calls.some((c) => c.url.includes('/api/git/changes'))).toBe(true);
+    // 未跟踪文件不会随回退消失，必须在提示里说清楚，否则用户会以为工作树完全干净
+    expect(model.getSnapshot().toast?.text).toContain('1 个未跟踪文件');
+  });
+
+  it('没有残留未跟踪文件时提示保持简短', async () => {
+    const { model } = await bootModel((url) => {
+      if (url.includes('/api/projects')) return json({ items: [{ projectId: 'proj-a', name: 'A', path: '/tmp/a' }] });
+      if (url.includes('/api/checkpoints/restore')) {
+        return json({ projectId: 'proj-a', checkpointId: 'ck-1', commit: 'abc1234', untrackedCount: 0, changes: { files: [] } });
+      }
+      if (url.includes('/api/git/changes')) return json({ files: [] });
+      if (url.includes('/api/checkpoints')) return json({ projectId: 'proj-a', checkpoints: [] });
+      return json({});
+    });
+
+    expect(await model.restoreToCheckpoint('ck-1')).toBe(true);
+
+    expect(model.getSnapshot().toast?.text).toBe('已恢复到该检查点');
+  });
+
+  it('工作区有已跟踪改动时落 restoreConflict 而不是当失败', async () => {
+    const { model } = await bootModel((url) => {
+      if (url.includes('/api/projects')) return json({ items: [{ projectId: 'proj-a', name: 'A', path: '/tmp/a' }] });
+      if (url.includes('/api/checkpoints/restore')) {
+        return json(
+          {
+            error: {
+              code: 'GIT_WORKTREE_DIRTY',
+              message: '工作区有 1 处未提交改动',
+              details: { checkpointId: 'ck-1', count: 1, paths: ['a.ts'] },
+            },
+          },
+          409,
+        );
+      }
+      return json({});
+    });
+
+    await model.restoreToCheckpoint('ck-1');
+
+    // 409 不是失败，而是「等用户确认覆盖」：落成 restoreConflict，且不弹完成提示
+    expect(model.getSnapshot().restoreConflict?.checkpointId).toBe('ck-1');
+    expect(model.getSnapshot().toast).toBeNull();
+  });
+});
+
 // ---- 工作树 -----------------------------------------------------------
 
 describe('并行工作树动作', () => {

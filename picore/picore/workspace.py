@@ -627,6 +627,29 @@ class WorkspaceService:
             return False
         return any(line.strip() for line in result.stdout.splitlines())
 
+    def worktree_change_paths(self, project_id: str, *, limit: int = 200) -> dict[str, Any]:
+        """工作树改动概览 ``{count, paths}``（Plan 模式事后校验用）。
+
+        与 ``worktree_has_changes`` 的区别是它要"有哪些文件"，因为要报给用户；
+        ``limit`` 只是防止超大仓库把路径全塞进一行日志。rename 行形如
+        ``R  old -> new``，取箭头后的新路径（旧路径已不存在了）。
+        """
+        project = self.get(project_id)
+        if not self.is_git_repo(project_id):
+            return {"count": 0, "paths": []}
+        result = self._git(project, ["status", "--porcelain"])
+        if result.returncode != 0:
+            return {"count": 0, "paths": []}
+        paths: list[str] = []
+        for line in result.stdout.splitlines():
+            entry = line[3:].strip()
+            if not entry:
+                continue
+            if " -> " in entry:
+                entry = entry.split(" -> ", 1)[1]
+            paths.append(entry.strip().strip('"'))
+        return {"count": len(paths), "paths": paths[:limit]}
+
     def checkpoint_delete(self, project_id: str, checkpoint_id: str, *, actor: str = "picore") -> dict[str, Any]:
         """删除单个检查点（只删 ref，不动工作树、索引与分支历史）。"""
         project = self._require_git(project_id)
@@ -738,19 +761,31 @@ class WorkspaceService:
         extra = [p for p in current if p not in tree]
         if extra:
             self._git(project, ["rm", "-f", "--ignore-unmatch", "--", *extra], actor=actor)
+        # 未跟踪文件（``??``）不进检查点，回退也不会碰它们，必须明确回给调用方：
+        # 不报出来，用户就会以为工作树「完全回到了那一刻」，实际上一堆新建文件还
+        # 原封不动躺在原地，下次提交时一并混进去。
+        after = [line for line in self._git(project, ["status", "--porcelain"]).stdout.splitlines() if line.strip()]
+        untracked = [line[3:].strip() for line in after if line.startswith("??")]
         self._audit.record(
             actor=actor,
             action="checkpoint.restore",
             argv=["checkpoint", "restore", checkpoint_id],
             project=project_id,
             result="ok",
-            detail={"checkpointId": checkpoint_id, "commit": commit, "removed": len(extra)},
+            detail={
+                "checkpointId": checkpoint_id,
+                "commit": commit,
+                "removed": len(extra),
+                "untracked": len(untracked),
+            },
         )
         return {
             "projectId": project_id,
             "checkpointId": checkpoint_id,
             "commit": commit,
             "removed": len(extra),
+            "untracked": untracked[:20],
+            "untrackedCount": len(untracked),
             "changes": self.git_changes(project_id),
         }
 

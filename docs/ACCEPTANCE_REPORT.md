@@ -170,6 +170,43 @@
 | Web 覆盖率 | `vitest run --coverage` | 全部 src 语句 77.87% / 分支 81.29% / 函数 82.8% / 行 77.87% |
 | 门禁 | `check-all.sh`（含 self-test、文档引用、基线、重复代码、安全规则、版本、协议夹具） | 全部通过 |
 
+### 0.7 本轮处置（0.4.3 收口第三批）与逐条回应
+
+0.6 收口后剩下的三项都是「已有实现边界」而非新缺陷：GAP-2 的 pi 原生只读模式、GAP-5 的模型与思考等级、检查点回退对未跟踪文件的语义。本轮把能落地的一次做完：
+
+| 清单项 | 状态 | 落点 |
+|---|---|---|
+| 1. GAP-5 模型与思考等级持久化 | 已闭环 | `state.json` 的 `settings.sessionPrefs`（`{projectId: {provider, modelId, thinkingLevel}}`）+ `Engine.stored_session_prefs` / `_remember_session_prefs`，`Supervisor` 注册时 seed、`set_model` / `set_thinking_level` 成功后落盘；未知模型重放时跳过并记审计 |
+| 2. GAP-2 Plan 模式事后校验 | 已闭环（补强） | `workspace.worktree_change_paths` + `supervisor._plan_paths` / `_check_plan_violation`：开轮记基线，`_finish_turn` 出锁后做差集，有新增就广播 `plan.violation` 并记审计 |
+| 3. 检查点回退的未跟踪文件边界 | 已闭环（改为如实提示） | `checkpoint_restore` 返回 `untracked` / `untrackedCount`，`checkpoint.restored` 广播带 `untrackedCount`；macOS `lastRestoreUntrackedCount` + `restoreToast`、Web `restoreToCheckpoint` 分支文案 |
+| 4. 协议枚举缺项 | 已闭环 | `bridge.schema.json` 的 `event` 枚举补 `checkpoint.deleted` / `checkpoint.restored` / `plan.violation`；`docs/PROTOCOL.md` 同步 |
+
+#### 0.7.1 为什么 Plan 模式要加事后校验
+
+Plan 模式的实现方式是把 `PLAN_MODE_PREFIX` 前置到发给 pi 的 prompt 里（`steer` 走短前缀），pi 侧没有任何「只读」开关。也就是说模型完全可能口头答应「我不改文件」，实际照样 `write`。这类违约在旧实现下**完全静默**：客户端只看到一段正常完成的回复，工作树却被改掉了。
+
+本轮补的是「改了必报」：开轮前 `git status --porcelain` 记一份路径基线，`turn.ended` 之后在锁外再跑一次，差集非空就广播 `plan.violation` + 记审计 + 两端 toast 并重拉改动列表。基线里原本就脏的文件不算本轮违规，避免把用户自己的未提交改动诬赖给这一轮。做不到「改了必拒」——那需要 pi 暴露原生只读模式，属于上游依赖。
+
+#### 0.7.2 本轮新增用例
+
+| 文件 | 数量 | 覆盖 |
+|---|---|---|
+| `picore/tests/test_workflow_ops.py` | +9 | 未跟踪文件不进快照且回退不删（`untracked` / `untrackedCount`）、`checkpoint.restored` 广播带 `untrackedCount`、Plan 违反上报 `plan.violation`、开轮前已脏不误报、Plan 关闭不校验、`sessionPrefs` 落盘 / 重放 / 未知模型跳过 |
+| `web/tests/model.frames.test.ts` | +2 | `plan.violation` 报出被改文件并重拉改动列表、只给数量时文案仍可读 |
+| `web/tests/model.actions.test.ts` | +3 | 检查点回退带未跟踪提示并重拉改动与列表、无残留时提示简短、409 落 `restoreConflict` 不弹 toast |
+| `macos/Tests/PiMacKitTests` | 0 | 走既有 `WorkspaceCheckpointConflictTests` 的 `restoreCheckpoint` 路径，`untrackedCount` 缺字段兜底为 0 |
+
+#### 0.7.3 本轮实测基线
+
+| 项目 | 命令 | 结果 |
+|---|---|---|
+| Python 核心 | `env -u BAILIAN_API_KEY .venv/bin/python -m pytest -o addopts="" -q` | 404 passed / 4 skipped |
+| macOS | `swift build`、`swift test` | 构建通过；Executed 99 tests, 0 failures |
+| Web | `npx vitest run` | 373 passed（23 文件） |
+| Web 类型与构建 | `npx tsc --noEmit` | 通过 |
+| Web 覆盖率 | `vitest run --coverage` | 全部 src 语句 79.28% / 分支 81.54% / 函数 83.56% / 行 79.28% |
+| 门禁 | `bash scripts/check-all.sh` | 全部通过（含 self-test、文档引用 47 份 / 116 处符号、基线未增长、重复代码 113 文件、安全规则、版本、协议夹具、三端测试） |
+
 ---
 
 ## 1. 验收环境与结果

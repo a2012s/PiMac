@@ -348,8 +348,29 @@ public final class AppModel: ObservableObject {
                 handlePiExit(event)
                 return
             }
-            if event.event == "checkpoint.created" {
+            if event.event == "checkpoint.created" || event.event == "checkpoint.deleted" {
+                // 另一端（手机/另一台 Mac）打点或删除后，本端列表要立刻跟上，
+                // 否则会留一条点开即 404 的幽灵快照。事件带项目维度，别的项目不用刷。
+                if let projectId = event.projectId, projectId != workspace.selectedProject?.projectId {
+                    return
+                }
                 Task { await workspace.refreshCheckpoints() }
+                return
+            }
+            if event.event == "plan.violation" {
+                handlePlanViolation(event)
+                return
+            }
+            if event.event == "checkpoint.restored" {
+                // 回退改的是工作树本体：改动列表和检查点列表都要重拉。
+                // 本端发起的回退已在各自动作里刷过，重复刷新是幂等的，不再弹提示。
+                if let projectId = event.projectId, projectId != workspace.selectedProject?.projectId {
+                    return
+                }
+                Task {
+                    await workspace.refreshChanges()
+                    await workspace.refreshCheckpoints()
+                }
                 return
             }
             sessions.applyToolEvent(event)
@@ -375,6 +396,30 @@ public final class AppModel: ObservableObject {
     }
 
     // MARK: - 崩溃自恢复 / 通知
+
+    /// Plan 模式事后校验的告警：服务端发现本轮工作树相对开轮基线有增量。
+    ///
+    /// Plan 模式在 pi 侧只是 prompt 前缀，模型仍可能「嘴上答应、手上照改」；
+    /// 这里如实报出改了什么，并刷新改动列表，别让用户以为工作树没被动过。
+    private func handlePlanViolation(_ event: EventMessage) {
+        if let projectId = event.projectId, projectId != workspace.selectedProject?.projectId {
+            return
+        }
+        let count = event.payload?["count"]?.intValue ?? 0
+        let paths = (event.payload?["paths"]?.arrayValue ?? []).compactMap(\.stringValue)
+        let sample = paths.prefix(3).joined(separator: "、")
+        let text: String
+        if sample.isEmpty {
+            text = "计划模式本轮改动了 \(count) 个文件。回退可用上一轮检查点。"
+        } else if paths.count > 3 {
+            text = "计划模式本轮改动了工作树：\(sample) 等 \(count) 个文件。回退可用上一轮检查点。"
+        } else {
+            text = "计划模式本轮改动了工作树：\(sample)。回退可用上一轮检查点。"
+        }
+        toast = text
+        lastError = text
+        Task { await workspace.refreshChanges() }
+    }
 
     private func handlePiExit(_ event: EventMessage) {
         let code = event.payload?["code"]?.intValue
@@ -555,14 +600,23 @@ public final class AppModel: ObservableObject {
     public func restoreCheckpoint(_ checkpoint: CheckpointRecord, force: Bool = false) async {
         let ok = await workspace.restoreCheckpoint(checkpoint, force: force)
         guard ok, reportChangesError() else { return }
-        toast = "已恢复到检查点 \(checkpoint.shortCommit.isEmpty ? checkpoint.checkpointId : checkpoint.shortCommit)"
+        toast = Self.restoreToast(
+            base: "已恢复到检查点 \(checkpoint.shortCommit.isEmpty ? checkpoint.checkpointId : checkpoint.shortCommit)",
+            untracked: workspace.lastRestoreUntrackedCount
+        )
+    }
+
+    /// 未跟踪文件不在检查点里，回退不会删它们：不提示，用户会以为工作树已经
+    /// 完全回到那一刻，后来提交时把这些残留文件一并带了进去。
+    private static func restoreToast(base: String, untracked: Int) -> String {
+        untracked > 0 ? "\(base)，另有 \(untracked) 个未跟踪文件仍在工作区（回退不会删除它们）" : base
     }
 
     /// 检查点回退被未提交改动挡住后，用户确认「覆盖并恢复」。
     public func confirmRestoreOverwrite() async {
         let ok = await workspace.confirmRestoreConflict()
         guard ok, reportChangesError() else { return }
-        toast = "已覆盖未提交改动并恢复检查点"
+        toast = Self.restoreToast(base: "已覆盖未提交改动并恢复检查点", untracked: workspace.lastRestoreUntrackedCount)
     }
 
     public func dismissRestoreConflict() {

@@ -34,6 +34,8 @@ logger = logging.getLogger("picore")
 
 TICK_INTERVAL = 0.02
 HOUSEKEEPING_INTERVAL = 1.0
+# housekeeping 每秒跑一次，检查点全量清理按天节流，避免频繁起 git 进程。
+CHECKPOINT_PRUNE_INTERVAL = 86400.0
 
 
 def _bootstrap_token(settings: Settings) -> str | None:
@@ -109,6 +111,8 @@ class Engine:
             secrets=self.secrets,
             plan_mode_seed=self.stored_plan_mode,
             plan_mode_persist=self._remember_plan_mode,
+            session_prefs_seed=self.stored_session_prefs,
+            session_prefs_persist=self._remember_session_prefs,
         )
         self.workspace = WorkspaceService(
             self.audit,
@@ -117,6 +121,8 @@ class Engine:
         )
         # 每轮 prompt 开始前打一份工作树检查点（workspace 晚于 supervisor 创建，这里补挂）
         self.supervisor.checkpoint_hook = self._checkpoint_for_turn
+        # Plan 模式事后校验：说好「只出计划」，轮次结束就对一遍工作树（见 supervisor）。
+        self.supervisor.plan_guard = self._plan_guard
         self.sessions = SessionStore(
             self.settings.effective_sessions_root,
             open_session_getter=self._open_session_ids,
@@ -125,6 +131,9 @@ class Engine:
         self._stop = threading.Event()
         self._pi_version: str | None = None
         self._pi_version_probed = False
+        # -inf：保证启动后第一次 housekeeping 就补跑一次检查点清理；不能写 0.0，
+        # monotonic() 是开机计时，小数值会让「now - 0 < 一天」直接跳过首次清理。
+        self._last_checkpoint_prune = float("-inf")
         self._lock = threading.RLock()
 
     # ---- 只读属性 -------------------------------------------------------
@@ -191,9 +200,26 @@ class Engine:
             self._stop.wait(TICK_INTERVAL)
 
     def _housekeeping(self) -> None:
-        # 目前周期任务只有 supervisor.tick()（流式 flush + 权限超时），
-        # 这里预留日志轮转、缓存过期等低频维护入口。
+        # 周期任务：supervisor.tick() 在 ticker 主体里跑；这里只做低频维护。
         logger.debug("housekeeping: projects=%d", len(self.supervisor.runtimes()))
+        self._prune_checkpoints_daily()
+
+    def _prune_checkpoints_daily(self) -> None:
+        """按天对已注册项目做一次检查点清理（``checkpoint_prune``）。
+
+        打点路径只在「本轮有新检查点」时才 prune：一个长期不打点的仓库（工作树一直
+        干净）永远走不到那段代码，旧 ref 以及它们钉住的对象会一直留着。这里按天补
+        一遍兜底，单个项目失败只记日志，不影响 ticker。
+        """
+        now = time.monotonic()
+        if now - self._last_checkpoint_prune < CHECKPOINT_PRUNE_INTERVAL:
+            return
+        self._last_checkpoint_prune = now
+        for project in list(self.workspace.projects()):
+            try:
+                self.workspace.checkpoint_prune(project.project_id, actor="picore")
+            except PimacError:
+                logger.debug("checkpoint: prune skipped project=%s", project.project_id, exc_info=True)
 
     # ---- 辅助 -----------------------------------------------------------
     def _open_session_ids(self) -> Iterable[str]:
@@ -233,6 +259,106 @@ class Engine:
             modes[project_id] = bool(enabled)
 
         self.state.update(mutate)
+
+    def stored_session_prefs(self, project_id: str) -> dict[str, Any]:
+        """读某项目上次落盘的模型与思考等级（可能为空字典）。
+
+        存在 ``state.json`` 的 ``settings.sessionPrefs`` 里，键是 projectId，值形如
+        ``{"provider": "anthropic", "modelId": "claude-sonnet", "thinkingLevel": "high"}``。
+        和 Plan 模式一样按项目存：不同项目的任务性质不同，模型与思考等级常不一样。
+        """
+        with self.state.locked():
+            settings = self.state.data.get("settings")
+            settings = settings if isinstance(settings, Mapping) else {}
+            prefs = settings.get("sessionPrefs")
+            prefs = prefs if isinstance(prefs, Mapping) else {}
+            value = prefs.get(project_id)
+            return dict(value) if isinstance(value, Mapping) else {}
+
+    def _remember_session_prefs(self, project_id: str, prefs: Mapping[str, Any]) -> None:
+        """把模型 / 思考等级写回 state.json（原子替换 + .bak，见 StateStore.save）。
+
+        这些值只是「重启后要重放的意图」，权威值仍以 pi 的 ``get_state`` 回读为准：
+        pi 明确拒绝（模型下架、provider 不匹配）时界面上看到的就是 pi 的真值。
+        """
+
+        def mutate(data: dict[str, Any]) -> None:
+            settings = data.setdefault("settings", {})
+            if not isinstance(settings, dict):
+                settings = {}
+                data["settings"] = settings
+            table = settings.setdefault("sessionPrefs", {})
+            if not isinstance(table, dict):
+                table = {}
+                settings["sessionPrefs"] = table
+            table[project_id] = {
+                "provider": str(prefs.get("provider") or ""),
+                "modelId": str(prefs.get("modelId") or ""),
+                "thinkingLevel": str(prefs.get("thinkingLevel") or ""),
+            }
+
+        self.state.update(mutate)
+
+    # ---- 检查点跨端同步（HTTP 入口统一走这里，保证广播不丢）---------------
+    def checkpoint_delete(self, project_id: str, checkpoint_id: str, *, actor: str = "picore") -> dict[str, Any]:
+        """删除检查点 ref，并广播 ``checkpoint.deleted``。
+
+        历史上删除只走 HTTP，不做任何广播：同一账号下的另一台设备（Mac ↔ 手机）
+        列表里会留着一条点开即 404 的「幽灵快照」。广播放在 Engine 层而不是路由层，
+        是为了让所有入口（HTTP、将来的 CLI）行为一致。
+        """
+        result = self.workspace.checkpoint_delete(project_id, checkpoint_id, actor=actor)
+        self.supervisor.publish(
+            {
+                "type": "event",
+                "event": "checkpoint.deleted",
+                "projectId": project_id,
+                "payload": {"checkpointId": checkpoint_id},
+            }
+        )
+        return result
+
+    def checkpoint_restore(
+        self,
+        project_id: str,
+        checkpoint_id: str,
+        *,
+        force: bool = False,
+        actor: str = "picore",
+    ) -> dict[str, Any]:
+        """回退工作树到检查点，并广播 ``checkpoint.restored``。
+
+        回退会改写工作树：其他设备的改动列表、检查点列表必须跟着刷新，否则界面会
+        展示一份已经不存在的工作树状态。
+        """
+        result = self.workspace.checkpoint_restore(project_id, checkpoint_id, force=force, actor=actor)
+        self.supervisor.publish(
+            {
+                "type": "event",
+                "event": "checkpoint.restored",
+                "projectId": project_id,
+                "payload": {
+                    "checkpointId": checkpoint_id,
+                    "commit": result.get("commit", ""),
+                    "removed": result.get("removed", 0),
+                    # 未跟踪文件不返回给别的设备，它们只在回退这台机器的工作树里，
+                    # 但「还剩几个」必须广播出去，否则其他端看到干净状态会误判。
+                    "untrackedCount": result.get("untrackedCount", 0),
+                },
+            }
+        )
+        return result
+
+    def _plan_guard(self, project_id: str) -> dict[str, Any] | None:
+        """Plan 模式校验用的工作树概览；非 git 项目或读失败时返回 None（静默跳过）。
+
+        路径上限 200 只影响 JSON 体积：runtime 侧广播时还会再截到 10 条，
+        但做基线差集必须拿到完整集合，否则「第 11 个文件被改」会被漏掉。
+        """
+        try:
+            return self.workspace.worktree_change_paths(project_id, limit=200)
+        except PimacError:
+            return None
 
     def _checkpoint_for_turn(self, project_id: str, turn_id: str, label: str) -> None:
         """每轮 prompt 前打工作树检查点；非 git 仓库静默跳过。

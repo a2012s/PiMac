@@ -606,7 +606,7 @@ def create_http_router(engine) -> APIRouter:
     @router.post("/checkpoints/restore")
     def checkpoint_restore(body: CheckpointRestoreBody, context: AuthContext = Depends(auth)) -> dict[str, Any]:
         require_writable(context)
-        return engine.workspace.checkpoint_restore(
+        return engine.checkpoint_restore(
             body.projectId,
             body.checkpointId,
             force=body.force,
@@ -621,7 +621,7 @@ def create_http_router(engine) -> APIRouter:
     ) -> dict[str, Any]:
         """删除单个检查点 ref：用户手动清理旧快照的入口（历史无此能力，只能等仓库膨胀）。"""
         require_writable(context)
-        return engine.workspace.checkpoint_delete(projectId, checkpoint_id, actor=context.device_kind or "mac")
+        return engine.checkpoint_delete(projectId, checkpoint_id, actor=context.device_kind or "mac")
 
     # ---- 跨会话收件箱 ---------------------------------------------------
     @router.post("/runtimes/restart")

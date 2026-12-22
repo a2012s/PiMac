@@ -48,6 +48,9 @@ public final class WorkspaceStore: ObservableObject {
     @Published public private(set) var lastChangesError: String?
     /// 检查点回退待确认的覆盖冲突（有未提交改动），非空时 UI 弹二次确认。
     @Published public private(set) var restoreConflict: CheckpointRestoreConflict?
+    /// 最近一次回退后仍留在工作区的未跟踪文件数：它们不在检查点里，回退不会删，
+    /// UI 必须提示，否则用户会以为工作树已经「完全回到那一刻」。
+    @Published public private(set) var lastRestoreUntrackedCount: Int = 0
 
     public var isChangesActionBusy: Bool { changesActionInFlight != nil }
 
@@ -62,6 +65,7 @@ public final class WorkspaceStore: ObservableObject {
             worktrees = []
             currentPath = ""
             restoreConflict = nil
+            lastRestoreUntrackedCount = 0
         }
     }
 
@@ -323,11 +327,12 @@ public final class WorkspaceStore: ObservableObject {
         lastChangesError = nil
         defer { changesActionInFlight = nil }
         do {
-            _ = try await client.restoreCheckpoint(
+            let result = try await client.restoreCheckpoint(
                 projectId: project.projectId,
                 checkpointId: checkpoint.checkpointId,
                 force: force
             )
+            lastRestoreUntrackedCount = result.untrackedCount ?? 0
         } catch {
             if case let failure as BridgeFailure = error,
                failure.code == "GIT_WORKTREE_DIRTY",

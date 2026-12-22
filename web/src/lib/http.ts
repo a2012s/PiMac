@@ -263,6 +263,9 @@ export interface CheckpointRestoreResult {
   checkpointId?: string;
   commit?: string;
   removed?: number;
+  /** 回退后仍留在原地的未跟踪文件（不在检查点里，回退不会删它们），最多 20 条。 */
+  untracked?: string[];
+  untrackedCount?: number;
   changes?: { files?: GitChange[] };
 }
 
