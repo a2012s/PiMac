@@ -1,0 +1,124 @@
+name: patrol
+
+# 周度巡检：只跑确定性脚本，不调用模型 / Agent，不自动修复代码。
+# 发现确定性检查失败时创建或更新一个 patrol Issue（附报告与复现命令）；
+# 恢复全绿后自动评论并关闭该 Issue。依赖漂移与近期 CI 失败信号只进报告，不单独开修复任务。
+#
+# 为什么独立于 quality.yml：quality 在每次 push/PR 上跑门禁；patrol 负责按周看
+# 文档/协议/缺口/重复代码/依赖与近期失败趋势，并把结果沉淀成可追踪的 Issue。
+
+on:
+  schedule:
+    - cron: '0 2 * * 1'   # 每周一 02:00 UTC（北京 10:00），晚于 real-pi 的 01:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+  actions: read
+
+concurrency:
+  group: patrol
+  cancel-in-progress: true
+
+jobs:
+  patrol:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+
+      - name: 安装 picore（仅用于依赖漂移报告，不跑测试）
+        run: pip install -e ./picore[dev] >/dev/null
+
+      - name: 运行确定性巡检
+        id: patrol
+        run: |
+          set +e
+          bash scripts/weekly-patrol.sh --out patrol-report.md
+          echo "rc=$?" >> "$GITHUB_OUTPUT"
+
+      - name: 追加依赖漂移与近期 CI / real-pi 信号（仅报告）
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo
+            echo "## 依赖漂移（仅报告，不自动升级）"
+            echo
+            echo "### web（npm outdated）"
+            echo '```json'
+            (cd web && npm outdated --json 2>/dev/null || true) | head -c 8000
+            echo
+            echo '```'
+            echo
+            echo "### picore（pip list --outdated）"
+            echo '```json'
+            (python -m pip list --outdated --format=json 2>/dev/null || true) | head -c 8000
+            echo
+            echo '```'
+            echo
+            echo "## 近期 CI 失败信号（近 15 次 quality，人工判断是否 flaky）"
+            echo
+            echo "| 时间 | 事件 | 分支 | 结论 | run |"
+            echo "|---|---|---|---|---|"
+            gh run list --workflow quality.yml --limit 15 \
+              --json databaseId,conclusion,headBranch,createdAt,event \
+              --jq '.[] | "| \(.createdAt) | \(.event) | \(.headBranch) | \(.conclusion // "running") | \(.databaseId) |"' \
+              || echo "| 获取失败 | - | - | - | - |"
+            echo
+            echo "## 最近 real-pi 结果（近 5 次）"
+            echo
+            echo "| 时间 | 事件 | 分支 | 结论 | run |"
+            echo "|---|---|---|---|---|"
+            gh run list --workflow real-pi.yml --limit 5 \
+              --json databaseId,conclusion,headBranch,createdAt,event \
+              --jq '.[] | "| \(.createdAt) | \(.event) | \(.headBranch) | \(.conclusion // "running") | \(.databaseId) |"' \
+              || echo "| 获取失败 | - | - | - | - |"
+          } >> patrol-report.md
+
+      - name: 写入 Step Summary 并上传报告
+        if: always()
+        run: |
+          if [ -f patrol-report.md ]; then
+            cat patrol-report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: patrol-report
+          path: patrol-report.md
+          if-no-files-found: warn
+
+      - name: 创建 / 更新 patrol Issue（仅确定性检查失败时）
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PATROL_RC: ${{ steps.patrol.outputs.rc }}
+        run: |
+          set -euo pipefail
+          if [ ! -f patrol-report.md ]; then
+            echo "没有生成 patrol-report.md，本轮不创建 Issue。"
+            exit 0
+          fi
+          gh label create patrol --color "fbca04" --description "周度巡检（只报告，不自动修复）" 2>/dev/null || true
+          existing="$(gh issue list --label patrol --state open --limit 1 --json number --jq '.[0].number // empty')"
+          if [ "${PATROL_RC:-1}" != "0" ]; then
+            if [ -n "$existing" ]; then
+              gh issue edit "$existing" --body-file patrol-report.md
+              gh issue comment "$existing" --body "周度巡检更新（$(date -u +%Y-%m-%dT%H:%M:%SZ)）：确定性检查仍有失败，详见更新后的正文。复现：\`bash scripts/weekly-patrol.sh\`。"
+            else
+              gh issue create --title "[patrol] 周度巡检发现待处理项" --label patrol --body-file patrol-report.md
+            fi
+          elif [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "周度巡检已恢复全部通过（$(date -u +%Y-%m-%dT%H:%M:%SZ)），自动关闭。"
+            gh issue close "$existing"
+          else
+            echo "本轮巡检全部通过，无需创建 Issue。"
+          fi
