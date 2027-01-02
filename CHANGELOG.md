@@ -8,6 +8,10 @@
 
 ### 新增
 
+- **纯脚本周度巡检（0 模型 token）**
+  - `scripts/weekly-patrol.sh`：只跑确定性脚本（版本号、架构 strict、协议 fixtures、事件覆盖、文档引用、基线棘轮、测试缺口、重复代码、已安装时的 semgrep），输出 Markdown 报告；有失败退出 1，不修改仓库文件、不调模型。
+  - `.github/workflows/patrol.yml`：每周一 02:00 UTC（晚于 real-pi）+ 手动触发；追加 `npm outdated` / `pip list --outdated` 依赖漂移、近 15 次 quality 与近 5 次 real-pi 的运行结果（仅报告，人工判断 flaky）；上传 `patrol-report` artifact；仅当确定性检查失败时创建或更新一个 `patrol` 标签的 Issue，恢复全绿自动评论并关闭，不自动修复代码。
+
 - **验证技能与 Agent 任务卡（流程基建）**
   - `docs/VERIFICATION.md`：功能地图——三端门禁、量化探针、真实 pi 契约层/全量、Web PWA 端到端、PiCore 手动探针、macOS 客户端各自的启动命令、操作步骤、观察点、失败关键字、清理步骤与 PR 证据格式；明确 `fake_pi` 不等于真实 pi、人工保留项仍需 `docs/HUMAN-ACCEPTANCE.md` 签字。
   - `scripts/verify.sh`：统一入口（`gate` / `probe` / `real-pi` / `real-pi-full` / `web-e2e`）；前四种确定性模式不消耗模型 token，`real-pi-full` 明确提示会调用模型；缺真实 pi 时返回 2 并写 SKIP，不假装通过。
