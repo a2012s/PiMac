@@ -661,6 +661,23 @@ final class ConnectionTester: ObservableObject {
 
 // MARK: - Runner
 
+// 「本地模型」下拉内容：动态列出本机 Ollama 已安装的对话模型；
+// Ollama 未连接时回退为当前选中模型
+@ViewBuilder
+@MainActor
+fileprivate func modelPickerContent(_ runner: SubtitleRunner) -> some View {
+    if runner.ollamaModels.isEmpty {
+        Text(runner.model).tag(runner.model)
+    } else {
+        ForEach(runner.ollamaModels, id: \.self) { m in
+            Text(m).tag(m)
+        }
+        if !runner.ollamaModels.contains(runner.model) {
+            Text("\(runner.model)（未安装，仍可尝试）").tag(runner.model)
+        }
+    }
+}
+
 // 全局弱引用：供 AppDelegate 在退出时检查任务状态（任务进行中弹确认框）
 private weak var gActiveRunner: SubtitleRunner?
 
@@ -670,11 +687,15 @@ final class SubtitleRunner: ObservableObject {
     @Published var logs: [String] = []
     @Published var isRunning = false
     @Published var language: LanguageMode = .auto
+    @Published var ollamaModels: [String] = []
     @Published var model: String = "qwen3:14b" {
         didSet { UserDefaults.standard.set(model, forKey: "ollamaModel") }
     }
     @Published var backend: TranslateBackend = .ollama {
-        didSet { UserDefaults.standard.set(backend.rawValue, forKey: "translateBackend") }
+        didSet {
+            UserDefaults.standard.set(backend.rawValue, forKey: "translateBackend")
+            if backend == .ollama { refreshOllamaModels() }
+        }
     }
     @Published var asrBackend: AsrBackend = .auto {
         didSet { UserDefaults.standard.set(asrBackend.rawValue, forKey: "asrBackend") }
@@ -719,6 +740,29 @@ final class SubtitleRunner: ObservableObject {
         apiModel = d.string(forKey: "llmModel") ?? ""
         if d.object(forKey: "muxVideo") != nil {
             muxVideo = d.bool(forKey: "muxVideo")
+        }
+        refreshOllamaModels()
+    }
+
+    /// 拉取本机 Ollama 已安装的对话模型列表，供「本地模型」下拉框动态显示。
+    /// Ollama 未运行或拉取失败时保持现有列表（空则显示当前选中模型）。
+    func refreshOllamaModels() {
+        Task {
+            do {
+                let (data, resp) = try await URLSession.shared
+                    .data(from: URL(string: "http://127.0.0.1:11434/api/tags")!)
+                guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return }
+                let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+                let names = (json?["models"] as? [[String: Any]])?.compactMap { $0["name"] as? String } ?? []
+                // 过滤嵌入/向量化模型（不能用于翻译对话）
+                let embedHints = ["bge-", "nomic-embed", "mxbai", "e5-", "all-minilm", "snowflake", "granite-embedding"]
+                let usable = names.filter { name in
+                    !embedHints.contains { name.lowercased().contains($0) }
+                }
+                if !usable.isEmpty { ollamaModels = usable }
+            } catch {
+                // Ollama 未连接：保留现有列表
+            }
         }
     }
 
@@ -1265,8 +1309,7 @@ struct ContentView: View {
                     .frame(width: 200, alignment: .leading)
                 } else if runner.backend == .ollama {
                     Picker("本地模型", selection: $runner.model) {
-                        Text("qwen3:14b（质量优先）").tag("qwen3:14b")
-                        Text("qwen3.5:9b（速度优先）").tag("qwen3.5:9b")
+                        modelPickerContent(runner)
                     }
                     .pickerStyle(.menu)
                     .frame(width: 200)
@@ -1727,8 +1770,7 @@ struct APISettingsView: View {
                     }
                 } else {
                     Picker("本地模型", selection: $runner.model) {
-                        Text("qwen3:14b（质量优先）").tag("qwen3:14b")
-                        Text("qwen3.5:9b（速度优先）").tag("qwen3.5:9b")
+                        modelPickerContent(runner)
                     }
                     .pickerStyle(.menu)
 

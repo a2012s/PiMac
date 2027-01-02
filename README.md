@@ -19,7 +19,7 @@
 - 识别完成后先保存一份原语言字幕（如 `电影名.ja.srt` / `电影名.ko.srt`），再输出中文 `电影名.zh.srt`；可用 `SUB_KEEP_ORIG=0` 关闭
 - **软字幕封装进视频（默认开启）**：生成 `电影名_带字幕.mp4` 或 `电影名_带字幕.mkv`，视频/音频流直接 copy、不覆盖原视频；字幕轨标记 `default` 所以打开即显示，在播放器字幕菜单中可随时隐藏/切换。GUI 中可用「生成后封装字幕到视频」开关关闭，命令行用 `MUX_VIDEO=0`
 - 语言可选：自动识别 / 日语 / 韩语
-- **翻译后端可选**：Apple 系统端侧 Translation（macOS 26+，完全离线）、本地 Ollama（`qwen3:14b` / `qwen3.5:9b`）或在线 OpenAI 兼容 API
+- **翻译后端可选**：Apple 系统端侧 Translation（macOS 26+，完全离线）、本地 Ollama（v1.8.2 起下拉框动态列出本机已安装的对话模型，自动过滤嵌入类模型）或在线 OpenAI 兼容 API
 - 在线 API 内置服务商预设（DeepSeek / OpenAI / 通义千问 / 智谱 / Moonshot / 硅基流动），也可自定义任意兼容接口
 - **GUI 内「测试连接」按钮**：发一个极小请求验证 API 是否接通，显示服务商返回的原文与错误码
 - 密钥只写入本机 `UserDefaults`，不上传
@@ -154,7 +154,7 @@ LLM_MODEL=deepseek-chat \
 
 [Gitee Releases](https://gitee.com/a2012swjj/subtitle-studio/releases) 提供编译好的 App：
 
-- 直接下载（v1.8.1）：[Gitee](https://gitee.com/a2012swjj/subtitle-studio/releases/download/v1.8.1/SubtitleStudio-1.8.1-macos-arm64.zip) · [GitHub](https://github.com/a2012s/subtitle-studio/releases/download/v1.8.1/SubtitleStudio-1.8.1-macos-arm64.zip)
+- 直接下载（v1.8.2）：[Gitee](https://gitee.com/a2012swjj/subtitle-studio/releases/download/v1.8.2/SubtitleStudio-1.8.2-macos-arm64.zip) · [GitHub](https://github.com/a2012s/subtitle-studio/releases/download/v1.8.2/SubtitleStudio-1.8.2-macos-arm64.zip)
 - 适用：**Apple Silicon（M 系列）+ macOS 14 及以上**；其中 Apple 系统离线后端需 macOS 26 及以上
 - Intel Mac 请下载源码后用命令行脚本，GUI 版当前只编译 arm64
 
