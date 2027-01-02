@@ -13,6 +13,8 @@
 
 ### 新增
 
+- **周度巡检覆盖安全规则**：`.github/workflows/patrol.yml` 在运行确定性巡检前安装 semgrep，周度巡检不再因 runner 未安装而 `SKIP` 安全规则，会像 `quality.yml` 一样只拦 ERROR 级。
+
 - **独立复核覆盖门禁与规则文件**
   - `scripts/check-review-needed.mjs` 增加“门禁 / 规则 / CI 自身”高风险类别：`.github/**`、`AGENTS.md`、`docs/REVIEW_POLICY.md`、`docs/AI_QUALITY_RULES.md`、`scripts/check-all.sh`、`scripts/check-*.mjs`、`scripts/gate-*.sh`、`scripts/git-hooks/**`、`scripts/weekly-patrol.sh`、`scripts/arch-baseline.json`、`scripts/test-gap-allow.json`；self-test 同步补用例，改这些文件也会触发独立复核，避免悄悄放宽判据或删自检。
   - `docs/REVIEW_POLICY.md`、`README.md`、`CONTRIBUTING.md` 同步路径说明。
