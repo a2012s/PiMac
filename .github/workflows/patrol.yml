@@ -122,3 +122,9 @@ jobs:
           else
             echo "本轮巡检全部通过，无需创建 Issue。"
           fi
+
+      - name: 巡检失败时把运行标红
+        if: always() && steps.patrol.outputs.rc != '0'
+        run: |
+          echo "确定性巡检有检查失败：报告与 artifact 已生成，patrol Issue 已创建/更新。"
+          exit 1

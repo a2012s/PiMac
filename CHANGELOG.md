@@ -8,6 +8,7 @@
 
 ### 修复
 
+- **周度巡检失败状态透传**：`.github/workflows/patrol.yml` 在确定性检查失败时仍先生成报告、上传 artifact、创建/更新 `patrol` Issue，然后让本次 Actions run 以失败（红色）结束；之前 `set +e` 吞掉了退出码导致 run 显示 success，容易误判巡检通过。恢复全绿仍自动评论并关闭 Issue。
 - **CI 触发去重**：`.github/workflows/quality.yml` 的 `push` 只监听 `main`，保留 `pull_request` 与手动 `workflow_dispatch`；同一分支提交不再同时产生 push/PR 两套重复 check-run，减少 macOS runner 排队与误报 cancelled。
 
 ### 新增
