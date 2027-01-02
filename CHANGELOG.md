@@ -8,6 +8,12 @@
 
 ### 新增
 
+- **验证技能与 Agent 任务卡（流程基建）**
+  - `docs/VERIFICATION.md`：功能地图——三端门禁、量化探针、真实 pi 契约层/全量、Web PWA 端到端、PiCore 手动探针、macOS 客户端各自的启动命令、操作步骤、观察点、失败关键字、清理步骤与 PR 证据格式；明确 `fake_pi` 不等于真实 pi、人工保留项仍需 `docs/HUMAN-ACCEPTANCE.md` 签字。
+  - `scripts/verify.sh`：统一入口（`gate` / `probe` / `real-pi` / `real-pi-full` / `web-e2e`）；前四种确定性模式不消耗模型 token，`real-pi-full` 明确提示会调用模型；缺真实 pi 时返回 2 并写 SKIP，不假装通过。
+  - `.github/ISSUE_TEMPLATE/agent_task.yml`：Agent 任务卡（目标 / 不做 / 可观测入口 / 断言位置 / 初始态 / 失败长什么样 / 风险等级 / 影响端 / 证据要求）。
+  - `.github/pull_request_template.md`：增加「验证证据（红→绿 / 实跑产物）」「本次沉淀的确定性防线」「独立复核（仅高风险）」三段；`README.md` 与 `docs/HUMAN-ACCEPTANCE.md` 补验证技能入口。
+
 - **第六批 · 后台任务（B5 扩展契约，PiCore 本地执行）+ real-pi 自定义 provider**
   - **PiCore**：新增 `picore/picore/tasks.py`（`BackgroundTaskManager`）——项目级后台任务，`argv` 数组直传不经 shell、子进程独立进程组、输出保留 64 KiB 尾部环形缓冲；取消先 SIGTERM、2 秒后 SIGKILL；PiCore 退出时取消运行中任务；内存态（不写 `state.json`，重启清空）；写审计 `task.start` / `task.cancel` / `task.finish`。
   - **HTTP / 事件 / 能力**：新增 `GET /api/tasks`、`POST /api/tasks`、`GET /api/tasks/{id}`、`POST /api/tasks/{id}/cancel`（只读拒绝写操作）；状态变化广播 `event:task.updated`；`hello.ack.capabilities` 增加 `backgroundTasks: true`，schema 同步登记事件枚举与能力字段。
