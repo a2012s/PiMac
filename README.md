@@ -154,7 +154,7 @@ LLM_MODEL=deepseek-chat \
 
 [Gitee Releases](https://gitee.com/a2012swjj/subtitle-studio/releases) 提供编译好的 App：
 
-- 直接下载（v1.8.0）：[Gitee](https://gitee.com/a2012swjj/subtitle-studio/releases/download/v1.8.0/SubtitleStudio-1.8.0-macos-arm64.zip) · [GitHub](https://github.com/a2012s/subtitle-studio/releases/download/v1.8.0/SubtitleStudio-1.8.0-macos-arm64.zip)
+- 直接下载（v1.8.1）：[Gitee](https://gitee.com/a2012swjj/subtitle-studio/releases/download/v1.8.1/SubtitleStudio-1.8.1-macos-arm64.zip) · [GitHub](https://github.com/a2012s/subtitle-studio/releases/download/v1.8.1/SubtitleStudio-1.8.1-macos-arm64.zip)
 - 适用：**Apple Silicon（M 系列）+ macOS 14 及以上**；其中 Apple 系统离线后端需 macOS 26 及以上
 - Intel Mac 请下载源码后用命令行脚本，GUI 版当前只编译 arm64
 
@@ -237,6 +237,10 @@ open "字幕工坊.app"
 ### 退出保护（v1.8.0）
 
 任务进行中关闭/退出 App 会弹出确认框：可「取消」继续处理、「停止任务并退出」或「直接退出」，避免误操作中断识别/翻译。
+
+### 任务进度条（v1.8.1）
+
+任务列表中每个进行中的任务行内嵌进度条：语音识别阶段按已识别时长实时显示百分比（识别到哪一分钟 / 总时长），翻译阶段按「已翻译条数 / 总条数」推进；无百分比数据的阶段（抽音频、封装）显示转圈指示。底部状态栏保留全局进度条与已用时长。
 
 播放器兼容性：
 

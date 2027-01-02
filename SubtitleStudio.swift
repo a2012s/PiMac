@@ -119,6 +119,14 @@ struct Job: Identifiable, Equatable {
     var progress: Double = 0
     var detail: String = ""
 
+    /// 任务进行中（用于任务行内嵌进度条）
+    var isWorking: Bool {
+        switch status {
+        case .extracting, .recognizing, .translating, .muxing: return true
+        default: return false
+        }
+    }
+
     static func == (a: Job, b: Job) -> Bool { a.id == b.id }
 }
 
@@ -1324,30 +1332,43 @@ struct ContentView: View {
                 AnyView(
                     List {
                         ForEach(runner.jobs) { job in
-                            HStack(spacing: 10) {
-                                Image(systemName: job.url.pathExtension.lowercased() == "srt" ? "text.alignleft" : "film")
-                                    .foregroundStyle(.secondary)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(job.url.lastPathComponent).font(.system(size: 13, weight: .medium))
-                                    if let srt = job.mergeSRT {
-                                        Text("合并字幕：\(srt.lastPathComponent)")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    } else if let out = job.outputURL {
-                                        Text(out.lastPathComponent)
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 10) {
+                                    Image(systemName: job.url.pathExtension.lowercased() == "srt" ? "text.alignleft" : "film")
+                                        .foregroundStyle(.secondary)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(job.url.lastPathComponent).font(.system(size: 13, weight: .medium))
+                                        if let srt = job.mergeSRT {
+                                            Text("合并字幕：\(srt.lastPathComponent)")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        } else if let out = job.outputURL {
+                                            Text(out.lastPathComponent)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    Spacer()
+                                    Text(job.detail.isEmpty ? job.status.rawValue : "\(job.status.rawValue) \(job.detail)")
+                                        .font(.caption)
+                                        .foregroundStyle(job.status.color)
+                                        .lineLimit(1)
+                                    if job.status == .done {
+                                        Button("显示") { runner.reveal(job) }
+                                            .buttonStyle(.borderless)
+                                            .font(.caption)
                                     }
                                 }
-                                Spacer()
-                                Text(job.detail.isEmpty ? job.status.rawValue : "\(job.status.rawValue) \(job.detail)")
-                                    .font(.caption)
-                                    .foregroundStyle(job.status.color)
-                                    .lineLimit(1)
-                                if job.status == .done {
-                                    Button("显示") { runner.reveal(job) }
-                                        .buttonStyle(.borderless)
-                                        .font(.caption)
+                                // 任务进行中显示进度条：有百分比用确定进度，否则转圈
+                                if job.isWorking {
+                                    if job.progress > 0 {
+                                        ProgressView(value: min(1, max(0, job.progress)), total: 1)
+                                            .progressViewStyle(.linear)
+                                            .tint(job.status.color)
+                                    } else {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    }
                                 }
                             }
                             .padding(.vertical, 3)
