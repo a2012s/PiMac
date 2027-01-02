@@ -8,6 +8,11 @@
 
 ### 新增
 
+- **高风险改动独立复核（流程基建，限定路径与预算）**
+  - `docs/REVIEW_POLICY.md`：定义协议契约、会话切换/RPC 子进程、路径校验与 Git 破坏性操作、权限/密钥/认证/配对、三端传输五类高风险路径；普通改动仍为作者自测 + CI，只有命中高风险才由另一个新上下文 Agent 复核。固定复核包与预算（diff ≤ 800 行、估算 ≤ 30k input tokens、工具调用 ≤ 5 次、结论 1 轮 ≤ 300 字），不跑 `real-pi-full` / 模型轮次，不自动改代码、不强制多模型。
+  - `scripts/check-review-needed.mjs`：0 token 路径分类器（`--base` / `--files` / `--self-test`），每类高风险路径都有 self-test 用例，防止规则被删空；纳入 `check-all.sh`、`quality.yml` 的 gates 与周度巡检。
+  - `.github/pull_request_template.md`、`.github/ISSUE_TEMPLATE/agent_task.yml`、`docs/VERIFICATION.md`、`CONTRIBUTING.md`、`AGENTS.md`、`README.md` 补策略链接、分类命令与复核结论记录位。
+
 - **纯脚本周度巡检（0 模型 token）**
   - `scripts/weekly-patrol.sh`：只跑确定性脚本（版本号、架构 strict、协议 fixtures、事件覆盖、文档引用、基线棘轮、测试缺口、重复代码、已安装时的 semgrep），输出 Markdown 报告；有失败退出 1，不修改仓库文件、不调模型。
   - `.github/workflows/patrol.yml`：每周一 02:00 UTC（晚于 real-pi）+ 手动触发；追加 `npm outdated` / `pip list --outdated` 依赖漂移、近 15 次 quality 与近 5 次 real-pi 的运行结果（仅报告，人工判断 flaky）；上传 `patrol-report` artifact；仅当确定性检查失败时创建或更新一个 `patrol` 标签的 Issue，恢复全绿自动评论并关闭，不自动修复代码。

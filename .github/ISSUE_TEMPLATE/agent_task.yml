@@ -53,7 +53,7 @@ body:
     id: risk
     attributes:
       label: 风险等级
-      description: 高风险会触发新上下文 Agent 独立复核
+      description: 高风险会触发新上下文 Agent 独立复核；路径与预算见 docs/REVIEW_POLICY.md，可用 node scripts/check-review-needed.mjs --files 判定
       options:
         - 低（文档 / 测试 / 局部 UI）
         - 中（三端普通行为，无协议/权限变化）

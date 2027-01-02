@@ -39,6 +39,8 @@ jobs:
         run: node scripts/check-event-coverage.mjs --self-test >/dev/null && node scripts/check-event-coverage.mjs
       - name: 文档引用（符号名 + 规则自检）
         run: node scripts/check-doc-refs.mjs --self-test >/dev/null && node scripts/check-doc-refs.mjs
+      - name: 独立复核路径规则（自检）
+        run: node scripts/check-review-needed.mjs --self-test
       - run: node scripts/check-baseline-growth.mjs
       - run: node scripts/check-dup.mjs --report-only
 

@@ -39,6 +39,8 @@ step "协议样例与 schema 同步" node scripts/gen-protocol-fixtures.mjs --ch
 step "协议事件名 ↔ 三端实现" bash -c 'node scripts/check-event-coverage.mjs --self-test >/dev/null && node scripts/check-event-coverage.mjs' 
 # 文档里的行号锚点代码一动就错，改成符号名后由这个脚本守住（--self-test 顺带证明规则没失效）
 step "文档引用（符号名 + 规则自检）" node scripts/check-doc-refs.mjs --self-test
+# 高风险路径分类规则也要有自检：路径表被删空时，高风险改动会静默变成"不需要独立复核"
+step "独立复核路径规则（自检）" node scripts/check-review-needed.mjs --self-test
 step "基线只许减少" node scripts/check-baseline-growth.mjs
 step "重复代码（仅报告）" node scripts/check-dup.mjs --report-only
 # 覆盖率会被入口与装配代码抬起来，看不出"哪块根本没人碰"。这一步报出「测试里一次都没
