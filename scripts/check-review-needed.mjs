@@ -64,6 +64,22 @@ const RULES = [
       f.startsWith('macos/Sources/PiMacKit/Transport/') ||
       f === 'macos/Sources/PiMacKit/Support/WebSocketOpenCenter.swift',
   },
+  {
+    id: 'governance',
+    label: '门禁 / 规则 / CI 与复核策略自身',
+    match: (f) =>
+      f.startsWith('.github/') ||
+      f === 'AGENTS.md' ||
+      f === 'docs/REVIEW_POLICY.md' ||
+      f === 'docs/AI_QUALITY_RULES.md' ||
+      f === 'scripts/check-all.sh' ||
+      f === 'scripts/weekly-patrol.sh' ||
+      f.startsWith('scripts/check-') ||
+      f.startsWith('scripts/gate-') ||
+      f.startsWith('scripts/git-hooks/') ||
+      f === 'scripts/arch-baseline.json' ||
+      f === 'scripts/test-gap-allow.json',
+  },
 ]
 
 function normalize(file) {
@@ -106,15 +122,29 @@ const CASES = [
   { file: 'web/src/state/model.ts', high: true },
   { file: 'macos/Sources/PiMacKit/Transport/BridgeClient.swift', high: true },
   { file: 'macos/Sources/PiMacKit/Support/KeychainStore.swift', high: true },
-  // 低/中风险：文档、UI 视图、测试、普通脚本不触发
-  { file: 'docs/REVIEW_POLICY.md', high: false },
+  // 门禁 / 规则 / CI 自身：改这里能放宽判据或删掉自检，必须独立复核
+  { file: '.github/workflows/quality.yml', high: true },
+  { file: '.github/workflows/patrol.yml', high: true },
+  { file: '.github/pull_request_template.md', high: true },
+  { file: 'AGENTS.md', high: true },
+  { file: 'docs/REVIEW_POLICY.md', high: true },
+  { file: 'docs/AI_QUALITY_RULES.md', high: true },
+  { file: 'scripts/check-all.sh', high: true },
+  { file: 'scripts/check-review-needed.mjs', high: true },
+  { file: 'scripts/gate-release.sh', high: true },
+  { file: 'scripts/weekly-patrol.sh', high: true },
+  { file: 'scripts/git-hooks/post-commit', high: true },
+  { file: 'scripts/arch-baseline.json', high: true },
+  { file: 'scripts/test-gap-allow.json', high: true },
+  // 低/中风险：普通文档、UI 视图、测试不触发
   { file: 'README.md', high: false },
+  { file: 'CONTRIBUTING.md', high: false },
+  { file: 'docs/VERIFICATION.md', high: false },
+  { file: 'CHANGELOG.md', high: false },
   { file: 'picore/tests/test_paths.py', high: false },
   { file: 'web/src/components/UsageScreen.tsx', high: false },
   { file: 'web/tests/model.usage.test.ts', high: false },
   { file: 'macos/Sources/PiMacApp/Views/UsageView.swift', high: false },
-  { file: 'scripts/weekly-patrol.sh', high: false },
-  { file: 'scripts/check-review-needed.mjs', high: false },
 ]
 
 function selfTest() {

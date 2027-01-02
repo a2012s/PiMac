@@ -12,6 +12,10 @@
 
 ### 新增
 
+- **独立复核覆盖门禁与规则文件**
+  - `scripts/check-review-needed.mjs` 增加“门禁 / 规则 / CI 自身”高风险类别：`.github/**`、`AGENTS.md`、`docs/REVIEW_POLICY.md`、`docs/AI_QUALITY_RULES.md`、`scripts/check-all.sh`、`scripts/check-*.mjs`、`scripts/gate-*.sh`、`scripts/git-hooks/**`、`scripts/weekly-patrol.sh`、`scripts/arch-baseline.json`、`scripts/test-gap-allow.json`；self-test 同步补用例，改这些文件也会触发独立复核，避免悄悄放宽判据或删自检。
+  - `docs/REVIEW_POLICY.md`、`README.md`、`CONTRIBUTING.md` 同步路径说明。
+
 - **高风险改动独立复核（流程基建，限定路径与预算）**
   - `docs/REVIEW_POLICY.md`：定义协议契约、会话切换/RPC 子进程、路径校验与 Git 破坏性操作、权限/密钥/认证/配对、三端传输五类高风险路径；普通改动仍为作者自测 + CI，只有命中高风险才由另一个新上下文 Agent 复核。固定复核包与预算（diff ≤ 800 行、估算 ≤ 30k input tokens、工具调用 ≤ 5 次、结论 1 轮 ≤ 300 字），不跑 `real-pi-full` / 模型轮次，不自动改代码、不强制多模型。
   - `scripts/check-review-needed.mjs`：0 token 路径分类器（`--base` / `--files` / `--self-test`），每类高风险路径都有 self-test 用例，防止规则被删空；纳入 `check-all.sh`、`quality.yml` 的 gates 与周度巡检。

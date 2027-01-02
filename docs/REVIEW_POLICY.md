@@ -15,7 +15,8 @@ node scripts/check-review-needed.mjs --files protocol/bridge.schema.json
 - 输出 `独立复核：需要` 并列出命中文件 → 合并前必须完成本策略的独立复核。
 - 输出 `独立复核：不需要` → 按普通流程：作者自测 + 红→绿证据 + CI，不额外消耗复核 token。
 - 同一 PR 只要命中任一高风险路径，整个 PR 都需要复核，不按 diff 行数或“只改一行”豁免。
-- 普通测试、文档、脚本、UI 视图不命中；高风险路径的测试改动不单独触发，但应随对应实现一起送复核。
+- 普通测试、文档、UI 视图不命中；高风险路径的测试改动不单独触发，但应随对应实现一起送复核。
+- 本策略自身、门禁脚本、CI workflow、PR/Issue 模板与工程约束入口也在高风险范围内（见第 2 节“门禁 / 规则 / CI 自身”），防止悄悄放宽判据或删掉自检。
 - 分类规则由 `--self-test` 守住，`scripts/check-all.sh`、`.github/workflows/quality.yml` 的 `gates` 与周度巡检都会跑它，防止路径列表被删空后静默失效。
 
 ## 2. 高风险路径
@@ -29,6 +30,7 @@ node scripts/check-review-needed.mjs --files protocol/bridge.schema.json
 | 路径校验与文件 / Git 破坏性操作 | `picore/picore/paths.py`、`picore/picore/workspace.py` | 越界读写、符号链接绕过、checkout / revert 等不可逆工作区操作 |
 | 权限 / 密钥 / 认证 / 配对 | `picore/picore/security.py`、`picore/picore/permissions.py`、`picore/picore/secrets.py`、`picore/picore/devices.py`、`picore/picore/pairing.py`、`picore/picore/envpolicy.py`、`picore/picore/config.py`、`picore/picore/share.py`、`picore/picore/api/auth.py`、`picore/picore/api/ws.py`、`picore/picore/api/http.py`、`macos/Sources/PiMacKit/Domain/PermissionCenter.swift`、`macos/Sources/PiMacKit/Support/KeychainStore.swift` | 令牌 / 配对 / 密钥、权限审批、只读模式与路径边界入口 |
 | 三端传输与连接状态 | `web/src/bridge/**`、`web/src/state/model.ts`、`macos/Sources/PiMacKit/Transport/**`、`macos/Sources/PiMacKit/Support/WebSocketOpenCenter.swift` | 握手、重连、错误归一化、协议编解码，错了前端会静默失真 |
+| 门禁 / 规则 / CI 自身 | `.github/**`、`AGENTS.md`、`docs/REVIEW_POLICY.md`、`docs/AI_QUALITY_RULES.md`、`scripts/check-all.sh`、`scripts/check-*.mjs`、`scripts/gate-*.sh`、`scripts/git-hooks/**`、`scripts/weekly-patrol.sh`、`scripts/arch-baseline.json`、`scripts/test-gap-allow.json` | 改动能放宽判据、扩大白名单或删掉自检；必须由作者之外的新上下文 Agent 复核 |
 
 新增或重命名敏感模块时，同步更新本文档、分类脚本和它的 self-test。
 

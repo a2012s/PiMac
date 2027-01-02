@@ -122,7 +122,7 @@ cd web && PATH=/opt/homebrew/bin:$PATH node scripts/e2e-smoke.mjs
 - 验收探针：`picore/.venv/bin/python scripts/acceptance-probe.py --md 2>/dev/null` 输出一份量化报告（环境快照、冷启动握手耗时、N 项目并发 RSS、端口冲突时的报错质量），把 `docs/HUMAN-ACCEPTANCE.md` 里能自动化的那几项变成可重复测量；它用 `fake_pi` 起子进程，所以 RSS 代表 PiMac 包装层开销，不含模型推理。
 - 验证技能：`bash scripts/verify.sh --help`（`gate` / `probe` / `real-pi` / `real-pi-full` / `web-e2e`），每个功能面的启动命令、观察点、失败关键字、清理步骤与 PR 证据格式见 `docs/VERIFICATION.md`；日常优先跑确定性模式，不消耗模型 token。
 - 周度巡检（纯脚本，0 模型 token）：`bash scripts/weekly-patrol.sh --out /tmp/patrol-report.md` 跑确定性检查并输出 Markdown 报告；`.github/workflows/patrol.yml` 每周一自动跑，失败时维护一个 `patrol` Issue，只报告不自动修复。
-- 高风险改动独立复核：先跑 `node scripts/check-review-needed.mjs --base origin/main` 判定是否命中协议 / 会话 / 路径与 Git / 权限密钥 / 三端传输路径；命中时按 `docs/REVIEW_POLICY.md` 由新上下文 Agent 在固定输入包与预算内复核，普通改动不额外消耗 token。
+- 高风险改动独立复核：先跑 `node scripts/check-review-needed.mjs --base origin/main` 判定是否命中协议 / 会话 / 路径与 Git / 权限密钥 / 三端传输 / 门禁与 CI 自身路径；命中时按 `docs/REVIEW_POLICY.md` 由新上下文 Agent 在固定输入包与预算内复核，普通改动不额外消耗 token。
 - 打包 `PiMac.app`：`bash deploy/make_app_bundle.sh`（组装 + `plutil -lint` + ad-hoc 签名，末尾打印绝对路径），细节见 §5.3。
 - Web 冒烟可单跑场景：`node scripts/e2e-smoke.mjs --only pair` / `--only reconnect` / `--only readonly` / `--only rw`；工作目录默认 `${TMPDIR}/pimac-web-e2e`，产物默认 `${WORK}/artifacts`。
 - 最近一次实测（2027-01-01）：pytest `456 passed, 7 skipped`；`swift test` `Executed 133 tests, 0 failures`；`vitest run` `463 passed (32 files)`；真机 pi 回归 `3 passed, 1 skipped`（pi 1.10.0）；`node scripts/check-arch.mjs --diff`、`check-baseline-growth.mjs`、`check-doc-refs.mjs`、`check-version.mjs`、`gen-protocol-fixtures.mjs --check`、`check-event-coverage.mjs` 全绿。
