@@ -212,6 +212,15 @@ open "字幕工坊.app"
 
 封装失败不影响已生成的 `.zh.srt`，且不会覆盖原视频；拖入单个 `.srt` 时因没有对应视频会自动跳过封装。
 
+### 拖拽视频 + SRT 直接合并
+
+已经有了字幕文件、只想把它合进视频时，在 GUI 中**把视频和 `.srt` 一起拖进窗口**即可：跳过语音识别与翻译，直接软字幕封装，秒级完成。配对规则：优先按同名（忽略扩展名与大小写）配对；只拖入 1 个视频 + 1 个 SRT 时无需同名。命令行等价写法：
+
+```bash
+./auto_subtitle.command --merge 电影.mkv 电影.zh.srt
+# 可直接跟多组 --merge；也可与普通输入混用
+```
+
 播放器兼容性：
 
 - **IINA / mpv / VLC**：直接打开 `_带字幕` 文件即可，字幕默认显示，可在字幕菜单关闭或切换
@@ -270,6 +279,9 @@ ASR_BACKEND=cloud TRANSLATE_BACKEND=openai \
 
 # Apple 系统端侧识别 + 翻译（macOS 26+，完全离线、零成本）：
 ASR_BACKEND=apple TRANSLATE_BACKEND=apple SUB_LANG=ja ./auto_subtitle.command 电影.mkv
+
+# 已有 .srt，直接合并进视频（不识别、不翻译）：
+./auto_subtitle.command --merge 电影.mkv 电影.zh.srt
 ```
 
 ## 目录结构

@@ -6,7 +6,8 @@
 #   apple:  Apple 系统端侧 Translation 框架（macOS 26+，完全离线）
 # 其他：SUB_LANG=ja|ko|auto（默认 auto），SUB_BATCH=30
 #   MUX_VIDEO=1（默认）|0：翻译完成后把中文字幕封装进视频（软字幕，默认显示，播放器可隐藏）
-#     MP4/MOV → 原名_带字幕.mp4（mov_text，仅音频非 AAC 时转码）；其他 → 原名_带字幕.mkv（SRT，零重编码）
+#     MP4/MOV → 原名_带字幕.mp4（mov_text，仅音频非 AAC 时转码）；其他 → 原名_带字幕.mkv（SRT，视频 copy）
+# 合并模式：--merge <视频> <字幕.srt> 可重复；直接封装软字幕，不识别不翻译（供 GUI 拖拽视频+SRT）
 set -euo pipefail
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 export PYTHONUNBUFFERED=1
@@ -36,9 +37,25 @@ export TRANSLATE_BACKEND OLLAMA_HOST OLLAMA_MODEL
 export LLM_BASE_URL LLM_API_KEY LLM_MODEL LLM_TIMEOUT
 
 if [ "$#" -eq 0 ]; then
-  echo "把视频文件或 .srt 字幕文件拖到本图标上即可。"
+  echo "把视频文件或 .srt 字幕文件拖到本图标上即可；也可 --merge 视频 字幕.srt 直接合并。"
   exit 1
 fi
+
+# 参数解析：--merge <视频> <字幕.srt> 为直接合并对，其余为常规生成输入
+inputs=()
+merges=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --merge)
+      if [ "$#" -lt 3 ]; then
+        echo "--merge 需要视频和字幕两个参数"
+        exit 1
+      fi
+      merges+=("$2" "$3")
+      shift 3 ;;
+    *) inputs+=("$1"); shift ;;
+  esac
+done
 
 # 找到装有 mlx_qwen3_asr 的 Python（uv tool 安装的隔离环境）
 find_qwen_python() {
@@ -147,23 +164,25 @@ ensure_apple_tool() {
   fi
 }
 
-# ffmpeg/python3/curl 始终需要；whisper-vad 仅在 whisper/qwen 本地引擎时需要
-for c in ffmpeg python3 curl; do
+# ffmpeg/ffprobe/python3/curl 始终需要；whisper-vad 仅在本地识别引擎且需要识别时检查
+for c in ffmpeg ffprobe python3 curl; do
   command -v "$c" >/dev/null 2>&1 || { echo "缺少命令: $c"; exit 1; }
 done
-case "$ASR_BACKEND" in
-  cloud|apple) ;;
-  *) command -v whisper-vad-speech-segments >/dev/null 2>&1 || { echo "缺少命令: whisper-vad-speech-segments"; exit 1; } ;;
-esac
 
-# 是否需要语音识别（只有拖入视频时才需要下载语音模型）
+# 是否需要语音识别（只有常规视频输入时才需要下载语音模型；合并模式不识别）
 needs_asr=0
-for input in "$@"; do
+for input in ${inputs[@]+"${inputs[@]}"}; do
   case "${input##*.}" in
     srt|SRT) ;;
     *) needs_asr=1 ;;
   esac
 done
+if [ "$needs_asr" -eq 1 ]; then
+  case "$ASR_BACKEND" in
+    cloud|apple) ;;
+    *) command -v whisper-vad-speech-segments >/dev/null 2>&1 || { echo "缺少命令: whisper-vad-speech-segments"; exit 1; } ;;
+  esac
+fi
 
 USE_QWEN=0
 USE_CLOUD=0
@@ -239,7 +258,24 @@ if [ "$needs_asr" -eq 1 ] && [ "$USE_CLOUD" -eq 0 ] && [ "$USE_APPLE" -eq 0 ]; t
   fi
 fi
 
-# 翻译后端检查：在线模式不需要 Ollama；Apple 系统翻译完全离线，无需 API 或模型下载脚本
+# 合并模式：直接把用户提供的 SRT 软字幕封装进视频，不识别、不翻译
+if [ "${#merges[@]}" -gt 0 ]; then
+  while [ "${#merges[@]}" -ge 2 ]; do
+    mvideo="${merges[0]}"
+    msrt="${merges[1]}"
+    merges=("${merges[@]:2}")
+    [ -f "$mvideo" ] || { echo "跳过（不是文件）: $mvideo"; continue; }
+    [ -f "$msrt" ] || { echo "跳过（字幕不存在）: $msrt"; continue; }
+    echo "==== 处理: $mvideo ===="
+    echo "合并模式：直接封装 SRT 软字幕（不识别、不翻译）"
+    mux_subtitle "$mvideo" "$msrt" "${mvideo%.*}"
+  done
+fi
+
+# 翻译后端检查：仅常规生成任务需要；合并模式跳过
+if [ "${#inputs[@]}" -eq 0 ]; then
+  exit 0
+fi
 if [ "$TRANSLATE_BACKEND" = "apple" ]; then
   ensure_apple_tool
 elif [ "$TRANSLATE_BACKEND" = "ollama" ]; then
@@ -260,7 +296,7 @@ else
   [ -n "${LLM_MODEL:-}" ] || { echo "在线模式缺少 LLM_MODEL"; exit 1; }
 fi
 
-for input in "$@"; do
+for input in ${inputs[@]+"${inputs[@]}"}; do
   [ -f "$input" ] || { echo "跳过（不是文件）: $input"; continue; }
   case "$input" in
     *.*) ext="${input##*.}" ;;

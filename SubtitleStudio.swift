@@ -95,13 +95,14 @@ enum JobStatus: String {
     case extracting = "抽取音频"
     case recognizing = "语音识别"
     case translating = "翻译中"
+    case muxing = "封装中"
     case done = "完成"
     case failed = "失败"
 
     var color: Color {
         switch self {
         case .waiting: return .secondary
-        case .extracting, .recognizing, .translating: return .orange
+        case .extracting, .recognizing, .translating, .muxing: return .orange
         case .done: return .green
         case .failed: return .red
         }
@@ -111,6 +112,7 @@ enum JobStatus: String {
 struct Job: Identifiable, Equatable {
     let id = UUID()
     let url: URL
+    var mergeSRT: URL? = nil   // 非空表示「视频 + SRT 直接合并」任务，不识别不翻译
     var status: JobStatus = .waiting
     var outputURL: URL?
     var durationSeconds: Double = 0
@@ -714,8 +716,37 @@ final class SubtitleRunner: ObservableObject {
     var doneCount: Int { jobs.filter { $0.status == .done }.count }
 
     func add(_ urls: [URL]) {
-        for url in urls {
-            guard url.isFileURL else { continue }
+        let files = urls.filter { $0.isFileURL }
+        let srtFiles = files.filter { $0.pathExtension.lowercased() == "srt" }
+        let videoFiles = files.filter { $0.pathExtension.lowercased() != "srt" }
+
+        // 同时拖入视频与 SRT：优先按同名配对（忽略扩展名与大小写）；
+        // 仅 1 个视频 + 1 个 SRT 时无需同名。其余按常规生成任务处理。
+        var paired: [(URL, URL)] = []
+        var usedSRT = Set<String>()
+        if !srtFiles.isEmpty {
+            for video in videoFiles {
+                let stem = video.deletingPathExtension().lastPathComponent.lowercased()
+                if let match = srtFiles.first(where: {
+                    $0.deletingPathExtension().lastPathComponent.lowercased() == stem
+                }) {
+                    paired.append((video, match))
+                    usedSRT.insert(match.path)
+                }
+            }
+            if paired.isEmpty && videoFiles.count == 1 && srtFiles.count == 1 {
+                paired.append((videoFiles[0], srtFiles[0]))
+                usedSRT.insert(srtFiles[0].path)
+            }
+        }
+
+        for (video, srt) in paired {
+            guard !jobs.contains(where: { $0.url.path == video.path }) else { continue }
+            jobs.append(Job(url: video, mergeSRT: srt))
+            appendLog("已配对合并：\(video.lastPathComponent) + \(srt.lastPathComponent)")
+        }
+        for url in files where !usedSRT.contains(url.path)
+            && !paired.contains(where: { $0.0.path == url.path }) {
             if jobs.contains(where: { $0.url.path == url.path }) { continue }
             jobs.append(Job(url: url))
         }
@@ -741,11 +772,16 @@ final class SubtitleRunner: ObservableObject {
         isRunning = true
         startedAt = Date()
         openLogFile()
-        appendLog("启动：\(pending.count) 个待处理文件，翻译后端 \(backend.label)")
+        let mergeCount = pending.filter { $0.mergeSRT != nil }.count
+        appendLog("启动：\(pending.count) 个待处理文件（其中 \(mergeCount) 个视频+SRT 直接合并），翻译后端 \(backend.label)")
 
+        let args = pending.flatMap { job -> [String] in
+            if let srt = job.mergeSRT { return ["--merge", job.url.path, srt.path] }
+            return [job.url.path]
+        }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/bash")
-        proc.arguments = [script.path] + pending.map { $0.url.path }
+        proc.arguments = [script.path] + args
         var env = ProcessInfo.processInfo.environment
         env["SUB_LANG"] = language.rawValue
         env["ASR_BACKEND"] = asrBackend.rawValue
@@ -921,6 +957,12 @@ final class SubtitleRunner: ObservableObject {
             if let idx = currentIndex {
                 jobs[idx].progress = 1
                 putDetail(idx, trimmed)
+            }
+        } else if trimmed.contains("合并模式：") {
+            setStatus(currentPath, .muxing)
+            if let idx = currentIndex {
+                jobs[idx].progress = 0.5
+                putDetail(idx, "封装中")
             }
         } else if trimmed.contains("翻译成中文") || trimmed.contains("检测到 SRT") {
             setStatus(currentPath, .translating)
@@ -1145,7 +1187,7 @@ struct ContentView: View {
                         .foregroundStyle(Color.accentColor)
                     Text(runner.isRunning ? "正在处理中…" : "把视频或 .srt 文件拖到这里")
                         .font(.headline)
-                    Text("支持 mp4 / mkv / mov / rmvb / srt，可一次拖入多个；保留原语言 .srt，并可选封装带字幕视频")
+                    Text("拖入视频自动生成中文字幕；视频 + .srt 一起拖入可直接合并封装（默认显示，可隐藏）")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Button("或点击选择文件") { showImporter = true }
@@ -1262,7 +1304,11 @@ struct ContentView: View {
                                     .foregroundStyle(.secondary)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(job.url.lastPathComponent).font(.system(size: 13, weight: .medium))
-                                    if let out = job.outputURL {
+                                    if let srt = job.mergeSRT {
+                                        Text("合并字幕：\(srt.lastPathComponent)")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    } else if let out = job.outputURL {
                                         Text(out.lastPathComponent)
                                             .font(.caption2)
                                             .foregroundStyle(.secondary)
