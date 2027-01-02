@@ -22,12 +22,14 @@ enum LanguageMode: String, CaseIterable, Identifiable {
 enum TranslateBackend: String, CaseIterable, Identifiable {
     case ollama = "ollama"
     case online = "openai"
+    case apple = "apple"
 
     var id: String { rawValue }
     var label: String {
         switch self {
         case .ollama: return "本地 Ollama"
         case .online: return "在线 API"
+        case .apple: return "Apple 系统（离线）"
         }
     }
 }
@@ -71,6 +73,7 @@ enum AsrBackend: String, CaseIterable, Identifiable {
     case qwen = "qwen"
     case whisper = "whisper"
     case cloud = "cloud"
+    case apple = "apple"
 
     var id: String { rawValue }
     var label: String {
@@ -79,6 +82,7 @@ enum AsrBackend: String, CaseIterable, Identifiable {
         case .qwen: return "Qwen3-ASR-1.7B"
         case .whisper: return "Whisper large-v3"
         case .cloud: return "云端（最准，需 API / 上传）"
+        case .apple: return "Apple 系统（离线）"
         }
     }
 
@@ -140,17 +144,93 @@ final class EnvironmentChecker: ObservableObject {
     private let vadModelName = "ggml-silero-v5.1.2.bin"
     private let qwenModelName = "Qwen3-ASR-1.7B-8bit"
     private let qwenAlignerName = "Qwen3-ForcedAligner-0.6B"
+    private let appleToolPath = NSHomeDirectory() + "/.cache/subtitle-studio/asr_apple"
 
-    func check(config: TranslationConfig, asrBackend: AsrBackend = .auto) async {
+    /// 调用内置 asr_apple.swift 的 check 子命令，获取系统语音/翻译模型与 AssetInventory.status 实时状态
+    nonisolated private func appleStatus(lang: String) async -> (available: Bool, speechNeeded: [String], translationStatus: String, error: String) {
+        let src = Bundle.main.url(forResource: "asr_apple", withExtension: "swift")?.path ?? ""
+        guard !src.isEmpty else {
+            return (false, [], "", "找不到内置 asr_apple.swift")
+        }
+        let tool = appleToolPath
+        let command = """
+        APPLE_SRC='\(src)'; APPLE_TOOL='\(tool)'; APPLE_LANG='\(lang)'
+        if [ ! -x "$APPLE_TOOL" ] || [ "$APPLE_SRC" -nt "$APPLE_TOOL" ]; then
+          mkdir -p "$(dirname "$APPLE_TOOL")"
+          swiftc -O -disable-sandbox -parse-as-library -target arm64-apple-macosx26.0 "$APPLE_SRC" -o "$APPLE_TOOL.new" 2>/dev/null && mv "$APPLE_TOOL.new" "$APPLE_TOOL" || exit 3
+        fi
+        "$APPLE_TOOL" check --lang "$APPLE_LANG"
+        """
+        let raw = await Task.detached(priority: .utility) { self.shell(command) }.value
+        guard let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return (false, [], "", raw.isEmpty ? "Apple 后端检查失败（swiftc 或系统框架不可用）" : raw)
+        }
+        return (
+            obj["speechAvailable"] as? Bool ?? false,
+            obj["speechNeeded"] as? [String] ?? [],
+            obj["translationStatus"] as? String ?? "",
+            ""
+        )
+    }
+
+    func check(config: TranslationConfig, asrBackend: AsrBackend = .auto, language: LanguageMode = .japanese) async {
         isChecking = true
         var result: [EnvItem] = []
-        // 云端识别由服务端完成，不需要本机 whisper / VAD / Qwen3-ASR 模型
+        // 云端识别由服务端完成；Apple 系统后端使用系统框架，两者都不需要 whisper / VAD / Qwen3-ASR
         let cloudASR = (asrBackend == .cloud)
+        let appleASR = (asrBackend == .apple)
+        let appleTranslate = (config.backend == .apple)
+        let needsApple = appleASR || appleTranslate
+        let legacyLocalRequired = !cloudASR && !appleASR
+        let appleLangCode = language == .korean ? "ko" : "ja"
+        let appleLangLabel = language == .korean ? "韩语" : "日语"
 
         let ffmpeg = findBinary(["ffmpeg"])
         result.append(EnvItem(
             id: "ffmpeg", title: "ffmpeg（音频抽取）", ok: ffmpeg != nil,
             detail: ffmpeg ?? "未找到", fix: "brew install ffmpeg", required: true))
+
+        if needsApple {
+            let os = ProcessInfo.processInfo.operatingSystemVersion
+            let osOK = os.majorVersion > 26 || (os.majorVersion == 26 && os.minorVersion >= 0)
+            result.append(EnvItem(
+                id: "apple-macos", title: "macOS 26 及以上（Apple 端侧模型）", ok: osOK,
+                detail: String(format: "当前 macOS %d.%d.%d", os.majorVersion, os.minorVersion, os.patchVersion),
+                fix: "Apple 系统 Speech / Translation 框架需要 macOS 26 或更高版本；当前可改用云端或本地 Qwen3/Whisper 引擎",
+                required: true))
+            if osOK {
+                let st = await appleStatus(lang: appleLangCode)
+                let toolOK = st.error.isEmpty
+                result.append(EnvItem(
+                    id: "apple-tool", title: "Apple 系统后端工具（asr_apple）", ok: toolOK,
+                    detail: toolOK ? "已就绪（首次检查会自动编译）" : st.error,
+                    fix: "确认已安装 Xcode Command Line Tools（xcode-select --install）",
+                    required: true))
+                if appleASR {
+                    let needed = st.speechNeeded
+                    result.append(EnvItem(
+                        id: "apple-asr-model",
+                        title: "Apple 端侧\(appleLangLabel)语音模型（离线）",
+                        ok: toolOK && st.available && needed.isEmpty,
+                        detail: needed.isEmpty
+                            ? (st.available ? "已安装" : "SpeechTranscriber 不可用")
+                            : "需下载\(appleLangLabel)语言包：\(needed.joined(separator: "、"))",
+                        fix: "\"$HOME/.cache/subtitle-studio/asr_apple\" install --lang \(appleLangCode)",
+                        required: true))
+                }
+                if appleTranslate {
+                    let trOK = st.translationStatus == "installed"
+                    result.append(EnvItem(
+                        id: "apple-translate-model",
+                        title: "Apple 端侧翻译语言包（\(appleLangLabel) → 简体中文，离线）",
+                        ok: toolOK && trOK,
+                        detail: trOK ? "已安装" : "需下载翻译语言包（当前状态：\(st.translationStatus.isEmpty ? "未知" : st.translationStatus)）",
+                        fix: "\"$HOME/.cache/subtitle-studio/asr_apple\" install --lang \(appleLangCode) --target zh-Hans（会自动打开「系统设置 → 通用 → 语言与地区 → 翻译语言」，请下载对应语言后点「重新检查」）",
+                        required: true))
+                }
+            }
+        }
 
         if cloudASR {
             // 云端识别：本地无需语音模型 / VAD / Qwen3-ASR，只需可用的 API 配置
@@ -168,12 +248,12 @@ final class EnvironmentChecker: ObservableObject {
         let whisper = findBinary(["whisper-cli"])
         result.append(EnvItem(
             id: "whisper", title: "whisper-cli（语音识别）", ok: whisper != nil,
-            detail: whisper ?? "未找到", fix: "brew install whisper-cpp", required: !cloudASR))
+            detail: whisper ?? "未找到", fix: "brew install whisper-cpp", required: legacyLocalRequired))
 
         let vadSeg = findBinary(["whisper-vad-speech-segments"])
         result.append(EnvItem(
             id: "vad-segments", title: "whisper-vad-speech-segments（分块人声分段）", ok: vadSeg != nil,
-            detail: vadSeg ?? "未找到", fix: "brew reinstall whisper-cpp", required: !cloudASR))
+            detail: vadSeg ?? "未找到", fix: "brew reinstall whisper-cpp", required: legacyLocalRequired))
 
         let qwenPython = findQwenPython()
         result.append(EnvItem(
@@ -200,7 +280,9 @@ final class EnvironmentChecker: ObservableObject {
             fix: "开始识别时会自动下载；也可执行 python3 asr_qwen.py --download",
             required: false))
 
-        if config.backend == .ollama {
+        if config.backend == .apple {
+            // Apple 系统翻译无需 Ollama / API Key；语言包状态由 apple-translate-model 检查项动态报告
+        } else if config.backend == .ollama {
             let ollamaCLI = findBinary(["ollama"])
             result.append(EnvItem(
                 id: "ollama-cli", title: "Ollama 命令行", ok: ollamaCLI != nil,
@@ -244,7 +326,7 @@ final class EnvironmentChecker: ObservableObject {
             id: "whisper-model", title: "语音模型 large-v3（高精度）", ok: modelOK,
             detail: modelOK ? String(format: "%.2f GB", Double(modelSize) / 1_073_741_824) : "未下载或文件不完整",
             fix: "mkdir -p ~/.cache/whisper && curl -L -o ~/.cache/whisper/\(whisperModelName) https://hf-mirror.com/ggerganov/whisper.cpp/resolve/main/\(whisperModelName)",
-            required: !cloudASR))
+            required: legacyLocalRequired))
 
         let vadURL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".cache/whisper/\(vadModelName)")
@@ -254,7 +336,7 @@ final class EnvironmentChecker: ObservableObject {
             id: "vad-model", title: "VAD 模型 silero-v5.1.2（抑制无对白片段幻觉）", ok: vadOK,
             detail: vadOK ? String(format: "%.0f KB，已启用", Double(vadSize) / 1024) : "未下载或文件不完整",
             fix: "mkdir -p ~/.cache/whisper && curl -L -o ~/.cache/whisper/\(vadModelName) https://hf-mirror.com/ggml-org/whisper-vad/resolve/main/\(vadModelName)",
-            required: !cloudASR))
+            required: legacyLocalRequired))
 
         let brew = findBinary(["brew"])
         result.append(EnvItem(
@@ -283,6 +365,7 @@ final class EnvironmentChecker: ObservableObject {
 
     func workbuddyPrompt(config: TranslationConfig, asrBackend: AsrBackend = .auto) -> String {
         let cloudASR = (asrBackend == .cloud)
+        let appleASR = (asrBackend == .apple)
         let osVersion = shell("sw_vers -productVersion")
         let build = shell("sw_vers -buildVersion")
         let chip = shell("sysctl -n machdep.cpu.brand_string")
@@ -295,10 +378,14 @@ final class EnvironmentChecker: ObservableObject {
 
         let backendLine = config.backend == .online
             ? "- 翻译后端：在线 API（Base URL：\(config.baseURL)，模型：\(config.apiModel)，密钥请用户在 GUI 内填写）"
-            : "- 翻译后端：本地 Ollama，模型：\(config.ollamaModel)"
+            : (config.backend == .apple
+                ? "- 翻译后端：Apple 系统端侧 Translation（macOS 26+，完全离线，需系统翻译语言包）"
+                : "- 翻译后端：本地 Ollama，模型：\(config.ollamaModel)")
         let asrLine = cloudASR
             ? "- 语音识别：云端 qwen-audio-3.0-asr-flash（需 API Base URL + Key，音频会上传；无需本地模型）"
-            : "- 语音识别：本地引擎（Qwen3-ASR-1.7B 优先，回退 Whisper large-v3）"
+            : (appleASR
+                ? "- 语音识别：Apple 系统端侧 SpeechAnalyzer（macOS 26+，完全离线，需系统语音语言包）"
+                : "- 语音识别：本地引擎（Qwen3-ASR-1.7B 优先，回退 Whisper large-v3）")
 
         let stepLocal = """
         1. 安装缺失的命令行工具（ffmpeg、whisper.cpp）。
@@ -310,6 +397,12 @@ final class EnvironmentChecker: ObservableObject {
         2. 在 App「API 设置」填写支持 DashScope generation 协议的服务商 Base URL 与 API Key（云端识别与在线翻译共用），并点「测试连接」验证。
         3. 确认该服务商已开通 qwen-audio-3.0-asr-flash 音频识别模型；如端点不同，可用环境变量 ASR_CLOUD_BASE_URL 指定。
         """
+        let stepApple = """
+        1. 确认 macOS 26+ 与 Apple Silicon，安装 Xcode Command Line Tools（xcode-select --install）。
+        2. 执行 "$HOME/.cache/subtitle-studio/asr_apple" install --lang ja（韩语用 ko），按系统弹窗确认下载语音与翻译语言包。
+        3. 执行 "$HOME/.cache/subtitle-studio/asr_apple" check --lang ja 确认 ready=true；Apple 后端不需要 whisper / Qwen3 模型，也不上传音频。
+        """
+        let steps = cloudASR ? stepCloud : (appleASR || config.backend == .apple ? stepApple : stepLocal)
 
         return """
         我在 macOS 上使用「字幕工坊」App 生成日/韩影视的中文字幕。当前环境检查如下，请帮我补齐缺失项并实际验证可用。
@@ -325,7 +418,7 @@ final class EnvironmentChecker: ObservableObject {
         \(lines)
 
         【请执行】
-        \(cloudASR ? stepCloud : stepLocal)
+        \(steps)
         4. 重新打开「字幕工坊」，确认环境检查面板中必需项全部为“就绪”。
         5. 如果发现 App 源码或内置脚本有兼容问题，直接修复并重新编译。
 
@@ -343,7 +436,7 @@ final class EnvironmentChecker: ObservableObject {
         if items.first(where: { $0.id == "ffmpeg" })?.ok == false {
             commands.append("brew install ffmpeg")
         }
-        if !cloudASR {
+        if !cloudASR && asrBackend != .apple {
             if items.first(where: { $0.id == "whisper" })?.ok == false {
                 commands.append("brew install whisper-cpp")
             }
@@ -366,11 +459,18 @@ final class EnvironmentChecker: ObservableObject {
                 commands.append("ollama pull \(config.ollamaModel)")
             }
         }
-        if items.first(where: { $0.id == "whisper-model" })?.ok == false {
+        if asrBackend == .apple || config.backend == .apple {
+            for id in ["apple-asr-model", "apple-translate-model"] {
+                if let item = items.first(where: { $0.id == id }), !item.ok {
+                    commands.append(item.fix)
+                }
+            }
+        }
+        if asrBackend != .apple && items.first(where: { $0.id == "whisper-model" })?.ok == false {
             commands.append("mkdir -p ~/.cache/whisper")
             commands.append("curl -L -o ~/.cache/whisper/ggml-large-v3.bin https://hf-mirror.com/ggerganov/whisper.cpp/resolve/main/ggml-large-v3.bin")
         }
-        if items.first(where: { $0.id == "vad-model" })?.ok == false {
+        if asrBackend != .apple && items.first(where: { $0.id == "vad-model" })?.ok == false {
             commands.append("mkdir -p ~/.cache/whisper")
             commands.append("curl -L -o ~/.cache/whisper/ggml-silero-v5.1.2.bin https://hf-mirror.com/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin")
         }
@@ -433,7 +533,7 @@ final class EnvironmentChecker: ObservableObject {
         return nil
     }
 
-    private func shell(_ command: String) -> String {
+    nonisolated private func shell(_ command: String) -> String {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/bash")
         task.arguments = ["-lc", command]
@@ -456,6 +556,48 @@ final class ConnectionTester: ObservableObject {
     @Published var succeeded: Bool?
 
     func test(config: TranslationConfig) async {
+        if config.backend == .apple {
+            isTesting = true
+            succeeded = nil
+            result = "正在检查 Apple 端侧翻译…"
+            let src = Bundle.main.url(forResource: "asr_apple", withExtension: "swift")?.path ?? ""
+            let command = """
+            APPLE_SRC='\(src)'; APPLE_TOOL="$HOME/.cache/subtitle-studio/asr_apple"
+            if [ ! -x "$APPLE_TOOL" ] || [ "$APPLE_SRC" -nt "$APPLE_TOOL" ]; then
+              mkdir -p "$(dirname "$APPLE_TOOL")"
+              swiftc -O -disable-sandbox -parse-as-library -target arm64-apple-macosx26.0 "$APPLE_SRC" -o "$APPLE_TOOL.new" 2>/dev/null && mv "$APPLE_TOOL.new" "$APPLE_TOOL" || exit 3
+            fi
+            "$APPLE_TOOL" test --source ja --target zh-Hans
+            """
+            let outcome: (Bool, String) = await Task.detached(priority: .userInitiated) {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+                proc.arguments = ["-lc", command]
+                let out = Pipe()
+                let err = Pipe()
+                proc.standardOutput = out
+                proc.standardError = err
+                do {
+                    try proc.run()
+                    let data = out.fileHandleForReading.readDataToEndOfFile()
+                    let errData = err.fileHandleForReading.readDataToEndOfFile()
+                    proc.waitUntilExit()
+                    if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let ok = json["ok"] as? Bool, let detail = json["detail"] as? String {
+                        return (ok, detail)
+                    }
+                    let stdout = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let stderr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    return (false, "无法解析 Apple 后端测试输出：\(stdout.isEmpty ? stderr : stdout)")
+                } catch {
+                    return (false, "启动测试失败：\(error.localizedDescription)")
+                }
+            }.value
+            isTesting = false
+            succeeded = outcome.0
+            result = outcome.1
+            return
+        }
         guard let script = Bundle.main.url(forResource: "translate_srt", withExtension: "py") else {
             result = "找不到内置脚本 translate_srt.py"
             succeeded = false
@@ -892,6 +1034,7 @@ struct ContentView: View {
             }
         }
         .onChange(of: runner.asrBackend) { _, _ in recheck() }
+        .onChange(of: runner.language) { _, _ in recheck() }
         .onChange(of: runner.backend) { _, _ in recheck() }
         .onChange(of: runner.model) { _, _ in recheck() }
         .onChange(of: runner.apiBaseURL) { _, _ in recheck() }
@@ -912,7 +1055,7 @@ struct ContentView: View {
     }
 
     private func recheck() {
-        Task { await checker.check(config: runner.config, asrBackend: runner.asrBackend) }
+        Task { await checker.check(config: runner.config, asrBackend: runner.asrBackend, language: runner.language) }
     }
 
     private var header: some View {
@@ -944,7 +1087,9 @@ struct ContentView: View {
                 Text(checker.isChecking ? "正在检查运行环境…" : (missing.isEmpty ? "环境就绪" : "缺少 \(missing.count) 项必需环境"))
                     .font(.subheadline.bold())
                 Text(missing.isEmpty
-                     ? (runner.asrBackend == .cloud ? "ffmpeg / 云端识别 / API 配置均可用" : (runner.backend == .online ? "ffmpeg / 语音识别 / API 配置均可用" : "ffmpeg / 语音识别 / Ollama / 模型均可用"))
+                     ? (runner.asrBackend == .cloud ? "ffmpeg / 云端识别 / API 配置均可用"
+                        : (runner.asrBackend == .apple || runner.backend == .apple ? "ffmpeg / Apple 端侧模型均可用（完全离线）"
+                           : (runner.backend == .online ? "ffmpeg / 语音识别 / API 配置均可用" : "ffmpeg / 语音识别 / Ollama / 模型均可用")))
                      : missing.map { $0.title }.joined(separator: "、"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1019,9 +1164,17 @@ struct ContentView: View {
                     ForEach(TranslateBackend.allCases) { Text($0.label).tag($0) }
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 230)
+                .frame(width: 300)
 
-                if runner.backend == .ollama {
+                if runner.backend == .apple {
+                    HStack(spacing: 4) {
+                        Image(systemName: "lock.shield")
+                        Text("Apple 端侧模型 · 离线")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(width: 200, alignment: .leading)
+                } else if runner.backend == .ollama {
                     Picker("本地模型", selection: $runner.model) {
                         Text("qwen3:14b（质量优先）").tag("qwen3:14b")
                         Text("qwen3.5:9b（速度优先）").tag("qwen3.5:9b")
@@ -1269,13 +1422,18 @@ struct ContentView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 520)
+                .frame(width: 660)
                 Spacer()
             }
             if runner.asrBackend == .cloud {
-                Text("云端引擎会把音频上传到你配置的 API 服务商，准确度最高但会产生流量费用；其余三种在本地完成，视频不离开本机。")
+                Text("云端引擎会把音频上传到你配置的 API 服务商，准确度最高但会产生流量费用；其余引擎在本地完成，视频不离开本机。")
                     .font(.caption)
                     .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else if runner.asrBackend == .apple || runner.backend == .apple {
+                Text("Apple 系统后端使用 macOS 26+ 端侧 Speech / Translation 框架，音频与字幕均不上传；首次使用需按系统提示下载语言包（可在「环境检查」查看状态）。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
@@ -1322,7 +1480,7 @@ struct ContentView: View {
             }
         }
         .padding(18)
-        .frame(minWidth: 680, minHeight: 520)
+        .frame(minWidth: 760, minHeight: 520)
     }
 
     private var apiSettingsSheet: some View {
@@ -1425,6 +1583,33 @@ struct APISettingsView: View {
                     Text("密钥只保存在本机 UserDefaults，不会上传到本项目服务器。字幕文本会发送给所选 API 服务商处理。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                } else if runner.backend == .apple {
+                    Text("Apple 系统端侧翻译（macOS 26+，Translation 框架）")
+                        .font(.subheadline.bold())
+                    Text("无需 API Key、无需 Ollama，字幕文本不离开本机。首次使用需下载 ja/ko → 简体中文翻译语言包，可在「环境检查」查看并一键复制安装命令。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    HStack {
+                        Button {
+                            Task { await tester.test(config: runner.config) }
+                        } label: {
+                            if tester.isTesting {
+                                ProgressView().controlSize(.small)
+                                Text("测试中…")
+                            } else {
+                                Text("测试 Apple 端侧翻译")
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(tester.isTesting)
+                        Spacer()
+                    }
+                    if !tester.result.isEmpty {
+                        Text(tester.result)
+                            .font(.caption)
+                            .foregroundStyle(tester.succeeded == true ? Color.green : Color.orange)
+                            .textSelection(.enabled)
+                    }
                 } else {
                     Picker("本地模型", selection: $runner.model) {
                         Text("qwen3:14b（质量优先）").tag("qwen3:14b")

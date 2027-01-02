@@ -1,8 +1,9 @@
 #!/bin/bash
 # 拖入视频（mp4/mkv/mov...）或已有 .srt → 输出同名 .zh.srt
-# 翻译后端：TRANSLATE_BACKEND=ollama（默认）|openai
+# 翻译后端：TRANSLATE_BACKEND=ollama（默认）|openai|apple
 #   ollama: OLLAMA_HOST、OLLAMA_MODEL
 #   openai: LLM_BASE_URL、LLM_API_KEY、LLM_MODEL（OpenAI 兼容 /chat/completions）
+#   apple:  Apple 系统端侧 Translation 框架（macOS 26+，完全离线）
 # 其他：SUB_LANG=ja|ko|auto（默认 auto），SUB_BATCH=30
 set -euo pipefail
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -15,8 +16,9 @@ MODEL_URL_FALLBACK="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/gg
 VAD_MODEL_PATH="${SUB_VAD_MODEL:-$HOME/.cache/whisper/ggml-silero-v5.1.2.bin}"
 VAD_MODEL_URL="${SUB_VAD_MODEL_URL:-https://hf-mirror.com/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin}"
 VAD_MODEL_URL_FALLBACK="https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin"
-# 语音识别后端：auto（默认，有 Qwen3-ASR 时优先用）| qwen | whisper | cloud
+# 语音识别后端：auto（默认，有 Qwen3-ASR 时优先用）| qwen | whisper | cloud | apple
 #   cloud: 云端 qwen-audio-3.0-asr-flash，复用 LLM_BASE_URL / LLM_API_KEY，音频会上传
+#   apple: Apple 系统端侧 SpeechAnalyzer/SpeechTranscriber（macOS 26+，完全离线）
 ASR_BACKEND="${ASR_BACKEND:-auto}"
 QWEN_ASR_MODEL="${QWEN_ASR_MODEL:-$HOME/.cache/qwen3-asr/Qwen3-ASR-1.7B-8bit}"
 QWEN_ASR_ALIGNER="${QWEN_ASR_ALIGNER:-$HOME/.cache/qwen3-asr/Qwen3-ForcedAligner-0.6B}"
@@ -55,13 +57,54 @@ find_qwen_python() {
   return 1
 }
 
-# ffmpeg/python3/curl 始终需要；whisper-vad 仅在本地引擎（非云端）时需要
+APPLE_TOOL="$HOME/.cache/subtitle-studio/asr_apple"
+APPLE_TARGET="arm64-apple-macosx26.0"
+
+detect_srt_lang() {
+  python3 - "$1" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8", errors="ignore").read(200000)
+if re.search(r"[\u3040-\u30ff]", text):
+    print("ja")
+elif re.search(r"[\uac00-\ud7af]", text):
+    print("ko")
+elif re.search(r"[\u4e00-\u9fff]", text):
+    print("zh")
+else:
+    print("ja")
+PY
+}
+
+ensure_apple_tool() {
+  local stamp src_hash
+  if ! command -v swiftc >/dev/null 2>&1; then
+    echo "缺少 swiftc：Apple 系统后端需要 Xcode Command Line Tools（xcode-select --install）。"
+    exit 1
+  fi
+  if [ "$(uname -m)" != "arm64" ]; then
+    echo "Apple 系统后端仅支持 Apple Silicon。"
+    exit 1
+  fi
+  src_hash="$(shasum -a 256 "$SCRIPT_DIR/asr_apple.swift" | awk '{print $1}')"
+  stamp="${src_hash}:${APPLE_TARGET}"
+  if [ ! -x "$APPLE_TOOL" ] || [ "$(cat "$APPLE_TOOL.stamp" 2>/dev/null || true)" != "$stamp" ]; then
+    echo "编译 Apple 系统后端工具..."
+    mkdir -p "$(dirname "$APPLE_TOOL")"
+    swiftc -O -disable-sandbox -parse-as-library -target "$APPLE_TARGET" \
+      "$SCRIPT_DIR/asr_apple.swift" -o "$APPLE_TOOL.new" || { echo "Apple 后端编译失败"; exit 1; }
+    mv "$APPLE_TOOL.new" "$APPLE_TOOL"
+    printf '%s' "$stamp" > "$APPLE_TOOL.stamp"
+  fi
+}
+
+# ffmpeg/python3/curl 始终需要；whisper-vad 仅在 whisper/qwen 本地引擎时需要
 for c in ffmpeg python3 curl; do
   command -v "$c" >/dev/null 2>&1 || { echo "缺少命令: $c"; exit 1; }
 done
-if [ "${ASR_BACKEND:-auto}" != "cloud" ]; then
-  command -v whisper-vad-speech-segments >/dev/null 2>&1 || { echo "缺少命令: whisper-vad-speech-segments"; exit 1; }
-fi
+case "$ASR_BACKEND" in
+  cloud|apple) ;;
+  *) command -v whisper-vad-speech-segments >/dev/null 2>&1 || { echo "缺少命令: whisper-vad-speech-segments"; exit 1; } ;;
+esac
 
 # 是否需要语音识别（只有拖入视频时才需要下载语音模型）
 needs_asr=0
@@ -74,6 +117,7 @@ done
 
 USE_QWEN=0
 USE_CLOUD=0
+USE_APPLE=0
 QWEN_PY="$(find_qwen_python || true)"
 if [ "$needs_asr" -eq 1 ]; then
   case "$ASR_BACKEND" in
@@ -90,6 +134,9 @@ if [ "$needs_asr" -eq 1 ]; then
         exit 1
       fi
       USE_CLOUD=1 ;;
+    apple)
+      ensure_apple_tool
+      USE_APPLE=1 ;;
     whisper)
       USE_QWEN=0 ;;
     auto|*)
@@ -100,11 +147,11 @@ if [ "$needs_asr" -eq 1 ]; then
   esac
 fi
 
-if [ "$needs_asr" -eq 1 ] && [ "$USE_QWEN" -eq 0 ] && [ "$USE_CLOUD" -eq 0 ]; then
+if [ "$needs_asr" -eq 1 ] && [ "$USE_QWEN" -eq 0 ] && [ "$USE_CLOUD" -eq 0 ] && [ "$USE_APPLE" -eq 0 ]; then
   command -v whisper-cli >/dev/null 2>&1 || { echo "缺少命令: whisper-cli（brew install whisper-cpp）"; exit 1; }
 fi
 
-if [ "$needs_asr" -eq 1 ] && [ "$USE_CLOUD" -eq 0 ]; then
+if [ "$needs_asr" -eq 1 ] && [ "$USE_CLOUD" -eq 0 ] && [ "$USE_APPLE" -eq 0 ]; then
   # VAD（Silero）用于跳过无对白/纯音乐片段，避免识别模型在静音或背景音乐上产生幻觉
   # 云端识别由服务端自行处理静音，无需本地 VAD 模型
   if [ ! -s "$VAD_MODEL_PATH" ]; then
@@ -142,8 +189,10 @@ if [ "$needs_asr" -eq 1 ] && [ "$USE_CLOUD" -eq 0 ]; then
   fi
 fi
 
-# 翻译后端检查：在线模式不需要 Ollama
-if [ "$TRANSLATE_BACKEND" = "ollama" ]; then
+# 翻译后端检查：在线模式不需要 Ollama；Apple 系统翻译完全离线，无需 API 或模型下载脚本
+if [ "$TRANSLATE_BACKEND" = "apple" ]; then
+  ensure_apple_tool
+elif [ "$TRANSLATE_BACKEND" = "ollama" ]; then
   if ! curl -sf -m 2 "$OLLAMA_HOST/api/tags" >/dev/null 2>&1; then
     echo "启动 Ollama..."
     open -a Ollama >/dev/null 2>&1 || true
@@ -201,6 +250,17 @@ for input in "$@"; do
         echo "临时文件保留在 $tmp"
         exit 1
       fi
+    elif [ "$USE_APPLE" -eq 1 ]; then
+      apple_lang="$LANG_MODE"
+      if [ "$apple_lang" = "auto" ] || [ -z "$apple_lang" ]; then apple_lang="ja"; fi
+      echo "语音识别（语言: ${apple_lang}，Apple 系统端侧 SpeechAnalyzer，全程离线）..."
+      if ! "$APPLE_TOOL" asr "$tmp/audio.wav" "$tmp/asr.srt" "$apple_lang" 2>"$tmp/whisper.log"; then
+        echo "Apple 端侧语音识别失败："
+        tail -20 "$tmp/whisper.log"
+        echo "首次使用需下载对应语言包：\"$APPLE_TOOL\" install --lang $apple_lang"
+        echo "临时文件保留在 $tmp"
+        exit 1
+      fi
     elif [ "$USE_QWEN" -eq 1 ]; then
       echo "语音识别（语言: ${LANG_MODE}，Qwen3-ASR-1.7B + VAD 分块 + 原时间轴映射）..."
       # Qwen3-ASR：非 Whisper 架构的日语/韩语强模型；仍用 Silero VAD 过滤无对白片段，
@@ -237,19 +297,7 @@ for input in "$@"; do
     if [ "${SUB_KEEP_ORIG:-1}" != "0" ]; then
       orig_lang="$LANG_MODE"
       if [ "$orig_lang" = "auto" ] || [ -z "$orig_lang" ]; then
-        orig_lang="$(python3 - "$src_srt" <<'PY'
-import re, sys
-text = open(sys.argv[1], encoding="utf-8", errors="ignore").read(200000)
-if re.search(r"[\u3040-\u30ff]", text):
-    print("ja")
-elif re.search(r"[\uac00-\ud7af]", text):
-    print("ko")
-elif re.search(r"[\u4e00-\u9fff]", text):
-    print("zh")
-else:
-    print("orig")
-PY
-)"
+        orig_lang="$(detect_srt_lang "$src_srt")"
       fi
       case "$orig_lang" in
         zh-cn|zh-tw|zh-hans|zh-hant) orig_lang="zh" ;;
@@ -268,12 +316,23 @@ PY
     fi
   fi
 
-  if [ "$TRANSLATE_BACKEND" = "openai" ]; then
+  if [ "$TRANSLATE_BACKEND" = "apple" ]; then
+    apple_src="${LANG_MODE:-auto}"
+    if [ "$apple_src" = "auto" ] || [ -z "$apple_src" ]; then
+      apple_src="$(detect_srt_lang "$src_srt")"
+    fi
+    case "$apple_src" in
+      zh-cn|zh-tw|zh-hans|zh-hant) apple_src="zh" ;;
+    esac
+    echo "翻译成中文（Apple 系统端侧翻译，全程离线）..."
+    "$APPLE_TOOL" translate "$src_srt" "$dst" --source "$apple_src" --target zh-Hans
+  elif [ "$TRANSLATE_BACKEND" = "openai" ]; then
     echo "翻译成中文（在线 API: ${LLM_MODEL}）..."
+    python3 -u "$SCRIPT_DIR/translate_srt.py" "$src_srt" "$dst"
   else
     echo "翻译成中文（本地 Ollama: ${OLLAMA_MODEL}）..."
+    python3 -u "$SCRIPT_DIR/translate_srt.py" "$src_srt" "$dst"
   fi
-  python3 -u "$SCRIPT_DIR/translate_srt.py" "$src_srt" "$dst"
 
   if [ -n "${KEEP_TMP:-}" ]; then
     rm -rf "$KEEP_TMP"

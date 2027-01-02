@@ -1,8 +1,8 @@
 # 字幕工坊 Subtitle Studio
 
-一个 macOS 原生 GUI 工具：把**没有中文字幕的日语/韩语影视**自动转成中文字幕。语音识别可选**本地引擎**（Qwen3-ASR / Whisper 双引擎，全程离线）或**云端引擎**（qwen-audio-3.0-asr-flash，准确度更高，音频会上传）；翻译可选本地 Ollama 或在线大模型 API。选择本地后端时视频与字幕不会离开本机；选择云端/在线后端时音频或字幕文本会发送给对应服务商。
+一个 macOS 原生 GUI 工具：把**没有中文字幕的日语/韩语影视**自动转成中文字幕。语音识别可选**本地引擎**（Apple 系统端侧 SpeechAnalyzer、Qwen3-ASR、Whisper，全程离线）或**云端引擎**（qwen-audio-3.0-asr-flash，准确度更高，音频会上传）；翻译可选 Apple 系统端侧 Translation、本地 Ollama 或在线大模型 API。选择离线后端时视频与字幕不会离开本机；选择云端/在线后端时音频或字幕文本会发送给对应服务商。
 
-核心链路：`ffmpeg` 抽音频 → 语音识别（本地 `Qwen3-ASR-1.7B` / `whisper.cpp`，或云端 `qwen-audio-3.0-asr-flash`）→ 保存原语言 `.srt` → 翻译（本地 Ollama / 在线 OpenAI 兼容 API）→ 输出与视频同名的 `.zh.srt`。
+核心链路：`ffmpeg` 抽音频 → 语音识别（Apple 系统 / `Qwen3-ASR-1.7B` / `whisper.cpp` / 云端 `qwen-audio-3.0-asr-flash`）→ 保存原语言 `.srt` → 翻译（Apple 系统 / 本地 Ollama / 在线 OpenAI 兼容 API）→ 输出与视频同名的 `.zh.srt`。
 
 仓库镜像：[Gitee](https://gitee.com/a2012swjj/subtitle-studio) · [GitHub](https://github.com/a2012s/subtitle-studio)（两边同步，内容一致）
 
@@ -10,14 +10,15 @@
 
 - 拖入视频或已有 `.srt`，支持一次拖多个文件
 - 自动生成中文字幕，保留字幕编号与时间轴
-- **语音识别三引擎**：
+- **语音识别四引擎**：
+  - **Apple 系统端侧 `SpeechAnalyzer`（v1.6.0，零成本离线）**：调用 macOS 26+ 原生 `SpeechTranscriber`，无需下载第三方 3–4GB 模型，音频不上传；首次需按系统提示下载对应语言包（如 `ja_JP`），可在「环境检查」实时查看 `AssetInventory.status` 与安装命令。纯 Swift 实现，由 `asr_apple.swift` 编译为本地工具（首次自动编译到 `~/.cache/subtitle-studio/`）。
   - **云端 `qwen-audio-3.0-asr-flash`（v1.5.0，准确度最高）**：日语人名、同音词、专有名词识别明显更稳，断句自然；音频按 240 秒切段上传，字级时间戳还原字幕。复用「API 设置」里的 Base URL 与 Key，无需下载任何模型。约 ¥0.00022/秒（≈ ¥0.79/小时）。**音频会上传到你配置的服务商**。
   - **本地 Qwen3-ASR-1.7B**（默认优先）：阿里通义开源，Apache-2.0，非 Whisper 架构，Apple Silicon MLX 本地推理；未安装其运行环境时自动回退 Whisper large-v3。
   - **本地 Whisper large-v3**：离线可用，无需 API。
-  - 可在「环境检查」面板切换，命令行用 `ASR_BACKEND=auto|qwen|whisper|cloud`
+  - 可在「环境检查」面板切换，命令行用 `ASR_BACKEND=auto|qwen|whisper|cloud|apple`
 - 识别完成后先保存一份原语言字幕（如 `电影名.ja.srt` / `电影名.ko.srt`），再输出中文 `电影名.zh.srt`；可用 `SUB_KEEP_ORIG=0` 关闭
 - 语言可选：自动识别 / 日语 / 韩语
-- **翻译后端可选**：本地 Ollama（`qwen3:14b` / `qwen3.5:9b`）或在线 OpenAI 兼容 API
+- **翻译后端可选**：Apple 系统端侧 Translation（macOS 26+，完全离线）、本地 Ollama（`qwen3:14b` / `qwen3.5:9b`）或在线 OpenAI 兼容 API
 - 在线 API 内置服务商预设（DeepSeek / OpenAI / 通义千问 / 智谱 / Moonshot / 硅基流动），也可自定义任意兼容接口
 - **GUI 内「测试连接」按钮**：发一个极小请求验证 API 是否接通，显示服务商返回的原文与错误码
 - 密钥只写入本机 `UserDefaults`，不上传
@@ -31,6 +32,8 @@
 ## 效果边界
 
 根据整片实测，日语音频→中文字幕的端到端语义准确率约 **83–85%**。敬语、专有名词和时间轴建议人工抽查。
+
+**Apple 系统端侧引擎（v1.6.0，离线零成本）**：调用 macOS 26+ 的 `SpeechAnalyzer` / `SpeechTranscriber` 与 `TranslationSession`，全程设备端处理，不上传音频或字幕、无第三方模型下载、无内容审核拦截。语言包由 macOS 系统管理（语音与翻译语言包独立，首次使用需下载）：`ja_JP` / `ko_KR` / `zh_CN` 均在支持列表内。端侧模型主要面向通用语音，影视口语、专有名词与长句上下文不如云端 `qwen-audio-3.0-asr-flash` + 强翻译模型；与本地 Qwen3/Whisper 一样适合作为离线备选，追求准确度仍建议云端链路。
 
 **云端引擎（v1.5.0，推荐追求准确度时用）**：`qwen-audio-3.0-asr-flash`。在低码率影视音源整片实测中，对人名、同音词、专有名词的识别明显优于两个本地引擎——本地引擎在人名、同音词、固定搭配上出现的多处误识，云端均可正确还原；断句也更接近自然语句。整片（2 小时 16 分）切 35 段全部成功，约 ¥1.8。缺点是需联网、音频会上传，且依赖服务商开通该音频模型。
 
@@ -56,6 +59,7 @@ macOS 系统自带字幕只支持英语语音生成英文字幕，也不支持�
 - Xcode Command Line Tools
 - Homebrew
 - ffmpeg
+- **选择 Apple 系统识别（`ASR_BACKEND=apple`）或 Apple 系统翻译（`TRANSLATE_BACKEND=apple`）时**：macOS 26+ + Apple Silicon + Xcode Command Line Tools（提供 `swiftc`）；无需 whisper.cpp / Qwen3 / Ollama / API Key，首次运行自动编译 `asr_apple.swift` 到 `~/.cache/subtitle-studio/`，再按系统提示下载对应语音与翻译语言包
 - **选择云端识别（`ASR_BACKEND=cloud`）时**：无需 whisper.cpp / 语音模型 / VAD 模型，只需下方「在线」API 配置（复用同一份 Base URL 与 Key）
 - **选择本地识别时**才需要：
   - whisper.cpp（提供 `whisper-cli` 与 `whisper-vad-speech-segments`，需支持 `--vad`，建议 1.9 及以上）
@@ -102,6 +106,25 @@ curl -L -o ~/.cache/whisper/ggml-silero-v5.1.2.bin \
 
 模型体积：`ggml-large-v3` 约 3.1GB，`Qwen3-ASR-1.7B` 约 2.5GB + 对齐模型 1.8GB，`qwen3:14b` 约 9GB。选在线 API 时不需要本地翻译大模型；装了 Qwen3-ASR 时甚至不需要 Whisper 语音模型。
 
+## Apple 系统离线后端（macOS 26+）
+
+选择 `ASR_BACKEND=apple` 和/或 `TRANSLATE_BACKEND=apple` 时，全部处理在设备端完成，音频与字幕不上传。首次运行会自动用 `swiftc` 编译内置 `asr_apple.swift` 到 `~/.cache/subtitle-studio/asr_apple`。
+
+```bash
+# 查看系统语音/翻译语言包状态（GUI「环境检查」调用同一命令）
+"$HOME/.cache/subtitle-studio/asr_apple" check --lang ja
+
+# 安装日语语音包 + 打开系统设置下载翻译语言包（韩语用 --lang ko）
+"$HOME/.cache/subtitle-studio/asr_apple" install --lang ja --target zh-Hans
+
+# 端到端示例：Apple 识别 + Apple 翻译
+ASR_BACKEND=apple TRANSLATE_BACKEND=apple SUB_LANG=ja ./auto_subtitle.command 电影.mkv
+```
+
+`check` 返回 JSON，包含 `speechNeeded`（如 `["ja_JP"]` 表示需下载日语语言包）、`translationStatus`（`installed` / `supported` / `unsupported`）与 `ready`。GUI 的环境检查项据此动态显示「需下载日语语言包」，并提供一键复制安装命令。
+
+语音模型通过 `AssetInventory.assetInstallationRequest` 自动下载；翻译语言包由 Apple 要求用户在「系统设置 → 通用 → 语言与地区 → 翻译语言」中确认下载（headless `TranslationSession` 无法代点系统授权），安装命令会自动打开该面板。
+
 ## 配置在线大模型 API
 
 在 App 顶部点「API 设置」：
@@ -130,8 +153,8 @@ LLM_MODEL=deepseek-chat \
 
 [Gitee Releases](https://gitee.com/a2012swjj/subtitle-studio/releases) 提供编译好的 App：
 
-- 直接下载（v1.5.0）：[Gitee](https://gitee.com/a2012swjj/subtitle-studio/releases/download/v1.5.0/SubtitleStudio-1.5.0-macos-arm64.zip) · [GitHub](https://github.com/a2012s/subtitle-studio/releases/download/v1.5.0/SubtitleStudio-1.5.0-macos-arm64.zip)
-- 适用：**Apple Silicon（M 系列）+ macOS 14 及以上**
+- 直接下载（v1.6.0）：[Gitee](https://gitee.com/a2012swjj/subtitle-studio/releases/download/v1.6.0/SubtitleStudio-1.6.0-macos-arm64.zip) · [GitHub](https://github.com/a2012s/subtitle-studio/releases/download/v1.6.0/SubtitleStudio-1.6.0-macos-arm64.zip)
+- 适用：**Apple Silicon（M 系列）+ macOS 14 及以上**；其中 Apple 系统离线后端需 macOS 26 及以上
 - Intel Mac 请下载源码后用命令行脚本，GUI 版当前只编译 arm64
 
 安装步骤：
@@ -192,7 +215,7 @@ open "字幕工坊.app"
 
 ```bash
 SUB_LANG=ja              # ja / ko / auto
-ASR_BACKEND=auto         # auto（装了 Qwen3-ASR 就用）/ qwen / whisper / cloud
+ASR_BACKEND=auto         # auto（装了 Qwen3-ASR 就用）/ qwen / whisper / cloud / apple
 QWEN_ASR_MODEL=~/.cache/qwen3-asr/Qwen3-ASR-1.7B-8bit
 QWEN_ASR_ALIGNER=~/.cache/qwen3-asr/Qwen3-ForcedAligner-0.6B
 QWEN_ASR_CHUNK=25        # Qwen3-ASR 每块最长秒数
@@ -232,6 +255,9 @@ TRANSLATE_BACKEND=openai LLM_BASE_URL=https://api.openai.com/v1 \
 ASR_BACKEND=cloud TRANSLATE_BACKEND=openai \
   LLM_BASE_URL=https://你的服务商域名/compatible-mode/v1 \
   LLM_API_KEY=sk-xxx LLM_MODEL=你的模型名 ./auto_subtitle.command 电影.mkv
+
+# Apple 系统端侧识别 + 翻译（macOS 26+，完全离线、零成本）：
+ASR_BACKEND=apple TRANSLATE_BACKEND=apple SUB_LANG=ja ./auto_subtitle.command 电影.mkv
 ```
 
 ## 目录结构
@@ -243,6 +269,7 @@ ASR_BACKEND=cloud TRANSLATE_BACKEND=openai \
 ├── AppIcon.icns             # 应用图标
 ├── auto_subtitle.command    # 一键流水线：抽音频 → 识别 → 保存原文 SRT → 翻译
 ├── asr_cloud.py             # 云端识别（v1.5.0）：DashScope 音频识别 + 字级时间戳还原 SRT，复用 API 配置
+├── asr_apple.swift          # Apple 系统离线后端（v1.6.0）：SpeechAnalyzer 识别 + TranslationSession 翻译 + 环境检查
 ├── asr_qwen.py              # Qwen3-ASR-1.7B 本地识别：VAD 分段 + MLX 推理 + 强制对齐 + 原时间轴映射
 ├── asr_precise.py           # Whisper 识别模块：分块 VAD 去静音 + 原时间轴映射
 ├── translate_srt.py         # SRT 翻译模块，支持 Ollama 与 OpenAI 兼容 API，含 --test 连接测试

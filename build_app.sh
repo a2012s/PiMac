@@ -28,6 +28,7 @@ cp "$DIR/translate_srt.py" "$APP/Contents/Resources/"
 cp "$DIR/asr_precise.py" "$APP/Contents/Resources/"
 cp "$DIR/asr_qwen.py" "$APP/Contents/Resources/"
 cp "$DIR/asr_cloud.py" "$APP/Contents/Resources/"
+cp "$DIR/asr_apple.swift" "$APP/Contents/Resources/"
 cp "$DIR/AppIcon.icns" "$APP/Contents/Resources/"
 chmod +x "$APP/Contents/Resources/auto_subtitle.command" "$APP/Contents/Resources/translate_srt.py" "$APP/Contents/Resources/asr_precise.py" "$APP/Contents/Resources/asr_qwen.py" "$APP/Contents/Resources/asr_cloud.py"
 
