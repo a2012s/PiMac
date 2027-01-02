@@ -5,6 +5,8 @@
 #   openai: LLM_BASE_URL、LLM_API_KEY、LLM_MODEL（OpenAI 兼容 /chat/completions）
 #   apple:  Apple 系统端侧 Translation 框架（macOS 26+，完全离线）
 # 其他：SUB_LANG=ja|ko|auto（默认 auto），SUB_BATCH=30
+#   MUX_VIDEO=1（默认）|0：翻译完成后把中文字幕封装进视频（软字幕，默认显示，播放器可隐藏）
+#     MP4/MOV → 原名_带字幕.mp4（mov_text，仅音频非 AAC 时转码）；其他 → 原名_带字幕.mkv（SRT，零重编码）
 set -euo pipefail
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 export PYTHONUNBUFFERED=1
@@ -24,6 +26,7 @@ QWEN_ASR_MODEL="${QWEN_ASR_MODEL:-$HOME/.cache/qwen3-asr/Qwen3-ASR-1.7B-8bit}"
 QWEN_ASR_ALIGNER="${QWEN_ASR_ALIGNER:-$HOME/.cache/qwen3-asr/Qwen3-ForcedAligner-0.6B}"
 QWEN_ASR_PY="${QWEN_ASR_PY:-}"
 LANG_MODE="${SUB_LANG:-auto}"
+MUX_VIDEO="${MUX_VIDEO:-1}"
 MIN_MODEL_SIZE="${SUB_MIN_MODEL_SIZE:-100000000}"
 VAD_MIN_SIZE="${SUB_VAD_MIN_SIZE:-500000}"
 TRANSLATE_BACKEND="${TRANSLATE_BACKEND:-ollama}"
@@ -73,6 +76,53 @@ elif re.search(r"[\u4e00-\u9fff]", text):
 else:
     print("ja")
 PY
+}
+
+# 软字幕封装：视频/音频流直接 copy，字幕轨标记为 default（默认显示，播放器字幕菜单可自由隐藏）
+# 不覆盖原视频，输出 ${base}_带字幕.mp4 / .mkv；封装失败不影响已生成的 .zh.srt
+mux_subtitle() {
+  local video="$1" srt="$2" base="$3" fmt output acodec audio_note="" audio_args=(-c:a copy)
+  [ -s "$srt" ] || { echo "封装跳过：中文字幕为空"; return 0; }
+  fmt="$(ffprobe -v error -show_entries format=format_name -of default=nw=1:nk=1 "$video" 2>/dev/null || true)"
+  acodec="$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of default=nw=1:nk=1 "$video" 2>/dev/null || true)"
+  case "$fmt" in
+    *mp4*|*mov*)
+      output="${base}_带字幕.mp4"
+      if [ -n "$acodec" ] && [ "$acodec" != "aac" ]; then
+        audio_args=(-c:a aac -b:a 192k)
+        audio_note="；音频 $acodec → AAC"
+      fi
+      echo "封装字幕到视频（MP4 / mov_text，默认显示，可在播放器隐藏${audio_note}）..."
+      if ffmpeg -nostdin -hide_banner -loglevel error -y -i "$video" -i "$srt" \
+        -map 0:v:0 -map 0:a? -map 1:0 \
+        -c:v copy "${audio_args[@]}" -c:s mov_text \
+        -disposition:s:0 default -metadata:s:s:0 language=chi -movflags +faststart \
+        "$output"; then
+        echo "封装完成 → $output"
+      else
+        echo "封装失败（字幕文件已生成）：$output"
+      fi
+      ;;
+    *)
+      output="${base}_带字幕.mkv"
+      # Matroska 不支持 cook（rmvb 常见音频）等编码，仅在不兼容时转 AAC；视频始终 copy
+      case "$acodec" in
+        ""|aac|flac|opus|vorbis|mp3|ac3|eac3|dts|alac|pcm_*) ;;
+        *) audio_args=(-c:a aac -b:a 192k)
+           audio_note="；音频 $acodec → AAC" ;;
+      esac
+      echo "封装字幕到视频（MKV / SRT 软字幕，默认显示，可在播放器隐藏${audio_note}）..."
+      if ffmpeg -nostdin -hide_banner -loglevel error -y -i "$video" -i "$srt" \
+        -map 0:v:0 -map 0:a? -map 1:0 \
+        -c:v copy "${audio_args[@]}" -c:s srt \
+        -disposition:s:0 default -metadata:s:s:0 language=chi \
+        "$output"; then
+        echo "封装完成 → $output"
+      else
+        echo "封装失败（字幕文件已生成）：$output"
+      fi
+      ;;
+  esac
 }
 
 ensure_apple_tool() {
@@ -225,6 +275,9 @@ for input in "$@"; do
   if [ "$ext_lc" = "srt" ]; then
     src_srt="$input"
     echo "检测到 SRT，跳过语音识别。"
+    if [ "$MUX_VIDEO" = "1" ]; then
+      echo "拖入的是 SRT，无对应视频可封装（仅输出中文字幕）。"
+    fi
   else
     tmp="$(mktemp -d /tmp/autosubs.XXXXXX)"
     echo "抽取音频..."
@@ -340,4 +393,7 @@ for input in "$@"; do
   fi
   echo "完成 → $dst"
   echo "把该文件放在视频同目录、同名即可被 IINA 自动加载。"
+  if [ "$ext_lc" != "srt" ] && [ "$MUX_VIDEO" = "1" ]; then
+    mux_subtitle "$input" "$dst" "$base"
+  fi
 done

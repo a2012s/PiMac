@@ -2,7 +2,7 @@
 
 一个 macOS 原生 GUI 工具：把**没有中文字幕的日语/韩语影视**自动转成中文字幕。语音识别可选**本地引擎**（Apple 系统端侧 SpeechAnalyzer、Qwen3-ASR、Whisper，全程离线）或**云端引擎**（qwen-audio-3.0-asr-flash，准确度更高，音频会上传）；翻译可选 Apple 系统端侧 Translation、本地 Ollama 或在线大模型 API。选择离线后端时视频与字幕不会离开本机；选择云端/在线后端时音频或字幕文本会发送给对应服务商。
 
-核心链路：`ffmpeg` 抽音频 → 语音识别（Apple 系统 / `Qwen3-ASR-1.7B` / `whisper.cpp` / 云端 `qwen-audio-3.0-asr-flash`）→ 保存原语言 `.srt` → 翻译（Apple 系统 / 本地 Ollama / 在线 OpenAI 兼容 API）→ 输出与视频同名的 `.zh.srt`。
+核心链路：`ffmpeg` 抽音频 → 语音识别（Apple 系统 / `Qwen3-ASR-1.7B` / `whisper.cpp` / 云端 `qwen-audio-3.0-asr-flash`）→ 保存原语言 `.srt` → 翻译（Apple 系统 / 本地 Ollama / 在线 OpenAI 兼容 API）→ 输出与视频同名的 `.zh.srt` → 可选把中文字幕封装进视频（软字幕，默认显示、可随时隐藏）。
 
 仓库镜像：[Gitee](https://gitee.com/a2012swjj/subtitle-studio) · [GitHub](https://github.com/a2012s/subtitle-studio)（两边同步，内容一致）
 
@@ -17,6 +17,7 @@
   - **本地 Whisper large-v3**：离线可用，无需 API。
   - 可在「环境检查」面板切换，命令行用 `ASR_BACKEND=auto|qwen|whisper|cloud|apple`
 - 识别完成后先保存一份原语言字幕（如 `电影名.ja.srt` / `电影名.ko.srt`），再输出中文 `电影名.zh.srt`；可用 `SUB_KEEP_ORIG=0` 关闭
+- **软字幕封装进视频（默认开启）**：生成 `电影名_带字幕.mp4` 或 `电影名_带字幕.mkv`，视频/音频流直接 copy、不覆盖原视频；字幕轨标记 `default` 所以打开即显示，在播放器字幕菜单中可随时隐藏/切换。GUI 中可用「生成后封装字幕到视频」开关关闭，命令行用 `MUX_VIDEO=0`
 - 语言可选：自动识别 / 日语 / 韩语
 - **翻译后端可选**：Apple 系统端侧 Translation（macOS 26+，完全离线）、本地 Ollama（`qwen3:14b` / `qwen3.5:9b`）或在线 OpenAI 兼容 API
 - 在线 API 内置服务商预设（DeepSeek / OpenAI / 通义千问 / 智谱 / Moonshot / 硅基流动），也可自定义任意兼容接口
@@ -153,7 +154,7 @@ LLM_MODEL=deepseek-chat \
 
 [Gitee Releases](https://gitee.com/a2012swjj/subtitle-studio/releases) 提供编译好的 App：
 
-- 直接下载（v1.6.0）：[Gitee](https://gitee.com/a2012swjj/subtitle-studio/releases/download/v1.6.0/SubtitleStudio-1.6.0-macos-arm64.zip) · [GitHub](https://github.com/a2012s/subtitle-studio/releases/download/v1.6.0/SubtitleStudio-1.6.0-macos-arm64.zip)
+- 直接下载（v1.7.0）：[Gitee](https://gitee.com/a2012swjj/subtitle-studio/releases/download/v1.7.0/SubtitleStudio-1.7.0-macos-arm64.zip) · [GitHub](https://github.com/a2012s/subtitle-studio/releases/download/v1.7.0/SubtitleStudio-1.7.0-macos-arm64.zip)
 - 适用：**Apple Silicon（M 系列）+ macOS 14 及以上**；其中 Apple 系统离线后端需 macOS 26 及以上
 - Intel Mac 请下载源码后用命令行脚本，GUI 版当前只编译 arm64
 
@@ -198,16 +199,26 @@ open "字幕工坊.app"
    ```
 
 5. 日志支持直接选中复制，也可点右上角「复制日志」一键复制全部，或右键某一行单独复制
-6. 生成完成后，字幕保存在视频同目录：`电影名.zh.srt`（中文）与 `电影名.ja.srt`（原语言）
+6. 生成完成后，字幕保存在视频同目录：`电影名.zh.srt`（中文）与 `电影名.ja.srt`（原语言）；若开启封装，还会输出 `电影名_带字幕.mp4` / `.mkv`（默认显示中文字幕，可在播放器隐藏）
+
+### 字幕封装到视频
+
+默认开启，也可在 GUI 用「生成后封装字幕到视频」开关控制，或设 `MUX_VIDEO=0`。采用**软字幕**（不烧录进画面），保留原视频画质、秒级完成，且打开视频默认显示字幕、随时可在播放器字幕菜单隐藏：
+
+| 源视频格式 | 输出文件 | 字幕轨 | 音视频处理 |
+|---|---|---|---|
+| MP4 / MOV | `原名_带字幕.mp4` | `mov_text`（语言标记 `chi`） | 视频 copy；音频已是 AAC 则 copy，否则转 AAC 192k |
+| MKV / RMVB / AVI / TS 等 | `原名_带字幕.mkv` | `srt`（语言标记 `chi`） | 视频 copy；音频仅在不被 MKV 支持时（如 rmvb 的 `cook`）转 AAC 192k |
+
+封装失败不影响已生成的 `.zh.srt`，且不会覆盖原视频；拖入单个 `.srt` 时因没有对应视频会自动跳过封装。
 
 播放器兼容性：
 
-- **IINA / mpv**：通常自动加载同名字幕
-- **VLC**：可能需要在 `字幕 → 添加字幕文件` 手动加载
-- **Infuse / Kodi / Plex / Jellyfin**：一般自动识别
-- **QuickTime**：不支持外挂 `.srt`，需用其他播放器或用 Subler 封装进视频
+- **IINA / mpv / VLC**：直接打开 `_带字幕` 文件即可，字幕默认显示，可在字幕菜单关闭或切换
+- **Infuse / Kodi / Plex / Jellyfin**：一般自动识别内嵌软字幕
+- **QuickTime**：支持 MP4 的 `mov_text` 软字幕（即 MP4/MOV 源的输出）；不支持 MKV 或外挂 `.srt`
 
-如果自动加载失败，把 `电影名.zh.srt` 改名为 `电影名.srt`，或直接把字幕拖进播放窗口。
+如果不用封装、只想外挂字幕：把 `电影名.zh.srt` 放在视频同目录、同名即可被 IINA 自动加载；加载失败可改名为 `电影名.srt` 或直接拖进播放窗口。
 
 ## 可调环境变量
 
@@ -224,6 +235,7 @@ SUB_BATCH=30             # 每批翻译的字幕条数
 SUB_DEDUPE_MIN=4         # 连续重复>=N 条相同字幕合并为 1 条；0 关闭
 SUB_KEEP_ORIG=1          # 同时输出原语言 .srt；0 关闭
 SUB_ASR_ONLY=1           # 只识别并输出原语言 .srt，跳过翻译
+MUX_VIDEO=1              # 翻译后封装软字幕到视频（默认显示，可隐藏）；0 关闭
 
 # 本地 Ollama 后端
 TRANSLATE_BACKEND=ollama
@@ -267,7 +279,7 @@ ASR_BACKEND=apple TRANSLATE_BACKEND=apple SUB_LANG=ja ./auto_subtitle.command �
 ├── SubtitleStudio.swift     # macOS GUI 源码（SwiftUI + AppKit）
 ├── Info.plist               # App 配置
 ├── AppIcon.icns             # 应用图标
-├── auto_subtitle.command    # 一键流水线：抽音频 → 识别 → 保存原文 SRT → 翻译
+├── auto_subtitle.command    # 一键流水线：抽音频 → 识别 → 保存原文 SRT → 翻译 → 可选软字幕封装
 ├── asr_cloud.py             # 云端识别（v1.5.0）：DashScope 音频识别 + 字级时间戳还原 SRT，复用 API 配置
 ├── asr_apple.swift          # Apple 系统离线后端（v1.6.0）：SpeechAnalyzer 识别 + TranslationSession 翻译 + 环境检查
 ├── asr_qwen.py              # Qwen3-ASR-1.7B 本地识别：VAD 分段 + MLX 推理 + 强制对齐 + 原时间轴映射

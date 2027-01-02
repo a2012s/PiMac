@@ -676,6 +676,9 @@ final class SubtitleRunner: ObservableObject {
         didSet { UserDefaults.standard.set(apiModel, forKey: "llmModel") }
     }
     @Published var autoStart = true
+    @Published var muxVideo: Bool = true {
+        didSet { UserDefaults.standard.set(muxVideo, forKey: "muxVideo") }
+    }
     @Published var startedAt: Date?
     @Published private(set) var logFileURL: URL?
 
@@ -700,6 +703,9 @@ final class SubtitleRunner: ObservableObject {
         apiBaseURL = d.string(forKey: "llmBaseURL") ?? ""
         apiKey = d.string(forKey: "llmAPIKey") ?? ""
         apiModel = d.string(forKey: "llmModel") ?? ""
+        if d.object(forKey: "muxVideo") != nil {
+            muxVideo = d.bool(forKey: "muxVideo")
+        }
     }
 
     var pendingCount: Int {
@@ -748,6 +754,7 @@ final class SubtitleRunner: ObservableObject {
         env["LLM_BASE_URL"] = config.cleanBaseURL
         env["LLM_API_KEY"] = config.cleanAPIKey
         env["LLM_MODEL"] = config.cleanAPIModel
+        env["MUX_VIDEO"] = muxVideo ? "1" : "0"
         env["PYTHONUNBUFFERED"] = "1"
         proc.environment = env
 
@@ -956,6 +963,13 @@ final class SubtitleRunner: ObservableObject {
                 jobs[idx].progress = 1
                 jobs[idx].detail = ""
             }
+        } else if trimmed.hasPrefix("封装完成 → ") {
+            let path = String(trimmed.dropFirst("封装完成 → ".count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if let idx = jobs.firstIndex(where: { $0.url.path == currentPath }) {
+                jobs[idx].outputURL = URL(fileURLWithPath: path)
+                jobs[idx].detail = ""
+            }
         }
     }
 
@@ -1131,7 +1145,7 @@ struct ContentView: View {
                         .foregroundStyle(Color.accentColor)
                     Text(runner.isRunning ? "正在处理中…" : "把视频或 .srt 文件拖到这里")
                         .font(.headline)
-                    Text("支持 mp4 / mkv / mov / srt，可一次拖入多个；识别后会保留原语言 .srt")
+                    Text("支持 mp4 / mkv / mov / rmvb / srt，可一次拖入多个；保留原语言 .srt，并可选封装带字幕视频")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Button("或点击选择文件") { showImporter = true }
@@ -1217,6 +1231,15 @@ struct ContentView: View {
                 Button("清空") { runner.clear() }
                     .buttonStyle(.bordered)
                     .disabled(runner.isRunning)
+            }
+            HStack(spacing: 14) {
+                Toggle("生成后封装字幕到视频", isOn: $runner.muxVideo)
+                    .toggleStyle(.switch)
+                Text("软字幕默认显示，可在播放器字幕菜单随时隐藏；MP4/MOV → MP4，其他格式 → MKV，原视频不改动")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer()
             }
         }
     }
