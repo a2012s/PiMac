@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 修复
+
+- **CI 触发去重**：`.github/workflows/quality.yml` 的 `push` 只监听 `main`，保留 `pull_request` 与手动 `workflow_dispatch`；同一分支提交不再同时产生 push/PR 两套重复 check-run，减少 macOS runner 排队与误报 cancelled。
+
 ### 新增
 
 - **高风险改动独立复核（流程基建，限定路径与预算）**

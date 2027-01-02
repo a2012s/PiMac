@@ -1,5 +1,12 @@
 name: quality
-on: [push, pull_request]
+# 触发策略：分支提交只在 PR 上跑一套；合并到 main 再跑一次 push 验证。
+# 之前同时监听 push + pull_request，同一提交会生成两套 5 个 job：既重复占 macOS runner，
+# 又常出现一份成功、一份 queued/cancelled 的重复 check-run，让 PR 看起来 blocked。
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
 
 # 与 scripts/check-all.sh 一一对应：本地跑什么，这里就跑什么，别让"本地绿 CI 红"。
 #
