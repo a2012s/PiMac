@@ -304,13 +304,33 @@ for input in ${inputs[@]+"${inputs[@]}"}; do
   esac
   ext_lc="$(printf '%s' "$ext" | tr '[:upper:]' '[:lower:]')"
   base="${input%.*}"
+  # 拖入语言字幕（如 电影.ja.srt）时，输出 电影.zh.srt（去掉语言层后缀），放在源文件同目录
+  stem_lang="$(python3 -c "
+import re,sys
+m=re.search(r'\.([A-Za-z]{2,3}(?:-[A-Za-z]{2,4})?)$', sys.argv[1])
+print(m.group(1).lower() if m else '')
+" "$base")"
+  case "$stem_lang" in
+    ja|ko|en|fr|de|es|ru|th|it|pt|zh-cn|zh-tw|zh-hans|zh-hant|chi|chs|cht)
+      base="${base%.*}"
+      ;;
+  esac
   dst="${base}.zh.srt"
 
   echo "==== 处理: $input ===="
 
   if [ "$ext_lc" = "srt" ]; then
+    case "$stem_lang" in
+      zh|zh-cn|zh-tw|zh-hans|zh-hant|chi|chs|cht)
+        echo "该字幕已是中文（${stem_lang}），无需翻译，跳过。"
+        continue
+        ;;
+    esac
     src_srt="$input"
     echo "检测到 SRT，跳过语音识别。"
+    if [ -n "$stem_lang" ]; then
+      echo "字幕语言标记：$stem_lang → 输出 $dst"
+    fi
     if [ "$MUX_VIDEO" = "1" ]; then
       echo "拖入的是 SRT，无对应视频可封装（仅输出中文字幕）。"
     fi
@@ -408,7 +428,12 @@ for input in ${inputs[@]+"${inputs[@]}"}; do
   if [ "$TRANSLATE_BACKEND" = "apple" ]; then
     apple_src="${LANG_MODE:-auto}"
     if [ "$apple_src" = "auto" ] || [ -z "$apple_src" ]; then
-      apple_src="$(detect_srt_lang "$src_srt")"
+      # 文件名语言标记（如 .ja.srt）优先；无标记时按内容猜测
+      if [ -n "$stem_lang" ] && [ "$stem_lang" != "chi" ] && [ "$stem_lang" != "chs" ] && [ "$stem_lang" != "cht" ]; then
+        apple_src="$stem_lang"
+      else
+        apple_src="$(detect_srt_lang "$src_srt")"
+      fi
     fi
     case "$apple_src" in
       zh-cn|zh-tw|zh-hans|zh-hant) apple_src="zh" ;;

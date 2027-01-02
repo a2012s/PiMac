@@ -653,6 +653,9 @@ final class ConnectionTester: ObservableObject {
 
 // MARK: - Runner
 
+// 全局弱引用：供 AppDelegate 在退出时检查任务状态（任务进行中弹确认框）
+private weak var gActiveRunner: SubtitleRunner?
+
 @MainActor
 final class SubtitleRunner: ObservableObject {
     @Published var jobs: [Job] = []
@@ -696,6 +699,7 @@ final class SubtitleRunner: ObservableObject {
     private let maxLogLines = 20000
 
     init() {
+        gActiveRunner = self
         let d = UserDefaults.standard
         if let raw = d.string(forKey: "translateBackend"),
            let saved = TranslateBackend(rawValue: raw) { backend = saved }
@@ -720,23 +724,27 @@ final class SubtitleRunner: ObservableObject {
         let srtFiles = files.filter { $0.pathExtension.lowercased() == "srt" }
         let videoFiles = files.filter { $0.pathExtension.lowercased() != "srt" }
 
-        // 同时拖入视频与 SRT：优先按同名配对（忽略扩展名与大小写）；
-        // 仅 1 个视频 + 1 个 SRT 时无需同名。其余按常规生成任务处理。
+        // SRT 分类：中文/无语言标记 → 可与视频配对直接封装；
+        // 语言字幕（如 电影.ja.srt / .ko.srt）→ 翻译任务，生成同目录 .zh.srt
+        let mergeableSRT = srtFiles.filter { isChineseSRT($0) }
+
+        // 同时拖入视频与中文 SRT：优先按同名配对（忽略扩展名与大小写）；
+        // 仅 1 个视频 + 1 个中文 SRT 时无需同名。
         var paired: [(URL, URL)] = []
         var usedSRT = Set<String>()
-        if !srtFiles.isEmpty {
+        if !mergeableSRT.isEmpty {
             for video in videoFiles {
                 let stem = video.deletingPathExtension().lastPathComponent.lowercased()
-                if let match = srtFiles.first(where: {
+                if let match = mergeableSRT.first(where: {
                     $0.deletingPathExtension().lastPathComponent.lowercased() == stem
                 }) {
                     paired.append((video, match))
                     usedSRT.insert(match.path)
                 }
             }
-            if paired.isEmpty && videoFiles.count == 1 && srtFiles.count == 1 {
-                paired.append((videoFiles[0], srtFiles[0]))
-                usedSRT.insert(srtFiles[0].path)
+            if paired.isEmpty && videoFiles.count == 1 && mergeableSRT.count == 1 {
+                paired.append((videoFiles[0], mergeableSRT[0]))
+                usedSRT.insert(mergeableSRT[0].path)
             }
         }
 
@@ -748,8 +756,25 @@ final class SubtitleRunner: ObservableObject {
         for url in files where !usedSRT.contains(url.path)
             && !paired.contains(where: { $0.0.path == url.path }) {
             if jobs.contains(where: { $0.url.path == url.path }) { continue }
+            if srtFiles.contains(where: { $0.path == url.path }) {
+                if isChineseSRT(url) {
+                    appendLog("跳过 \(url.lastPathComponent)：已是中文字幕，无需翻译")
+                    continue
+                }
+                appendLog("翻译任务：\(url.lastPathComponent) → 生成同目录 .zh.srt")
+            }
             jobs.append(Job(url: url))
         }
+    }
+
+    // 判断 SRT 是否为中文（或无语言标记）：可与其他视频配对直接封装
+    private func isChineseSRT(_ url: URL) -> Bool {
+        let stem = url.deletingPathExtension().lastPathComponent.lowercased()
+        guard let dot = stem.lastIndex(of: ".") else { return true }
+        let tag = String(stem[stem.index(after: dot)...])
+        guard !tag.isEmpty, tag.count <= 5 else { return true }
+        if tag.contains("-") { return tag.hasPrefix("zh") }
+        return ["zh", "chi", "chs", "cht"].contains(tag)
     }
 
     func clear() {
@@ -1187,7 +1212,7 @@ struct ContentView: View {
                         .foregroundStyle(Color.accentColor)
                     Text(runner.isRunning ? "正在处理中…" : "把视频或 .srt 文件拖到这里")
                         .font(.headline)
-                    Text("拖入视频自动生成中文字幕；视频 + .srt 一起拖入可直接合并封装（默认显示，可隐藏）")
+                    Text("拖入视频自动生成中文字幕；视频 + .zh.srt 可直接合并封装；拖入 .ja/.ko.srt 等语言字幕直接翻译成 .zh.srt")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Button("或点击选择文件") { showImporter = true }
@@ -1453,7 +1478,7 @@ struct ContentView: View {
 
     private var footer: some View {
         HStack {
-            Text("输出：与视频同名的 .zh.srt（中文）及原语言 .ja/.ko.srt，IINA/VLC/mpv 可加载")
+            Text("输出：与视频同名的 .zh.srt（中文）及原语言 .ja/.ko.srt；拖入语言字幕会翻译为同名 .zh.srt，IINA/VLC/mpv 可加载")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             if let logURL = runner.logFileURL {
@@ -1758,5 +1783,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    // 任务进行中退出：弹提示框，避免误关窗口中断识别/翻译
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let runner = gActiveRunner, runner.isRunning else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = "任务正在进行中"
+        alert.informativeText = "当前仍有字幕任务在处理，退出会中断任务。"
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "停止任务并退出")
+        alert.addButton(withTitle: "直接退出")
+        switch alert.runModal() {
+        case .alertSecondButtonReturn:
+            runner.stop()
+            return .terminateNow
+        case .alertThirdButtonReturn:
+            return .terminateNow
+        default:
+            return .terminateCancel
+        }
     }
 }

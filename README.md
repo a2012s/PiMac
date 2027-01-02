@@ -154,7 +154,7 @@ LLM_MODEL=deepseek-chat \
 
 [Gitee Releases](https://gitee.com/a2012swjj/subtitle-studio/releases) 提供编译好的 App：
 
-- 直接下载（v1.7.0）：[Gitee](https://gitee.com/a2012swjj/subtitle-studio/releases/download/v1.7.0/SubtitleStudio-1.7.0-macos-arm64.zip) · [GitHub](https://github.com/a2012s/subtitle-studio/releases/download/v1.7.0/SubtitleStudio-1.7.0-macos-arm64.zip)
+- 直接下载（v1.8.0）：[Gitee](https://gitee.com/a2012swjj/subtitle-studio/releases/download/v1.8.0/SubtitleStudio-1.8.0-macos-arm64.zip) · [GitHub](https://github.com/a2012s/subtitle-studio/releases/download/v1.8.0/SubtitleStudio-1.8.0-macos-arm64.zip)
 - 适用：**Apple Silicon（M 系列）+ macOS 14 及以上**；其中 Apple 系统离线后端需 macOS 26 及以上
 - Intel Mac 请下载源码后用命令行脚本，GUI 版当前只编译 arm64
 
@@ -212,14 +212,31 @@ open "字幕工坊.app"
 
 封装失败不影响已生成的 `.zh.srt`，且不会覆盖原视频；拖入单个 `.srt` 时因没有对应视频会自动跳过封装。
 
+### 拖入语言字幕直接翻译（v1.8.0）
+
+拖入已有的原语言字幕（如 `电影.ja.srt`、`电影.ko.srt`、`电影.en.srt`），跳过语音识别直接翻译，输出 `电影.zh.srt` 到**源文件同目录**：
+
+```bash
+./auto_subtitle.command 电影.ja.srt        # → 电影.zh.srt（同目录）
+```
+
+- 输出文件名自动去掉语言层后缀：`电影.ja.srt` → `电影.zh.srt`（不会生成 `电影.ja.zh.srt`）
+- 翻译源语言优先取文件名语言标记（`.ja` / `.ko` / `.en` 等），无标记时按字幕内容自动检测
+- 已是中文字幕（`.zh.srt` 等）拖入会被跳过，不做无意义的翻译
+- GUI 中语言字幕**不会**与视频配对成合并任务——视频 + `电影.ja.srt` 一起拖入时，视频走正常生成流程，字幕走翻译流程；只有 `.zh.srt`（或无语言标记的 SRT）才会与视频配对直接封装
+
 ### 拖拽视频 + SRT 直接合并
 
-已经有了字幕文件、只想把它合进视频时，在 GUI 中**把视频和 `.srt` 一起拖进窗口**即可：跳过语音识别与翻译，直接软字幕封装，秒级完成。配对规则：优先按同名（忽略扩展名与大小写）配对；只拖入 1 个视频 + 1 个 SRT 时无需同名。命令行等价写法：
+已经有了中文配对的字幕文件、只想把它合进视频时，在 GUI 中**把视频和 `.zh.srt` 一起拖进窗口**即可：跳过语音识别与翻译，直接软字幕封装，秒级完成。配对规则：优先按同名（忽略扩展名与大小写）配对；只拖入 1 个视频 + 1 个中文 SRT 时无需同名。命令行等价写法：
 
 ```bash
 ./auto_subtitle.command --merge 电影.mkv 电影.zh.srt
 # 可直接跟多组 --merge；也可与普通输入混用
 ```
+
+### 退出保护（v1.8.0）
+
+任务进行中关闭/退出 App 会弹出确认框：可「取消」继续处理、「停止任务并退出」或「直接退出」，避免误操作中断识别/翻译。
 
 播放器兼容性：
 
