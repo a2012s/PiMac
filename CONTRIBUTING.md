@@ -74,6 +74,7 @@ PR 描述里请回答，不要只写「已测试没问题」：
 - 分支从 `main` 切出，一个 PR 只做一件事。
 - 提交信息用 Conventional Commits 前缀：`feat:` / `fix:` / `docs:` / `test:` / `chore:` / `refactor:`，作用域可加括号，例如 `fix(picore): 子进程环境改白名单透传`。
 - PR 请说明动机、改动范围、验证方式，并附上 `scripts/check-all.sh` 的结果。涉及 UI 的改动请附截图。
+- 命中高风险路径（协议、会话切换、路径校验、权限/密钥、三端传输，见 [docs/REVIEW_POLICY.md](./docs/REVIEW_POLICY.md)）时，先跑 `node scripts/check-review-needed.mjs --base origin/main`，合并前按该文档的输入包与预算由另一个新上下文 Agent 完成独立复核，并把结论填进 PR 模板；普通改动不触发。
 - 提 issue 前先搜一下是否已有同类问题；安全相关问题不要开公开 issue，见 [SECURITY.md](./SECURITY.md)。
 
 ## 6. 已知缺口（不要假装有覆盖）

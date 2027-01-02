@@ -117,11 +117,12 @@ cd web && PATH=/opt/homebrew/bin:$PATH node scripts/e2e-smoke.mjs
 
 补充：
 
-- 三端一起跑：`bash scripts/check-all.sh`，依次是版本号一致性（`check-version.mjs`，真源是 `picore/picore/__init__.py`）→ 架构约束（`check-arch.mjs --strict`）→ 协议样例未漂移（`gen-protocol-fixtures.mjs --check`）→ 协议事件名 ↔ 三端实现（`check-event-coverage.mjs --self-test`）→ 文档引用（`check-doc-refs.mjs --self-test`，含 49 份文档、120 处符号引用）→ 基线只减不增（`check-baseline-growth.mjs`）→ 重复代码报告（`check-dup.mjs --report-only`）→ semgrep 安全规则（只拦 ERROR 级；未安装 semgrep 时该步 rc=1）→ pytest → `swift build` + `swift test` → `tsc --noEmit` → `vitest run` → 覆盖率基线判定（`web/scripts/coverage-baseline.mjs --check`，相对 `web/coverage-baseline.json` 回退即失败）。
+- 三端一起跑：`bash scripts/check-all.sh`，依次是版本号一致性（`check-version.mjs`，真源是 `picore/picore/__init__.py`）→ 架构约束（`check-arch.mjs --strict`）→ 协议样例未漂移（`gen-protocol-fixtures.mjs --check`）→ 协议事件名 ↔ 三端实现（`check-event-coverage.mjs --self-test`）→ 文档引用（`check-doc-refs.mjs --self-test`，含 49 份文档、120 处符号引用）→ 独立复核路径规则（`check-review-needed.mjs --self-test`）→ 基线只减不增（`check-baseline-growth.mjs`）→ 重复代码报告（`check-dup.mjs --report-only`）→ semgrep 安全规则（只拦 ERROR 级；未安装 semgrep 时该步 rc=1）→ pytest → `swift build` + `swift test` → `tsc --noEmit` → `vitest run` → 覆盖率基线判定（`web/scripts/coverage-baseline.mjs --check`，相对 `web/coverage-baseline.json` 回退即失败）。
 - 发版前门禁：`bash scripts/gate-release.sh`，比 `check-all.sh` 多三件事——工作树必须干净、`v<版本>` 不能已存在、真机 pi 回归（探测不到 pi 会明确 SKIP 并让 rc=1，不会假装通过）+ 打包自检。打 tag 前跑这一条就够。
 - 验收探针：`picore/.venv/bin/python scripts/acceptance-probe.py --md 2>/dev/null` 输出一份量化报告（环境快照、冷启动握手耗时、N 项目并发 RSS、端口冲突时的报错质量），把 `docs/HUMAN-ACCEPTANCE.md` 里能自动化的那几项变成可重复测量；它用 `fake_pi` 起子进程，所以 RSS 代表 PiMac 包装层开销，不含模型推理。
 - 验证技能：`bash scripts/verify.sh --help`（`gate` / `probe` / `real-pi` / `real-pi-full` / `web-e2e`），每个功能面的启动命令、观察点、失败关键字、清理步骤与 PR 证据格式见 `docs/VERIFICATION.md`；日常优先跑确定性模式，不消耗模型 token。
 - 周度巡检（纯脚本，0 模型 token）：`bash scripts/weekly-patrol.sh --out /tmp/patrol-report.md` 跑确定性检查并输出 Markdown 报告；`.github/workflows/patrol.yml` 每周一自动跑，失败时维护一个 `patrol` Issue，只报告不自动修复。
+- 高风险改动独立复核：先跑 `node scripts/check-review-needed.mjs --base origin/main` 判定是否命中协议 / 会话 / 路径与 Git / 权限密钥 / 三端传输路径；命中时按 `docs/REVIEW_POLICY.md` 由新上下文 Agent 在固定输入包与预算内复核，普通改动不额外消耗 token。
 - 打包 `PiMac.app`：`bash deploy/make_app_bundle.sh`（组装 + `plutil -lint` + ad-hoc 签名，末尾打印绝对路径），细节见 §5.3。
 - Web 冒烟可单跑场景：`node scripts/e2e-smoke.mjs --only pair` / `--only reconnect` / `--only readonly` / `--only rw`；工作目录默认 `${TMPDIR}/pimac-web-e2e`，产物默认 `${WORK}/artifacts`。
 - 最近一次实测（2027-01-01）：pytest `456 passed, 7 skipped`；`swift test` `Executed 133 tests, 0 failures`；`vitest run` `463 passed (32 files)`；真机 pi 回归 `3 passed, 1 skipped`（pi 1.10.0）；`node scripts/check-arch.mjs --diff`、`check-baseline-growth.mjs`、`check-doc-refs.mjs`、`check-version.mjs`、`gen-protocol-fixtures.mjs --check`、`check-event-coverage.mjs` 全绿。
@@ -257,7 +258,7 @@ PiMac/
 ├── scripts/                    check-all.sh / check-arch.mjs / check-baseline-growth.mjs / check-dup.mjs /
 │                               check-doc-refs.mjs / gen-protocol-fixtures.mjs / git-hooks
 ├── deploy/                     make_app_bundle.sh（组装 PiMac.app，B7）/ dev.pimac.core.plist（launchd 兜底）/ build.sh（三端构建）
-├── docs/                       PROTOCOL.md / PI_RPC.md / REVIEW_FIXES.md / IMPLEMENTATION_PLAN.md / constraints.md 等 9 份
+├── docs/                       PROTOCOL.md / PI_RPC.md / REVIEW_FIXES.md / IMPLEMENTATION_PLAN.md / VERIFICATION.md / REVIEW_POLICY.md 等 13 份
 ├── semgrep/pi-guard.yml        自定义安全规则（check-all 里只拦 ERROR 级）
 ├── design/logo/                图标源文件（三端图标由此导出）
 └── .github/                    workflows/quality.yml + ISSUE_TEMPLATE/ + pull_request_template.md
@@ -277,6 +278,8 @@ PiMac/
 | `docs/constraints.md` | 质量约束为什么存在、怎么被脚本机械保证 |
 | `docs/PROVIDERS.md` | provider 注册表：密钥型与配置型的区分、可注入键名清单 |
 | `docs/HUMAN-ACCEPTANCE.md` | 27 项机器测不了、必须人工过一遍的验收动作 |
+| `docs/VERIFICATION.md` | Agent 可执行验证技能：功能地图、启动命令、观察点、失败关键字与清理步骤 |
+| `docs/REVIEW_POLICY.md` | 高风险改动的触发路径、独立复核流程与 token 预算 |
 | `docs/DEPENDENCIES.md` | 各端依赖许可证盘点、与 MIT 的兼容性结论、`pi` 二进制的许可边界 |
 | `docs/DISTRIBUTION.md` | 签名 / 公证 / DMG 现状，别人下载被 Gatekeeper 拦时怎么处理 |
 | `CONTRIBUTING.md` | 环境准备、提交前必跑门禁、自答四问、PR 约定 |

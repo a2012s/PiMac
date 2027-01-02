@@ -63,6 +63,7 @@ run_step "架构约束（strict）" node scripts/check-arch.mjs --strict
 run_step "协议样例与 schema 同步" node scripts/gen-protocol-fixtures.mjs --check
 run_step "协议事件名 ↔ 三端实现" bash -c 'node scripts/check-event-coverage.mjs --self-test >/dev/null && node scripts/check-event-coverage.mjs'
 run_step "文档引用（符号名 + 规则自检）" bash -c 'node scripts/check-doc-refs.mjs --self-test >/dev/null && node scripts/check-doc-refs.mjs'
+run_step "独立复核路径规则（自检）" node scripts/check-review-needed.mjs --self-test
 run_step "架构基线只许减少" node scripts/check-baseline-growth.mjs
 run_step "测试缺口（仅报告）" node scripts/check-test-gap.mjs
 run_step "重复代码（仅报告）" node scripts/check-dup.mjs --report-only
