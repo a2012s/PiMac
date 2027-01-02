@@ -33,6 +33,9 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: '3.11' }
 
+      - name: 安装 semgrep（周度巡检覆盖安全规则）
+        run: pip install semgrep
+
       - name: 安装 picore（仅用于依赖漂移报告，不跑测试）
         run: pip install -e ./picore[dev] >/dev/null
 
